@@ -99,12 +99,78 @@ describe("resolveHoshiSettings", () => {
   });
 
   it("壁纸只保留开关", () => {
-    expect(resolveHoshiSettings(null).appearance).toEqual({ wallpaper: false });
+    expect(resolveHoshiSettings(null).appearance).toEqual({
+      wallpaper: false,
+      avatar: "sprite",
+      live2dDir: "",
+      live2dLibrary: [],
+      live2dMode: "auto",
+      avatarScale: 1,
+      live2dAppearance: {},
+      live2dFraming: "auto",
+      live2dAuto: {}
+    });
     expect(
       resolveHoshiSettings({
         appearance: { wallpaper: true, history: ["abc12345", "../no"] }
       }).appearance
-    ).toEqual({ wallpaper: true });
+    ).toEqual({
+      wallpaper: true,
+      avatar: "sprite",
+      live2dDir: "",
+      live2dLibrary: [],
+      live2dMode: "auto",
+      avatarScale: 1,
+      live2dAppearance: {},
+      live2dFraming: "auto",
+      live2dAuto: {}
+    });
+  });
+
+  it("形象模式和模型目录分开保存", () => {
+    expect(
+      resolveHoshiSettings({
+        appearance: { avatar: "live2d", live2dDir: " /tmp/haru " }
+      }).appearance
+    ).toEqual({
+      wallpaper: false,
+      avatar: "live2d",
+      live2dDir: "/tmp/haru",
+      live2dLibrary: ["/tmp/haru"],
+      live2dMode: "auto",
+      avatarScale: 1,
+      live2dAppearance: {},
+      live2dFraming: "auto",
+      live2dAuto: {}
+    });
+    expect(resolveHoshiSettings({ appearance: { avatar: "nope" } }).appearance.avatar).toBe("sprite");
+    expect(
+      resolveHoshiSettings({
+        appearance: { live2dDir: "/tmp/haru", live2dLibrary: [" /tmp/other ", "/tmp/haru", ""] }
+      }).appearance.live2dLibrary
+    ).toEqual(["/tmp/other", "/tmp/haru"]);
+  });
+
+  it("常驻外观按模型目录保存并去重", () => {
+    expect(resolveHoshiSettings(null).appearance.live2dAppearance).toEqual({});
+    expect(
+      resolveHoshiSettings({
+        appearance: { live2dAppearance: { " /tmp/a ": ["眼镜", "眼镜", "", 3], "": ["x"], "/tmp/b": "no" } }
+      }).appearance.live2dAppearance
+    ).toEqual({ "/tmp/a": ["眼镜"] });
+  });
+
+  it("live2d 模式默认为自动并拒绝非法值", () => {
+    expect(resolveHoshiSettings(null).appearance.live2dMode).toBe("auto");
+    expect(resolveHoshiSettings({ appearance: { live2dMode: "vts" } }).appearance.live2dMode).toBe(
+      "vts"
+    );
+    expect(
+      resolveHoshiSettings({ appearance: { live2dMode: "emotion" } }).appearance.live2dMode
+    ).toBe("emotion");
+    expect(resolveHoshiSettings({ appearance: { live2dMode: "nope" } }).appearance.live2dMode).toBe(
+      "auto"
+    );
   });
 
   it("可关闭记忆自动写入", () => {

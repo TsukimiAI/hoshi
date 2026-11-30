@@ -20,5 +20,9 @@ yarn-error.log*
 .DS_Store
 
 apps/desktop/vendor/whisper/**
+# Live2D 模型与运行时资源有授权限制，不随仓库分发
+apps/desktop/vendor/live2d/**
+example-live2d/
+otherAgent/
 .electron-cache
 packages/agent/eval-runs/

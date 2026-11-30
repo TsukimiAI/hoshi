@@ -58,6 +58,12 @@ type FormSettings = {
   };
   appearance: {
     wallpaper: boolean;
+    avatar: "sprite" | "live2d";
+    live2dDir: string;
+    live2dLibrary?: string[];
+    live2dMode?: "auto" | "emotion" | "vts";
+    avatarScale?: number;
+    live2dAppearance?: Record<string, string[]>;
   };
 };
 
@@ -121,6 +127,16 @@ type UsageSummary = {
 interface SettingsApi {
   getSettings: () => Promise<FormSettings>;
   saveSettings: (settings: FormSettings) => Promise<FormSettings>;
+  setAvatar?: (mode: "sprite" | "live2d") => Promise<FormSettings["appearance"]>;
+  setLive2dMode?: (mode: "auto" | "emotion" | "vts") => Promise<FormSettings["appearance"]>;
+  setAvatarScale?: (scale: number) => Promise<FormSettings["appearance"]>;
+  live2dManifest?: (dir?: string) => Promise<
+    { ok: true; manifest: { mode: "emotion" | "vts" } } | { ok: false; error: string }
+  >;
+  pickLive2dDir?: () => Promise<{ ok: boolean; dir?: string }>;
+  useLive2dDir?: (dir: string) => Promise<{ ok: boolean }>;
+  removeLive2dDir?: (dir: string) => Promise<{ ok: boolean }>;
+  clearLive2dDir?: () => Promise<{ ok: true }>;
   onSettingsUpdated: (handler: (settings: FormSettings) => void) => void;
   getTheme?: () => Promise<{
     tokens: { bg: string; font: string; dialog: string; menu: string; sound: string };
@@ -385,6 +401,7 @@ async function bootstrapSettings() {
     if (kbRerankEnabled) {
       kbRerankEnabled.checked = settings.knowledge.rerank.enabled === true;
     }
+    paintAvatar(settings.appearance);
   };
 
   const loadPlugins = async (): Promise<void> => {
@@ -713,12 +730,14 @@ async function bootstrapSettings() {
   };
   hoshi.onSettingsUpdated((settings) => {
     lastSettings = settings;
+    paintAvatar(settings.appearance);
     void loadPlugins().catch(() => undefined);
     void paintTheme();
     void refreshWallpaperPreview();
     void refreshWallpaperHistory();
   });
   bindWallpaper(hoshi, status, () => lastSettings);
+  bindAvatar(hoshi, status);
   document.getElementById("wallpaper-history")?.addEventListener("click", (event) => {
     const target = event.target as HTMLElement;
     const id = target.dataset.wallpaperHistory;
@@ -989,6 +1008,166 @@ function bindWallpaper(
         status.textContent = error instanceof Error ? error.message : "清除失败";
       }
     );
+  });
+}
+
+function sourceName(path: string): string {
+  return path.split("/").filter((part) => part.length > 0).pop() ?? path;
+}
+
+function paintAvatar(appearance: FormSettings["appearance"] | undefined): void {
+  const avatar = appearance?.avatar === "live2d" ? "live2d" : "sprite";
+  const sprite = document.getElementById("avatar-sprite");
+  const live = document.getElementById("avatar-live2d");
+  if (sprite instanceof HTMLInputElement) {
+    sprite.checked = avatar === "sprite";
+  }
+  if (live instanceof HTMLInputElement) {
+    live.checked = avatar === "live2d";
+  }
+  document.getElementById("sprite-row")?.classList.toggle("hidden", avatar !== "sprite");
+  document.getElementById("live2d-row")?.classList.toggle("hidden", avatar !== "live2d");
+  const mode = document.getElementById("live2d-mode");
+  if (mode instanceof HTMLSelectElement) {
+    mode.value = appearance?.live2dMode ?? "auto";
+  }
+  const scale = document.getElementById("avatar-scale");
+  const scaleValue = document.getElementById("avatar-scale-value");
+  if (scale instanceof HTMLInputElement) {
+    const percent = Math.round((appearance?.avatarScale ?? 1) * 100);
+    scale.value = String(percent);
+    if (scaleValue instanceof HTMLElement) {
+      scaleValue.textContent = `${percent}%`;
+    }
+  }
+  const select = document.getElementById("avatar-model");
+  const remove = document.getElementById("live2d-remove");
+  if (!(select instanceof HTMLSelectElement)) {
+    return;
+  }
+  const library = appearance?.live2dLibrary ?? [];
+  const current = appearance?.live2dDir ?? "";
+  select.replaceChildren();
+  if (library.length === 0) {
+    const empty = document.createElement("option");
+    empty.value = "";
+    empty.textContent = "还没有模型";
+    select.appendChild(empty);
+    select.disabled = true;
+  } else {
+    select.disabled = false;
+    for (const path of library) {
+      const option = document.createElement("option");
+      option.value = path;
+      option.title = path;
+      option.textContent = sourceName(path);
+      select.appendChild(option);
+    }
+    select.value = library.includes(current) ? current : (library[0] ?? "");
+  }
+  if (remove instanceof HTMLButtonElement) {
+    remove.disabled = select.disabled || select.value.length === 0;
+  }
+  void refreshLive2dModeHint(select.value, avatar === "live2d");
+}
+
+function refreshLive2dModeHint(dir: string, visible: boolean): void {
+  const hint = document.getElementById("live2d-mode-hint");
+  if (!(hint instanceof HTMLElement)) {
+    return;
+  }
+  hint.textContent = "";
+  hint.classList.toggle("hidden", !visible);
+  if (!visible || !dir) {
+    return;
+  }
+  const hoshi = (globalThis as unknown as { hoshi?: SettingsApi }).hoshi;
+  if (!hoshi?.live2dManifest) {
+    return;
+  }
+  void hoshi
+    .live2dManifest(dir)
+    .then((result) => {
+      if (hint.dataset.dir !== dir) {
+        return;
+      }
+      hint.textContent = result.ok
+        ? result.manifest.mode === "vts"
+          ? "实际：VTS 参数模式（idle 轮播 + 状态姿态 + 半身构图）"
+          : "实际：表情模式（按情感切表情与动作）"
+        : (result.error ?? "");
+    })
+    .catch(() => {
+      hint.textContent = "";
+    });
+  hint.dataset.dir = dir;
+}
+
+function bindAvatar(hoshi: SettingsApi, status: HTMLSpanElement): void {
+  const fail = (error: unknown, fallback: string): void => {
+    status.textContent = error instanceof Error ? error.message : fallback;
+  };
+  document.getElementById("avatar-sprite")?.addEventListener("change", () => {
+    void hoshi.setAvatar?.("sprite").catch((error: unknown) => fail(error, "切换失败"));
+  });
+  document.getElementById("avatar-live2d")?.addEventListener("change", () => {
+    void hoshi.setAvatar?.("live2d").catch((error: unknown) => fail(error, "切换失败"));
+  });
+  document.getElementById("live2d-pick")?.addEventListener("click", () => {
+    void hoshi.pickLive2dDir?.().catch((error: unknown) => fail(error, "选择失败"));
+  });
+  document.getElementById("avatar-model")?.addEventListener("change", (event) => {
+    const select = event.target;
+    if (!(select instanceof HTMLSelectElement) || select.value.length === 0) {
+      return;
+    }
+    void hoshi.useLive2dDir?.(select.value).catch((error: unknown) => fail(error, "切换失败"));
+  });
+  document.getElementById("live2d-remove")?.addEventListener("click", () => {
+    const select = document.getElementById("avatar-model");
+    if (!(select instanceof HTMLSelectElement) || select.value.length === 0) {
+      return;
+    }
+    void hoshi.removeLive2dDir?.(select.value).catch((error: unknown) => fail(error, "移除失败"));
+  });
+  const scaleInput = document.getElementById("avatar-scale");
+  if (scaleInput instanceof HTMLInputElement) {
+    scaleInput.addEventListener("input", () => {
+      const output = document.getElementById("avatar-scale-value");
+      if (output instanceof HTMLElement) {
+        output.textContent = `${scaleInput.value}%`;
+      }
+    });
+    scaleInput.addEventListener("change", () => {
+      void hoshi
+        .setAvatarScale?.(Number(scaleInput.value) / 100)
+        .catch((error: unknown) => fail(error, "调整大小失败"));
+    });
+  }
+  document.getElementById("live2d-mode")?.addEventListener("change", (event) => {
+    const select = event.target;
+    if (!(select instanceof HTMLSelectElement)) {
+      return;
+    }
+    const mode = select.value === "emotion" || select.value === "vts" ? select.value : "auto";
+    void hoshi.setLive2dMode?.(mode).catch((error: unknown) => fail(error, "切换模式失败"));
+  });
+  const capability = (
+    globalThis as unknown as {
+      hoshiLive2dCapability?: {
+        syncLive2dCapability(active: boolean): Promise<void>;
+        reloadLive2dCapability(): Promise<void>;
+      };
+    }
+  ).hoshiLive2dCapability;
+  document.getElementById("live2d-cap-open")?.addEventListener("click", () => {
+    void capability?.syncLive2dCapability(true);
+  });
+  document.getElementById("live2d-cap-close")?.addEventListener("click", () => {
+    void capability?.syncLive2dCapability(false);
+  });
+  document.getElementById("live2d-cap-model")?.addEventListener("change", () => {
+    void capability?.reloadLive2dCapability();
   });
 }
 

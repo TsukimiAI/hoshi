@@ -66,6 +66,92 @@ async function bootstrap() {
     return;
   }
 
+  mountPetAvatar({
+    anchor: petAnchor,
+    img: pet,
+    status,
+    loadManifest: () =>
+      hoshi.live2dManifest
+        ? hoshi.live2dManifest()
+        : Promise.resolve({ ok: false as const, error: "缺少 Live2D 运行时" })
+  });
+  let lookFrame = 0;
+  let lookBusy = false;
+  let lookTargetX = 0;
+  let lookTargetY = 0;
+  let lookX = 0;
+  let lookY = 0;
+  let lookReady = false;
+  const syncLook = (): void => {
+    if (lookFrame !== 0) {
+      window.cancelAnimationFrame(lookFrame);
+      lookFrame = 0;
+    }
+    lookReady = false;
+    if (!petAvatarLive()) {
+      return;
+    }
+    const frame = (): void => {
+      if (!petAvatarLive()) {
+        lookFrame = 0;
+        return;
+      }
+      lookFrame = window.requestAnimationFrame(frame);
+      if (lookReady) {
+        lookX += (lookTargetX - lookX) * 0.45;
+        lookY += (lookTargetY - lookY) * 0.45;
+        petAvatarLook(lookX, lookY);
+      }
+      if (lookBusy) {
+        return;
+      }
+      lookBusy = true;
+      void hoshi
+        .cursorPoint()
+        .then((point) => {
+          const canvas = petAnchor.querySelector("canvas");
+          if (!(canvas instanceof HTMLCanvasElement)) {
+            return;
+          }
+          const rect = canvas.getBoundingClientRect();
+          lookTargetX = point.x - rect.left;
+          lookTargetY = point.y - rect.top;
+          if (!lookReady) {
+            lookX = lookTargetX;
+            lookY = lookTargetY;
+            lookReady = true;
+          }
+        })
+        .catch(() => {})
+        .finally(() => {
+          lookBusy = false;
+        });
+    };
+    frame();
+  };
+  const refreshAvatar = async (): Promise<void> => {
+    const settings = await hoshi.getSettings();
+    const appearance = settings.appearance;
+    const avatarScale = (appearance as { avatarScale?: number } | undefined)?.avatarScale;
+    stageSetScale(typeof avatarScale === "number" ? avatarScale : 1);
+    const framing = (appearance as { live2dFraming?: string } | undefined)?.live2dFraming;
+    stageSetFraming(framing === "full" || framing === "half" ? framing : "auto");
+    const dir = appearance?.live2dDir ?? "";
+    const auto = (appearance as {
+      live2dAuto?: Record<string, Partial<Live2dAutoToggles>>;
+    } | undefined)?.live2dAuto?.[dir];
+    stageSetAuto({
+      head: auto?.head ?? true,
+      body: auto?.body ?? true,
+      blink: auto?.blink ?? true,
+      pose: auto?.pose ?? true,
+      variety: auto?.variety ?? true,
+      sound: auto?.sound ?? true
+    });
+    await petAvatarApply(appearance?.avatar === "live2d" ? "live2d" : "sprite");
+    syncLook();
+  };
+
   const config = await hoshi.getConfig();
   if (config.presentation) {
     applyPresentation(config.presentation);
@@ -161,16 +247,6 @@ async function bootstrap() {
       })();
     }, 300);
   });
-  hoshi.onSettingsUpdated((next) => {
-    applyPresentation(next.presentation);
-    void paintTheme();
-    void loadThemeSound();
-    const voice = (next as { voice?: { ttsEnabled?: boolean } }).voice;
-    if (voice) {
-      ttsEnabled = voice.ttsEnabled !== false;
-    }
-    syncPetScreen(next.screen?.enabled === true);
-  });
   hoshi.onThemePreview?.((tokens) => {
     if (tokens) {
       applyHoshiTheme(tokens);
@@ -186,19 +262,11 @@ async function bootstrap() {
   } catch {
     ttsEnabled = true;
   }
-  let ttsAwaiting = false;
   const sessionsState = {
     items: [] as SessionItem[],
     activeId: "" as string
   };
   const spriteCache = new Map<Emotion, string>();
-  const typewriterState: TypewriterState = {
-    queue: [],
-    running: false,
-    doneReceived: false,
-    sessionId: 0
-  };
-  let activeRunId = 0;
   const FADE_ANIMATION_MS = 1800;
   let currentIgnoreMouse: boolean | null = true;
   let lastMouseX = -1;
@@ -220,17 +288,9 @@ async function bootstrap() {
   };
   let fadeClearTimerId: number | null = null;
   let fadeGeneration = 0;
-  let pttBusy = false;
   let liveActive = false;
-  let pttFinishing = false;
   let pttPointerId: number | null = null;
-  let pttSetupGen = 0;
-  let pttSpeakNext = false;
-  let pttRecording: {
-    capture: MicCapture;
-    chunks: Float32Array[];
-    maxTimer: number;
-  } | null = null;
+  let pttMaxTimer: number | null = null;
   let screenEnabled = false;
   let screenArm: number | null = null;
   let screenTimer: number | null = null;
@@ -240,9 +300,124 @@ async function bootstrap() {
   let petLimits: { intervalMs: number; cooldownMs: number } | null = null;
   let glanceBusy = false;
   let glanceEpoch = 0;
-  let glanceRunId = 0;
-  let glanceOwnsTts = false;
-  let ttsSocketGen = 0;
+  let glanceSpeechRun = 0;
+
+  const displaySentence = async (
+    text: string,
+    emotion: Emotion,
+    alive: () => boolean,
+    first: boolean
+  ): Promise<void> => {
+    if (!alive()) {
+      return;
+    }
+    // 先出字：切表情（拉立绘/动捕）可能耗几十毫秒，不能把气泡拖到声音后面。
+    clearFadeTimer();
+    const bubble = enqueueTypingBubble(replies);
+    // 首句的淡入会让首字隐约看不到一百多毫秒，和语音对不上。
+    if (first) {
+      bubble.classList.remove("reply-enter");
+    }
+    bubble.textContent = text;
+    replies.scrollTop = replies.scrollHeight;
+    await setPetEmotion(hoshi, pet, emotion, spriteCache);
+  };
+
+  /** 开轮前补一张即时截图，不然实时语音只能用屏幕循环上一轮（最长 30s）的帧。 */
+  const captureScreenForTurn = async (sessionId: string, text: string): Promise<void> => {
+    if (!screenEnabled || !text) {
+      return;
+    }
+    try {
+      const join = await hoshi.glanceWillJoin(sessionId, text);
+      if (!join) {
+        return;
+      }
+      const shot = await hoshi.captureScreen();
+      if (!shot.ok) {
+        return;
+      }
+      await hoshi.putPetScreen({
+        sessionId,
+        mime: shot.mime,
+        data: shot.data,
+        hash: shot.hash
+      });
+      screenMemory = commitPetScreenUpload(screenMemory, { ok: true, sessionId, hash: shot.hash });
+    } catch {
+      /* 截不到就沿用槽里已有的画面 */
+    }
+  };
+
+  const voice = new VoiceClient({
+    getSessionId: () => ensureSession(),
+    display: displaySentence,
+    emotion: (emotion) => {
+      void setPetEmotion(hoshi, pet, emotion, spriteCache);
+    },
+    state: (next) => {
+      petAvatarState(next);
+    },
+    speechIdle: () => {
+      if (liveActive) {
+        return;
+      }
+      status.textContent = "就绪";
+      petAvatarState("idle");
+      scheduleFadeAll(() => {
+        void setPetEmotion(hoshi, pet, config.defaultEmotion, spriteCache);
+      });
+      void refreshSessions();
+    },
+    status: (text) => {
+      status.textContent = text;
+    },
+    gapMs: () => presentation.sentenceGapMs,
+    speakEnabled: () => ttsEnabled,
+    transcribe: async (audioWavBase64: string, sessionId: string) => {
+      const text = await hoshi.transcribe(audioWavBase64, sessionId);
+      return (text ?? "").trim();
+    },
+    submit: async (text: string, speak: boolean) => {
+      await runAssistantTurn(text, [], speak, true);
+    },
+    live: (active) => {
+      liveActive = active;
+      liveBtn.classList.toggle("is-live", active);
+    },
+    pttBusy: (busy) => {
+      sendBtn.disabled = busy;
+      pttBtn.disabled = busy;
+    },
+    finalText: (text) => {
+      appendStaticBubble(replies, text);
+    },
+    refreshScreen: (text) => {
+      void (async () => {
+        const sessionId = sessionsState.activeId;
+        if (!sessionId) {
+          return;
+        }
+        await captureScreenForTurn(sessionId, text);
+      })();
+    }
+  });
+  voice.configure(config.agentBaseUrl, config.agentToken);
+
+  hoshi.onSettingsUpdated((next) => {
+    applyPresentation(next.presentation);
+    void paintTheme();
+    void loadThemeSound();
+    const voiceSettings = (next as { voice?: { ttsEnabled?: boolean } }).voice;
+    if (voiceSettings) {
+      const enabled = voiceSettings.ttsEnabled !== false;
+      if (!enabled && ttsEnabled) {
+        voice.stopAudio();
+      }
+      ttsEnabled = enabled;
+    }
+    syncPetScreen(next.screen?.enabled === true);
+  });
 
   const setIgnoreMouse = (ignore: boolean): void => {
     if (currentIgnoreMouse === ignore) {
@@ -279,10 +454,10 @@ async function bootstrap() {
     }
   };
   const dialogHasText = (): boolean => {
-    if (sendBtn.disabled || pttBusy || pttPointerId !== null || liveActive) {
+    if (sendBtn.disabled || voice.busy()) {
       return true;
     }
-    if (typewriterState.running || typewriterState.queue.length > 0) {
+    if (!voice.idle()) {
       return true;
     }
     if (input.value.trim()) {
@@ -389,55 +564,26 @@ async function bootstrap() {
       state.fadeTimerId = null;
     }, presentation.fadeDelayMs);
   };
-  const finalizeDoneIfReady = async (sessionId: number): Promise<void> => {
-    if (typewriterState.sessionId !== sessionId) {
-      return;
+  const petRegionAt = (clientX: number, clientY: number): boolean => {
+    const rect = petAnchor.getBoundingClientRect();
+    if (!(rect.width > 0) || !(rect.height > 0)) {
+      return true;
     }
-    if (typewriterState.running || typewriterState.queue.length > 0) {
-      return;
+    if (
+      clientX < rect.left ||
+      clientX > rect.right ||
+      clientY < rect.top ||
+      clientY > rect.bottom
+    ) {
+      return false;
     }
-    if (!typewriterState.doneReceived) {
-      return;
-    }
-    if (ttsAwaiting) {
-      return;
-    }
-    typewriterState.doneReceived = false;
-    if (liveActive) {
-      return;
-    }
-    status.textContent = "就绪";
-    scheduleFadeAll(() => {
-      void setPetEmotion(hoshi, pet, config.defaultEmotion, spriteCache);
-    });
-  };
-  const processTypewriterQueue = async (sessionId: number): Promise<void> => {
-    if (typewriterState.running || typewriterState.sessionId !== sessionId) {
-      return;
-    }
-    typewriterState.running = true;
-    while (typewriterState.queue.length > 0 && typewriterState.sessionId === sessionId) {
-      const task = typewriterState.queue.shift();
-      if (!task) {
-        break;
-      }
-      await setPetEmotion(hoshi, pet, task.emotion, spriteCache);
-      const bubble = enqueueTypingBubble(replies);
-      for (const ch of Array.from(task.text)) {
-        if (typewriterState.sessionId !== sessionId) {
-          typewriterState.running = false;
-          return;
-        }
-        appendTypingChar(bubble, ch);
-        await waitMs(presentation.typeCharMs);
-      }
-      await waitMs(presentation.sentenceGapMs);
-    }
-    typewriterState.running = false;
-    await finalizeDoneIfReady(sessionId);
+    return petAvatarRegionHit(clientX - rect.left, clientY - rect.top);
   };
 
-  const updateMouseIgnoreByTarget = (target: EventTarget | null): void => {
+  const updateMouseIgnoreByTarget = (
+    target: EventTarget | null,
+    point?: { x: number; y: number }
+  ): void => {
     if (activePointerId !== null) {
       setIgnoreMouse(false);
       return;
@@ -449,8 +595,13 @@ async function bootstrap() {
     }
     const dockVisible = !dock.classList.contains("dock-hidden");
     const fanVisible = !fanMenu.classList.contains("fan-hidden");
+    const overPet = petAnchor.contains(node);
+    if (overPet && point && !petRegionAt(point.x, point.y)) {
+      setIgnoreMouse(true);
+      return;
+    }
     if (
-      petAnchor.contains(node) ||
+      overPet ||
       (dockVisible && dock.contains(node)) ||
       (fanVisible && fanMenu.contains(node))
     ) {
@@ -461,6 +612,7 @@ async function bootstrap() {
   };
   const openSession = async (sessionId: string): Promise<void> => {
     dropPetGlance();
+    await voice.stopLive();
     sessionsState.activeId = sessionId;
     renderSessions();
     clearFadeTimer();
@@ -501,6 +653,7 @@ async function bootstrap() {
                 const wasActive = sessionsState.activeId === session.id;
                 if (wasActive) {
                   dropPetGlance();
+                  await voice.stopLive();
                   sessionsState.activeId = "";
                   replies.innerHTML = "";
                 }
@@ -584,11 +737,17 @@ async function bootstrap() {
 
   hoshi.onSettingsUpdated(() => {
     spriteCache.clear();
-    void setPetEmotion(hoshi, pet, config.defaultEmotion, spriteCache);
+    stageReloadAppearance();
+    void refreshAvatar().then(() => setPetEmotion(hoshi, pet, config.defaultEmotion, spriteCache));
+  });
+
+  hoshi.onLive2dPreset?.((kind, name) => {
+    stageApplyPreset(kind, name);
   });
 
   newSessionBtn.addEventListener("click", async () => {
     try {
+      await voice.stopLive();
       const created = await hoshi.createSession("新会话");
       dropPetGlance();
       sessionsState.activeId = created.id;
@@ -604,7 +763,7 @@ async function bootstrap() {
   document.addEventListener("mousemove", (event) => {
     lastMouseX = event.clientX;
     lastMouseY = event.clientY;
-    updateMouseIgnoreByTarget(event.target);
+    updateMouseIgnoreByTarget(event.target, { x: event.clientX, y: event.clientY });
   });
   document.addEventListener("mouseout", (event) => {
     if (event.relatedTarget) {
@@ -626,7 +785,7 @@ async function bootstrap() {
     if (event.button !== 0) {
       return;
     }
-    unlockTtsCtx();
+    voice.unlock();
     activePointerId = event.pointerId;
     activePointerCanToggle = true;
     dragMoved = false;
@@ -639,7 +798,11 @@ async function bootstrap() {
     setIgnoreMouse(false);
   });
 
-  const finishDrag = (pointerId: number | null, toggleOnClick: boolean): void => {
+  const finishDrag = (
+    pointerId: number | null,
+    toggleOnClick: boolean,
+    point?: { x: number; y: number }
+  ): void => {
     if (pointerId === null) {
       return;
     }
@@ -656,6 +819,22 @@ async function bootstrap() {
     activePointerCanToggle = false;
 
     if (toggleOnClick && canToggle && !dragMoved) {
+      if (!point || !petRegionAt(point.x, point.y)) {
+        dragMoved = false;
+        return;
+      }
+      let played = false;
+      if (point) {
+        const canvas = petAnchor.querySelector("canvas");
+        if (canvas instanceof HTMLCanvasElement) {
+          const rect = canvas.getBoundingClientRect();
+          played = petAvatarHit(point.x - rect.left, point.y - rect.top);
+        }
+      }
+      if (!played) {
+        petAvatarTap();
+      }
+      petAvatarAttention();
       runPanelAction(
         resolveLeftClickAction({
           fanVisible: isFanVisible(),
@@ -713,7 +892,7 @@ async function bootstrap() {
     if (activePointerId !== event.pointerId) {
       return;
     }
-    finishDrag(activePointerId, event.button === 0);
+    finishDrag(activePointerId, event.button === 0, { x: event.clientX, y: event.clientY });
     updateMouseIgnoreByTarget(event.target);
   });
 
@@ -741,568 +920,38 @@ async function bootstrap() {
     );
   });
 
-  const stopMicGraph = async (): Promise<Float32Array | null> => {
-    const rec = pttRecording;
-    pttRecording = null;
-    pttPointerId = null;
-    pttBtn.classList.remove("is-recording");
-    if (!rec) {
-      return null;
-    }
-    window.clearTimeout(rec.maxTimer);
-    await closeMicCapture(rec.capture);
-    const total = rec.chunks.reduce((n, chunk) => n + chunk.length, 0);
-    const merged = new Float32Array(total);
-    let offset = 0;
-    for (const chunk of rec.chunks) {
-      merged.set(chunk, offset);
-      offset += chunk.length;
-    }
-    return resampleLinear(merged, rec.capture.sampleRate, PTT_SAMPLE_RATE);
-  };
-
-  const finishPtt = async (): Promise<void> => {
-    if (pttBusy || pttFinishing) {
-      return;
-    }
-    pttFinishing = true;
-    pttSetupGen += 1;
-    const capturedId = pttPointerId;
-    if (capturedId !== null) {
-      try {
-        if (pttBtn.hasPointerCapture(capturedId)) {
-          pttBtn.releasePointerCapture(capturedId);
-        }
-      } catch {
-        // ignore
-      }
-    }
-    try {
-      const samples = await stopMicGraph();
-      if (!samples) {
-        return;
-      }
-      const duration = samples.length / PTT_SAMPLE_RATE;
-      if (duration < PTT_MIN_SECONDS || pcmRms(samples) < PTT_SILENCE_RMS) {
-        status.textContent = "未识别到语音";
-        resetPanelIdleCloseTimer();
-        return;
-      }
-      pttBusy = true;
-      sendBtn.disabled = true;
-      pttBtn.disabled = true;
-      status.textContent = "识别中";
-      let submitted = false;
-      try {
-        const wav = encodePcm16MonoWav(floatToPcm16(samples), PTT_SAMPLE_RATE);
-        const text = await hoshi.transcribe(u8ToBase64(wav), sessionsState.activeId);
-        if (!text) {
-          status.textContent = "未识别到语音";
-          resetPanelIdleCloseTimer();
-          return;
-        }
-        input.value = text;
-        submitted = true;
-        pttSpeakNext = true;
-        form.requestSubmit();
-      } catch (error) {
-        if (error instanceof Error && error.name === "AbortError") {
-          status.textContent = "识别超时";
-          resetPanelIdleCloseTimer();
-          return;
-        }
-        const msg = error instanceof Error ? error.message : "识别失败";
-        status.textContent = `错误: ${msg}`;
-        resetPanelIdleCloseTimer();
-      } finally {
-        pttBusy = false;
-        if (!submitted) {
-          pttBtn.disabled = false;
-          sendBtn.disabled = false;
-        }
-      }
-    } finally {
-      pttFinishing = false;
-    }
-  };
-
-  let liveReconnects = 0;
-  let liveHoldMic = false;
-  let liveEpoch = 0;
-  let livePlayGen = 0;
-  let liveQueueAt = 0;
-  let liveSources: AudioBufferSourceNode[] = [];
-  let liveDrainTimer: number | null = null;
-  let liveDropTailUntil = 0;
-  let liveTtsRate = 22050;
-  let liveFlushEpoch = -1;
-  let liveBargeGate = createLiveBargeGate();
-  let liveTtsCtx: AudioContext | null = null;
-  let liveMic: MicCapture | null = null;
-  let liveVoiceWs: WebSocket | null = null;
-  let pttTtsWs: WebSocket | null = null;
-  const SILENT_WAV =
-    "data:audio/wav;base64,UklGRiQAAABXQVZFZm10IBAAAAABAAEAESsAACJWAAACABAAZGF0YQAAAAA=";
-
-  const agentWs = (path: string): string => {
-    const base = `${config.agentBaseUrl.replace(/^http/, "ws")}${path}`;
-    const token = encodeURIComponent(config.agentToken ?? "");
-    return `${base}${path.includes("?") ? "&" : "?"}token=${token}`;
-  };
-
-  const followDefaultSink = (target: object): void => {
-    const withSink = target as { setSinkId?: (id: string) => Promise<void> };
-    if (typeof withSink.setSinkId === "function") {
-      void withSink.setSinkId("");
-    }
-  };
-
-  const unlockTtsCtx = (): AudioContext | null => {
-    const Ctor =
-      window.AudioContext ||
-      (window as Window & { webkitAudioContext?: typeof AudioContext }).webkitAudioContext;
-    if (!Ctor) {
-      return null;
-    }
-    if (!liveTtsCtx || liveTtsCtx.state === "closed") {
-      try {
-        liveTtsCtx = new Ctor({ sinkId: "" } as AudioContextOptions);
-      } catch {
-        liveTtsCtx = new Ctor();
-      }
-      followDefaultSink(liveTtsCtx);
-    }
-    if (liveTtsCtx.state === "suspended") {
-      void liveTtsCtx.resume();
-    }
-    const ping = new Audio(SILENT_WAV);
-    ping.volume = 0.01;
-    followDefaultSink(ping);
-    void ping.play().catch(() => {});
-    return liveTtsCtx;
-  };
-
-  if (navigator.mediaDevices?.addEventListener) {
-    navigator.mediaDevices.addEventListener("devicechange", () => {
-      if (liveTtsCtx && liveTtsCtx.state !== "closed") {
-        followDefaultSink(liveTtsCtx);
-      }
-    });
-  }
-
-  const clearLiveDrain = (): void => {
-    if (liveDrainTimer !== null) {
-      window.clearTimeout(liveDrainTimer);
-      liveDrainTimer = null;
-    }
-  };
-
-  const stopLivePlayback = (natural: boolean): void => {
-    livePlayGen += 1;
-    clearLiveDrain();
-    for (const src of liveSources) {
-      try {
-        src.stop();
-      } catch {
-        // ignore
-      }
-    }
-    liveSources = [];
-    if (liveTtsCtx && liveTtsCtx.state !== "closed") {
-      liveQueueAt = liveTtsCtx.currentTime;
-    } else {
-      liveQueueAt = 0;
-    }
-    if (!natural) {
-      liveHoldMic = false;
-    }
-  };
-
-  const scheduleLiveDrain = (playGen: number, epoch: number): void => {
-    clearLiveDrain();
-    const ctx = liveTtsCtx;
-    if (!ctx || ctx.state === "closed") {
-      return;
-    }
-    const remainMs = Math.max(40, (liveQueueAt - ctx.currentTime) * 1000 + 40);
-    liveDrainTimer = window.setTimeout(() => {
-      liveDrainTimer = null;
-      if (playGen !== livePlayGen || epoch !== liveEpoch) {
-        return;
-      }
-      liveHoldMic = false;
-      if (liveVoiceWs && liveVoiceWs.readyState === WebSocket.OPEN) {
-        liveVoiceWs.send(JSON.stringify({ type: "tts_end", epoch }));
-      }
-    }, remainMs);
-  };
-
-  const playLivePcm = (data: ArrayBuffer | Blob | Uint8Array): void => {
-    const bytes =
-      data instanceof Uint8Array
-        ? data
-        : data instanceof ArrayBuffer
-          ? new Uint8Array(data)
-          : null;
-    if (!bytes || bytes.byteLength < 2) {
-      return;
-    }
-    if (!liveActive) {
-      return;
-    }
-    const ctx = unlockTtsCtx();
-    if (!ctx) {
-      return;
-    }
-    const copy = bytes.buffer.slice(bytes.byteOffset, bytes.byteOffset + bytes.byteLength);
-    const pcm = new Int16Array(copy);
-    if (pcm.length === 0) {
-      return;
-    }
-    const floats = new Float32Array(pcm.length);
-    for (let i = 0; i < pcm.length; i += 1) {
-      floats[i] = pcm[i] / 32768;
-    }
-    const buffer = ctx.createBuffer(1, floats.length, liveTtsRate || 22050);
-    buffer.copyToChannel(floats, 0);
-    const src = ctx.createBufferSource();
-    src.buffer = buffer;
-    src.connect(ctx.destination);
-    const startAt = Math.max(ctx.currentTime, liveQueueAt);
-    src.start(startAt);
-    liveQueueAt = startAt + buffer.duration;
-    liveSources.push(src);
-    src.onended = () => {
-      liveSources = liveSources.filter((item) => item !== src);
-    };
-    liveHoldMic = true;
-    if (liveFlushEpoch === liveEpoch) {
-      scheduleLiveDrain(livePlayGen, liveEpoch);
-    }
-  };
-
-  const stopLiveMic = async (): Promise<void> => {
-    const rec = liveMic;
-    liveMic = null;
-    await closeMicCapture(rec);
-  };
-
-  const stopLive = async (): Promise<void> => {
-    liveActive = false;
-    liveReconnects = 0;
-    liveBtn.classList.remove("is-live");
-    liveHoldMic = false;
-    liveDropTailUntil = 0;
-    stopLivePlayback(false);
-    if (liveVoiceWs) {
-      if (liveVoiceWs.readyState === WebSocket.OPEN) {
-        try {
-          liveVoiceWs.send(JSON.stringify({ type: "stop" }));
-        } catch {
-          // ignore
-        }
-      }
-      liveVoiceWs.close();
-      liveVoiceWs = null;
-    }
-    await stopLiveMic();
-    if (status.textContent.startsWith("实时:")) {
-      status.textContent = "就绪";
-    }
-  };
-
-  const startLiveMic = async (): Promise<void> => {
-    await stopLiveMic();
-    let sampleRate = 48000;
-    const capture = await openMicCapture((inputData) => {
-      if (!liveActive) {
-        return;
-      }
-      const resampled = resampleLinear(inputData, sampleRate, PTT_SAMPLE_RATE);
-      if (Date.now() < liveDropTailUntil) {
-        return;
-      }
-      const frameMs = (resampled.length / PTT_SAMPLE_RATE) * 1000;
-      const tick = tickLiveBargeGate(liveBargeGate, pcmRms(resampled), frameMs, liveHoldMic);
-      if (tick.barge) {
-        stopLivePlayback(false);
-        liveDropTailUntil = Date.now() + LIVE_BARGE_TAIL_MS;
-        liveHoldMic = false;
-        liveBargeGate = createLiveBargeGate();
-        if (liveVoiceWs && liveVoiceWs.readyState === WebSocket.OPEN) {
-          liveVoiceWs.send(JSON.stringify({ type: "barge" }));
-        }
-        return;
-      }
-      if (!tick.send) {
-        return;
-      }
-      const pcm = floatToPcm16(resampled);
-      if (liveVoiceWs && liveVoiceWs.readyState === WebSocket.OPEN) {
-        liveVoiceWs.send(new Uint8Array(pcm.buffer, pcm.byteOffset, pcm.byteLength));
-      }
-    });
-    if (!liveActive) {
-      await closeMicCapture(capture);
-      return;
-    }
-    sampleRate = capture.sampleRate;
-    liveMic = capture;
-  };
-
-  const markTtsDone = (): void => {
-    if (!ttsAwaiting) {
-      return;
-    }
-    ttsAwaiting = false;
-    void finalizeDoneIfReady(typewriterState.sessionId);
-  };
-
-  const feedLiveEvent = (event: AgentEvent): void => {
-    consumeEvent(event, {
-      onSentence: ({ text, emotion }) => {
-        clearFadeTimer();
-        typewriterState.queue.push({ text, emotion });
-        void processTypewriterQueue(typewriterState.sessionId);
-      },
-      onEmotion: (emotion) => {
-        void setPetEmotion(hoshi, pet, emotion, spriteCache);
-      },
-      onDone: () => {
-        typewriterState.doneReceived = true;
-        void finalizeDoneIfReady(typewriterState.sessionId);
-        void refreshSessions();
-      },
-      onError: (msg) => {
-        status.textContent = `实时: ${msg}`;
-      }
-    });
-  };
-
-  const b64ToBytes = (b64: string): Uint8Array => {
-    const bin = atob(b64);
-    const out = new Uint8Array(bin.length);
-    for (let i = 0; i < bin.length; i += 1) {
-      out[i] = bin.charCodeAt(i);
-    }
-    return out;
-  };
-
-  const handleVoicePayload = (event: MessageEvent): void => {
-    if (event.data instanceof ArrayBuffer) {
-      playLivePcm(new Uint8Array(event.data));
-      return;
-    }
-    if (typeof Blob !== "undefined" && event.data instanceof Blob) {
-      void event.data.arrayBuffer().then((buf) => {
-        playLivePcm(new Uint8Array(buf));
-      });
-      return;
-    }
-    if (typeof event.data !== "string") {
-      return;
-    }
-    let rec: Record<string, unknown>;
-    try {
-      rec = JSON.parse(event.data) as Record<string, unknown>;
-    } catch {
-      return;
-    }
-    if (rec.type === "pcm" && typeof rec.b64 === "string") {
-      playLivePcm(b64ToBytes(rec.b64));
-      return;
-    }
-    if (rec.type === "status") {
-      const phase = String(rec.phase ?? "");
-      if (typeof rec.epoch === "number") {
-        liveEpoch = rec.epoch;
-      }
-      if (phase === "idle_stop") {
-        void stopLive();
-        return;
-      }
-      if (phase === "generating") {
-        activeRunId += 1;
-        typewriterState.sessionId = activeRunId;
-        typewriterState.doneReceived = false;
-        typewriterState.queue = [];
-        ttsAwaiting = ttsEnabled;
-        liveFlushEpoch = -1;
-        liveHoldMic = true;
-        liveBargeGate = createLiveBargeGate();
-        stopLivePlayback(false);
-        liveHoldMic = true;
-      }
-      if (phase === "listening") {
-        liveHoldMic = false;
-        liveDropTailUntil = 0;
-        const asr = String(rec.asr ?? "");
-        status.textContent = asr === "whisper" ? "实时: 聆听中（本机）" : "实时: 聆听中（云端流式）";
-        return;
-      }
-      const map: Record<string, string> = {
-        generating: "实时: 生成中",
-        speaking: "实时: 说话中"
-      };
-      status.textContent = map[phase] ?? `实时: ${phase}`;
-      return;
-    }
-    if (rec.type === "tts_format" && typeof rec.sampleRate === "number" && rec.sampleRate > 0) {
-      liveTtsRate = rec.sampleRate;
-      return;
-    }
-    if (rec.type === "tts_flush") {
-      if (typeof rec.epoch === "number") {
-        liveEpoch = rec.epoch;
-      }
-      liveFlushEpoch = liveEpoch;
-      liveHoldMic = true;
-      scheduleLiveDrain(livePlayGen, liveEpoch);
-      return;
-    }
-    if (rec.type === "final" && typeof rec.text === "string") {
-      const spoken = rec.text.trim();
-      if (spoken) {
-        appendStaticBubble(replies, spoken);
-      }
-      return;
-    }
-    if (rec.type === "tts_done") {
-      liveHoldMic = false;
-      markTtsDone();
-      return;
-    }
-    if (rec.type === "error") {
-      status.textContent = `实时: ${String(rec.message ?? "错误")}`;
-      liveHoldMic = false;
-      markTtsDone();
-      return;
-    }
-    if (rec.event === "emotion" || rec.event === "sentence" || rec.event === "done" || rec.event === "error") {
-      feedLiveEvent(rec as AgentEvent);
-    }
-  };
-
-  const bindVoiceSession = async (sessionId: string): Promise<void> => {
-    if (liveVoiceWs) {
-      liveVoiceWs.close();
-      liveVoiceWs = null;
-    }
-    const socket = new WebSocket(agentWs("/v1/voice"));
-    socket.binaryType = "arraybuffer";
-    liveVoiceWs = socket;
-    await new Promise<void>((resolve, reject) => {
-      socket.addEventListener("open", () => {
-        socket.send(JSON.stringify({ type: "start", sessionId }));
-        resolve();
-      });
-      socket.addEventListener("error", () => reject(new Error("voice ws failed")));
-    });
-    socket.addEventListener("message", handleVoicePayload);
-    socket.addEventListener("close", () => {
-      if (liveVoiceWs === socket) {
-        liveVoiceWs = null;
-      }
-      if (!liveActive) {
-        return;
-      }
-      if (liveReconnects < 1) {
-        liveReconnects += 1;
-        void (async () => {
-          try {
-            const sid = await ensureSession();
-            await bindVoiceSession(sid);
-          } catch {
-            await stopLive();
-            status.textContent = "实时: 连接失败";
-          }
-        })();
-        return;
-      }
-      void stopLive();
-      status.textContent = "实时: 已断开";
-    });
-  };
-
-  const startLive = async (): Promise<void> => {
-    if (liveActive) {
-      await stopLive();
-      return;
-    }
-    dropPetGlance();
-    pttSetupGen += 1;
-    await stopMicGraph();
-    showChatPanel();
-    clearPanelIdleCloseTimer();
-    liveActive = true;
-    liveReconnects = 0;
-    liveHoldMic = false;
-    liveEpoch = 0;
-    liveDropTailUntil = 0;
-    liveBargeGate = createLiveBargeGate();
-    liveBtn.classList.add("is-live");
-    status.textContent = "实时: 连接中";
-    try {
-      const sessionId = await ensureSession();
-      await bindVoiceSession(sessionId);
-      await startLiveMic();
-      status.textContent = "实时: 聆听中";
-    } catch (error) {
-      await stopLive();
-      const name = error instanceof DOMException ? error.name : "";
-      if (name === "NotAllowedError" || name === "NotFoundError" || name === "SecurityError") {
-        status.textContent = "请在系统设置中允许麦克风";
-      } else {
-        status.textContent = "实时: 启动失败";
-      }
+  const clearPttTimer = (): void => {
+    if (pttMaxTimer !== null) {
+      window.clearTimeout(pttMaxTimer);
+      pttMaxTimer = null;
     }
   };
 
   const startPtt = async (pointerId: number): Promise<void> => {
-    if (pttBusy || sendBtn.disabled || pttPointerId !== null) {
+    if (pttPointerId !== null || sendBtn.disabled) {
       return;
     }
     dropPetGlance();
-    if (liveActive) {
-      await stopLive();
+    voice.cancelSpeech();
+    if (voice.isLive()) {
+      await voice.stopLive();
     }
-    pttSetupGen += 1;
-    const gen = pttSetupGen;
+    dropPetGlance();
     pttPointerId = pointerId;
     pttBtn.setPointerCapture(pointerId);
     pttBtn.classList.add("is-recording");
     clearPanelIdleCloseTimer();
     status.textContent = "录音中";
+    petAvatarAttention();
+    petAvatarState("listening");
     try {
-      const chunks: Float32Array[] = [];
-      let collected = 0;
-      let sampleRate = 48000;
-      const capture = await openMicCapture((inputData) => {
-        const maxSamples = Math.ceil(PTT_MAX_SECONDS * sampleRate);
-        if (collected >= maxSamples) {
-          return;
-        }
-        const take = Math.min(inputData.length, maxSamples - collected);
-        chunks.push(new Float32Array(inputData.subarray(0, take)));
-        collected += take;
-        if (collected >= maxSamples) {
-          void finishPtt();
-        }
-      });
-      if (gen !== pttSetupGen) {
-        await closeMicCapture(capture);
-        return;
-      }
-      sampleRate = capture.sampleRate;
-      const maxTimer = window.setTimeout(() => {
+      await voice.startPtt();
+      pttMaxTimer = window.setTimeout(() => {
         void finishPtt();
       }, PTT_MAX_SECONDS * 1000);
-      pttRecording = {
-        capture,
-        chunks,
-        maxTimer
-      };
     } catch (error) {
+      pttPointerId = null;
+      pttBtn.classList.remove("is-recording");
       try {
         if (pttBtn.hasPointerCapture(pointerId)) {
           pttBtn.releasePointerCapture(pointerId);
@@ -1310,8 +959,6 @@ async function bootstrap() {
       } catch {
         // ignore
       }
-      pttPointerId = null;
-      pttBtn.classList.remove("is-recording");
       const name = error instanceof DOMException ? error.name : "";
       if (name === "NotAllowedError" || name === "NotFoundError" || name === "SecurityError") {
         status.textContent = "请在系统设置中允许麦克风";
@@ -1322,36 +969,69 @@ async function bootstrap() {
     }
   };
 
+  const finishPtt = async (): Promise<void> => {
+    if (pttPointerId === null && !pttBtn.classList.contains("is-recording")) {
+      return;
+    }
+    clearPttTimer();
+    const capturedId = pttPointerId;
+    pttPointerId = null;
+    pttBtn.classList.remove("is-recording");
+    if (capturedId !== null) {
+      try {
+        if (pttBtn.hasPointerCapture(capturedId)) {
+          pttBtn.releasePointerCapture(capturedId);
+        }
+      } catch {
+        // ignore
+      }
+    }
+    await voice.finishPtt();
+  };
+
+  const startLive = async (): Promise<void> => {
+    if (voice.isLive()) {
+      await voice.stopLive();
+      return;
+    }
+    dropPetGlance();
+    voice.cancelSpeech();
+    if (pttPointerId !== null) {
+      await finishPtt();
+    }
+    dropPetGlance();
+    showChatPanel();
+    clearPanelIdleCloseTimer();
+    await voice.startLive();
+  };
+
   pttBtn.addEventListener("pointerdown", (event) => {
     if (event.button !== 0) {
       return;
     }
     event.preventDefault();
-    unlockTtsCtx();
+    voice.unlock();
     void startPtt(event.pointerId);
   });
-  pttBtn.addEventListener("pointerup", (event) => {
-    if (pttPointerId !== event.pointerId && !pttRecording) {
-      pttSetupGen += 1;
-      return;
-    }
+  pttBtn.addEventListener("pointerup", () => {
     void finishPtt();
   });
   pttBtn.addEventListener("pointercancel", () => {
     void finishPtt();
   });
   pttBtn.addEventListener("lostpointercapture", () => {
-    if (pttRecording || pttPointerId !== null) {
+    if (pttPointerId !== null) {
       void finishPtt();
     }
   });
 
   liveBtn.addEventListener("click", () => {
-    unlockTtsCtx();
+    voice.unlock();
     void startLive();
   });
 
   try {
+    await refreshAvatar();
     await setPetEmotion(hoshi, pet, config.defaultEmotion, spriteCache);
   } catch {
     status.textContent = "错误: 立绘加载失败";
@@ -1373,8 +1053,12 @@ async function bootstrap() {
       });
     }, 80);
   };
-  status.textContent = "就绪";
-  hideDock(dock);
+  if (status.dataset.live2d === "1") {
+    dock.classList.remove("dock-hidden");
+  } else {
+    status.textContent = "就绪";
+    hideDock(dock);
+  }
   fanMenu.classList.add("fan-hidden");
   fanMenu.setAttribute("aria-hidden", "true");
   sessionPanel.classList.add("hidden");
@@ -1387,55 +1071,6 @@ async function bootstrap() {
   } catch {
     status.textContent = "错误: 初始化会话失败";
   }
-
-  const attachTtsSocket = (): Promise<void> => {
-    ttsSocketGen += 1;
-    const socketGen = ttsSocketGen;
-    if (pttTtsWs) {
-      pttTtsWs.close();
-      pttTtsWs = null;
-    }
-    const socket = new WebSocket(agentWs("/v1/tts"));
-    socket.binaryType = "arraybuffer";
-    pttTtsWs = socket;
-    socket.addEventListener("message", (event) => {
-      if (socketGen !== ttsSocketGen) {
-        return;
-      }
-      if (event.data instanceof ArrayBuffer) {
-        playLivePcm(new Uint8Array(event.data));
-        return;
-      }
-      if (typeof Blob !== "undefined" && event.data instanceof Blob) {
-        void event.data.arrayBuffer().then((buf) => {
-          playLivePcm(new Uint8Array(buf));
-        });
-        return;
-      }
-      if (typeof event.data !== "string") {
-        return;
-      }
-      try {
-        const rec = JSON.parse(event.data) as Record<string, unknown>;
-        if (rec.type === "pcm" && typeof rec.b64 === "string") {
-          playLivePcm(b64ToBytes(rec.b64));
-        }
-        if (rec.type === "error") {
-          status.textContent = `语音: ${String(rec.message ?? "错误")}`;
-          markTtsDone();
-        }
-        if (rec.type === "tts_done") {
-          markTtsDone();
-        }
-      } catch {
-        // ignore
-      }
-    });
-    return new Promise<void>((resolve, reject) => {
-      socket.addEventListener("open", () => resolve());
-      socket.addEventListener("error", () => reject(new Error("tts ws failed")));
-    });
-  };
 
   const paintPetAttach = (): void => {
     petAttachRow.hidden = pendingImages.length === 0;
@@ -1497,10 +1132,12 @@ async function bootstrap() {
     if (!trimmed && images.length === 0) {
       return;
     }
-    unlockTtsCtx();
-    if (liveActive) {
-      await stopLive();
+    voice.unlock();
+    if (voice.isLive()) {
+      await voice.stopLive();
     }
+    // 主动看桌面可能正卡在截图/上传后才开播，用户这一轮必须先把它的 epoch 作废。
+    dropPetGlance();
     if (focusInput) {
       showChatPanel();
     } else {
@@ -1512,87 +1149,38 @@ async function bootstrap() {
     }
     clearFadeTimer();
     clearPanelIdleCloseTimer();
-    activeRunId += 1;
-    const runId = activeRunId;
-    typewriterState.sessionId = runId;
-    typewriterState.doneReceived = false;
-    typewriterState.queue = [];
-    ttsAwaiting = speak;
+    voice.beginTurn(speak && ttsEnabled);
     sendBtn.disabled = true;
     pttBtn.disabled = true;
     status.textContent = "生成中";
-    let openedTts = false;
+    petAvatarAttention();
+    petAvatarState("thinking");
     try {
       const sessionId = await ensureSession();
-      if (screenEnabled && trimmed) {
-        try {
-          const join = await hoshi.glanceWillJoin(sessionId, trimmed);
-          if (join) {
-            const shot = await hoshi.captureScreen();
-            if (shot.ok) {
-              await hoshi.putPetScreen({
-                sessionId,
-                mime: shot.mime,
-                data: shot.data,
-                hash: shot.hash
-              });
-              screenMemory = commitPetScreenUpload(screenMemory, { ok: true, sessionId, hash: shot.hash });
-            }
-          }
-        } catch {
-          /* 截不到就沿用槽里已有的画面 */
-        }
-      }
-      if (speak) {
-        openedTts = true;
-        await attachTtsSocket();
-      }
+      await captureScreenForTurn(sessionId, trimmed);
       await hoshi.chat({ message: trimmed, sessionId, images }, (event: AgentEvent) => {
         consumeEvent(event, {
           onSentence: ({ text, emotion }) => {
-            clearFadeTimer();
-            typewriterState.queue.push({ text, emotion });
-            void processTypewriterQueue(runId);
-            if (speak && pttTtsWs && pttTtsWs.readyState === WebSocket.OPEN) {
-              pttTtsWs.send(JSON.stringify({ type: "speak", text }));
-            }
+            voice.say(text, emotion);
           },
           onEmotion: (emotion) => {
             void setPetEmotion(hoshi, pet, emotion, spriteCache);
           },
           onDone: () => {
-            typewriterState.doneReceived = true;
-            void finalizeDoneIfReady(runId);
+            voice.endTurn();
             void refreshSessions();
-            if (speak && pttTtsWs && pttTtsWs.readyState === WebSocket.OPEN) {
-              pttTtsWs.send(JSON.stringify({ type: "finish" }));
-            }
           },
           onError: (msg) => {
             status.textContent = `错误: ${msg}`;
-            typewriterState.doneReceived = false;
-            typewriterState.queue = [];
-            typewriterState.sessionId = activeRunId + 1;
-            activeRunId = typewriterState.sessionId;
-            void setPetEmotion(hoshi, pet, config.defaultEmotion, spriteCache);
+            voice.failTurn();
             resetPanelIdleCloseTimer();
-            markTtsDone();
-            if (openedTts) {
-              pttTtsWs?.close();
-              pttTtsWs = null;
-            }
           }
         });
       });
     } catch (error) {
       const msg = error instanceof Error ? error.message : "未知错误";
       status.textContent = `错误: ${msg}`;
-      void setPetEmotion(hoshi, pet, config.defaultEmotion, spriteCache);
-      markTtsDone();
-      if (openedTts) {
-        pttTtsWs?.close();
-        pttTtsWs = null;
-      }
+      voice.failTurn();
     } finally {
       sendBtn.disabled = false;
       pttBtn.disabled = false;
@@ -1619,10 +1207,8 @@ async function bootstrap() {
       return;
     }
     const shouldSpeak =
-      pttSpeakNext &&
       ((await hoshi.getSettings()) as { voice?: { ttsEnabled?: boolean } }).voice?.ttsEnabled !==
-        false;
-    pttSpeakNext = false;
+      false;
     const images = pendingImages.map(({ mime, data }) => ({ mime, data }));
     input.value = "";
     input.style.height = "";
@@ -1706,7 +1292,17 @@ async function bootstrap() {
   }
 
   function screenMaySetStatus(): boolean {
-    return !sendBtn.disabled && !pttBusy && pttPointerId === null && !pttRecording && !pttFinishing && !liveActive;
+    return !sendBtn.disabled && !voice.busy() && pttPointerId === null;
+  }
+
+  /** 用户这一轮的任何活动（输入、PTT、实时、正在播报）都优先于主动看桌面。 */
+  function petSpeechBusy(): boolean {
+    return (
+      sendBtn.disabled ||
+      voice.busy() ||
+      input.value.trim().length > 0 ||
+      !voice.idle()
+    );
   }
 
   function stopScreenLoop(): void {
@@ -1726,20 +1322,11 @@ async function bootstrap() {
     }
     glanceEpoch += 1;
     glanceBusy = false;
+    const glanceRun = glanceSpeechRun;
+    glanceSpeechRun = 0;
     hoshi.abortGlance();
-    if (glanceRunId !== 0 && typewriterState.sessionId === glanceRunId) {
-      activeRunId += 1;
-      typewriterState.sessionId = activeRunId;
-      typewriterState.queue = [];
-      typewriterState.doneReceived = false;
-      glanceRunId = 0;
-    }
-    if (glanceOwnsTts) {
-      glanceOwnsTts = false;
-      ttsSocketGen += 1;
-      pttTtsWs?.close();
-      pttTtsWs = null;
-      ttsAwaiting = false;
+    if (glanceRun !== 0 && voice.activeRun() === glanceRun) {
+      voice.cancelSpeech();
     }
   }
 
@@ -1754,49 +1341,13 @@ async function bootstrap() {
   }
 
   async function speakGlance(sessionId: string): Promise<void> {
-    if (!hoshi) {
+    if (!hoshi || petSpeechBusy()) {
       return;
     }
     glanceEpoch += 1;
     const epoch = glanceEpoch;
     glanceBusy = true;
-    let spoke = false;
-    let runId = 0;
-    const pendingSpeak: string[] = [];
-    let ttsReady = false;
-    let ttsOpening: Promise<void> | null = null;
-    const sendSpeak = (text: string): void => {
-      if (pttTtsWs && pttTtsWs.readyState === WebSocket.OPEN) {
-        pttTtsWs.send(JSON.stringify({ type: "speak", text }));
-      }
-    };
-    const ensureGlanceTts = (): Promise<void> => {
-      if (!ttsEnabled) {
-        return Promise.resolve();
-      }
-      if (!ttsOpening) {
-        glanceOwnsTts = true;
-        ttsAwaiting = true;
-        ttsOpening = attachTtsSocket()
-          .then(() => {
-            if (epoch !== glanceEpoch) {
-              return;
-            }
-            ttsReady = true;
-            for (const text of pendingSpeak.splice(0, pendingSpeak.length)) {
-              sendSpeak(text);
-            }
-          })
-          .catch(() => {
-            if (epoch !== glanceEpoch) {
-              return;
-            }
-            glanceOwnsTts = false;
-            ttsAwaiting = false;
-          });
-      }
-      return ttsOpening;
-    };
+    let began = false;
     try {
       await hoshi.glance(sessionId, (event) => {
         if (epoch !== glanceEpoch) {
@@ -1804,59 +1355,35 @@ async function bootstrap() {
         }
         consumeEvent(event, {
           onSentence: ({ text, emotion }) => {
-            if (!spoke) {
-              spoke = true;
+            if (!began) {
+              // 截图/上传期间用户可能已经开口，别把这一轮的用户语音顶掉。
+              if (petSpeechBusy()) {
+                hoshi.abortGlance();
+                return;
+              }
+              began = true;
               screenSpokenAt = notePetScreenSpoken(screenSpokenAt, true, Date.now());
               openGlanceDock();
-              activeRunId += 1;
-              runId = activeRunId;
-              glanceRunId = runId;
-              typewriterState.sessionId = runId;
-              typewriterState.doneReceived = false;
-              typewriterState.queue = [];
+              glanceSpeechRun = voice.beginTurn(ttsEnabled).run;
             }
-            clearFadeTimer();
-            typewriterState.queue.push({ text, emotion });
-            void processTypewriterQueue(runId);
-            if (!ttsEnabled) {
-              return;
-            }
-            if (ttsReady) {
-              sendSpeak(text);
-              return;
-            }
-            pendingSpeak.push(text);
-            void ensureGlanceTts();
+            voice.say(text, emotion);
           },
           onEmotion: (emotion) => {
             void setPetEmotion(hoshi, pet, emotion, spriteCache);
           },
           onDone: () => {
-            if (!spoke) {
+            if (!began) {
               return;
             }
-            typewriterState.doneReceived = true;
-            void finalizeDoneIfReady(runId);
-            if (!ttsEnabled) {
-              return;
-            }
-            void ensureGlanceTts().then(() => {
-              if (epoch !== glanceEpoch || !pttTtsWs || pttTtsWs.readyState !== WebSocket.OPEN) {
-                return;
-              }
-              pttTtsWs.send(JSON.stringify({ type: "finish" }));
-            });
+            voice.endTurn();
+            void refreshSessions();
           },
           onError: (message) => {
             if (screenMaySetStatus()) {
               status.textContent = message;
             }
-            if (glanceOwnsTts) {
-              glanceOwnsTts = false;
-              ttsSocketGen += 1;
-              pttTtsWs?.close();
-              pttTtsWs = null;
-              ttsAwaiting = false;
+            if (began) {
+              voice.failTurn();
             }
           }
         });
@@ -1865,6 +1392,9 @@ async function bootstrap() {
       const aborted = error instanceof Error && error.name === "AbortError";
       if (epoch !== glanceEpoch || aborted) {
         return;
+      }
+      if (began) {
+        voice.failTurn();
       }
       if (screenMaySetStatus()) {
         status.textContent = error instanceof Error ? error.message : "看桌面失败";
@@ -1909,12 +1439,12 @@ async function bootstrap() {
         lastSpokenAt: screenSpokenAt,
         cooldownMs: limits.cooldownMs,
         busy: {
-          live: liveActive,
-          holding: pttBusy || pttFinishing || pttPointerId !== null || pttRecording !== null,
+          live: voice.isLive(),
+          holding: pttPointerId !== null,
           draft: input.value.trim().length > 0,
           generating: sendBtn.disabled,
-          typing: typewriterState.running || typewriterState.queue.length > 0,
-          speaking: ttsAwaiting,
+          typing: !voice.idle(),
+          speaking: !voice.idle(),
           glancing: glanceBusy
         }
       });
@@ -1923,7 +1453,8 @@ async function bootstrap() {
       } else if (plan.status && screenMaySetStatus()) {
         status.textContent = plan.status;
       }
-      if (plan.upload && shot.ok) {
+      // 看桌面之前也上报一次：画面相同只是刷新帧的新鲜度，否则静态桌面会让画面过期。
+      if (shot.ok && (plan.upload || plan.glance)) {
         try {
           await hoshi.putPetScreen({
             sessionId,
@@ -1941,7 +1472,7 @@ async function bootstrap() {
     } finally {
       screenCaptureBusy = false;
     }
-    if (wantGlance && screenEnabled && !glanceBusy) {
+    if (wantGlance && screenEnabled && !glanceBusy && !petSpeechBusy()) {
       await speakGlance(glanceSession);
     }
   }

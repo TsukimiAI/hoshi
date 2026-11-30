@@ -1,0 +1,506 @@
+interface VoiceClientHooks {
+  getSessionId: () => Promise<string>;
+  display: (
+    text: string,
+    emotion: Emotion,
+    alive: () => boolean,
+    first: boolean
+  ) => Promise<void>;
+  emotion: (emotion: Emotion) => void;
+  state: (state: Live2dDriverState) => void;
+  speechIdle: () => void;
+  status: (text: string) => void;
+  gapMs: () => number;
+  speakEnabled: () => boolean;
+  transcribe: (audioWavBase64: string, sessionId: string) => Promise<string>;
+  submit: (text: string, speak: boolean) => Promise<void>;
+  live: (active: boolean) => void;
+  pttBusy: (busy: boolean) => void;
+  finalText: (text: string) => void;
+  /** 实时轮开轮前补拍一张截图（服务端取图前会短暂等它落地）。 */
+  refreshScreen?: (text: string) => void;
+}
+
+interface VoiceScopeLite {
+  sessionId: string;
+  turnId: string;
+  generation: number;
+}
+
+/**
+ * 实时语音 + 按住说话的唯一入口。index.ts 不再自己管 WS、麦克风、打断标志。
+ * 协议类型与 packages/shared/src/voice.ts 同步（渲染端是经典脚本，不能 import）。
+ */
+class VoiceClient {
+  private readonly hooks: VoiceClientHooks;
+  private readonly speech: VoiceSpeech;
+  private baseUrl = "";
+  private token = "";
+  private ws: WebSocket | null = null;
+  private live = false;
+  private reconnects = 0;
+  private scope: VoiceScopeLite | null = null;
+  private audioRate = 22050;
+  private mic: MicCapture | null = null;
+  private resampler = new StreamingResampler();
+  private resamplerRate = 0;
+  private bargeGate = createLiveBargeGate();
+  private bargeBuffer: BargeBuffer | null = null;
+  private holdMic = false;
+  private dropTailUntil = 0;
+
+  private pttCapture: MicCapture | null = null;
+  private pttChunks: Float32Array[] = [];
+  private pttRecording = false;
+  private pttTranscribing = false;
+
+  constructor(hooks: VoiceClientHooks) {
+    this.hooks = hooks;
+    this.speech = new VoiceSpeech({
+      display: hooks.display,
+      emotion: hooks.emotion,
+      state: hooks.state,
+      idle: hooks.speechIdle,
+      error: (message) => hooks.status(`语音: ${message}`),
+      drained: () => this.onAudioDrained(),
+      gapMs: hooks.gapMs
+    });
+  }
+
+  configure(baseUrl: string, token: string): void {
+    this.baseUrl = baseUrl;
+    this.token = token;
+    this.speech.configure(this.wsUrl("/v1/tts"));
+  }
+
+  unlock(): void {
+    this.speech.unlock();
+  }
+
+  beginTurn(speak: boolean): { run: number; generation: number } {
+    return this.speech.begin("tts", speak);
+  }
+
+  say(text: string, emotion: Emotion): void {
+    this.speech.say(text, emotion);
+  }
+
+  endTurn(): void {
+    this.speech.end();
+  }
+
+  failTurn(message?: string): void {
+    this.speech.fail(message);
+  }
+
+  cancelSpeech(): void {
+    this.speech.cancel();
+  }
+
+  stopAudio(): void {
+    this.speech.stopAudio();
+  }
+
+  idle(): boolean {
+    return this.speech.idle();
+  }
+
+  activeRun(): number {
+    return this.speech.activeRun();
+  }
+
+  busy(): boolean {
+    return this.live || this.pttRecording || this.pttTranscribing || !this.speech.idle();
+  }
+
+  isLive(): boolean {
+    return this.live;
+  }
+
+  async toggleLive(): Promise<void> {
+    if (this.live) {
+      await this.stopLive();
+      return;
+    }
+    await this.startLive();
+  }
+
+  /** 切会话/删会话时必须先停实时，否则还绑着旧 sessionId。 */
+  async reset(): Promise<void> {
+    await this.stopLive();
+    this.scope = null;
+    this.closeSocket();
+  }
+
+  async startLive(): Promise<void> {
+    const sessionId = await this.hooks.getSessionId();
+    this.live = true;
+    this.reconnects = 0;
+    this.holdMic = false;
+    this.dropTailUntil = 0;
+    this.bargeGate = createLiveBargeGate();
+    this.bargeBuffer = null;
+    this.hooks.live(true);
+    this.hooks.status("实时: 连接中");
+    try {
+      await this.openSocket(sessionId);
+      this.send({ type: "live_start" });
+      await this.startMic();
+      this.hooks.status("实时: 聆听中");
+    } catch (error) {
+      await this.stopLive();
+      const name = error instanceof DOMException ? error.name : "";
+      if (name === "NotAllowedError" || name === "NotFoundError" || name === "SecurityError") {
+        this.hooks.status("请在系统设置中允许麦克风");
+      } else {
+        this.hooks.status("实时: 启动失败");
+      }
+    }
+  }
+
+  async stopLive(): Promise<void> {
+    const wasLive = this.live;
+    this.live = false;
+    this.holdMic = false;
+    this.dropTailUntil = 0;
+    this.bargeBuffer = null;
+    this.scope = null;
+    this.hooks.live(false);
+    this.speech.cancel();
+    this.closeSocket();
+    await this.stopMic();
+    if (wasLive) {
+      this.hooks.status("就绪");
+    }
+  }
+
+  async startPtt(): Promise<void> {
+    if (this.pttRecording || this.pttTranscribing) {
+      return;
+    }
+    this.pttChunks = [];
+    const capture = await openMicCapture((input) => {
+      this.pttChunks.push(new Float32Array(input));
+    });
+    this.pttCapture = capture;
+    this.pttRecording = true;
+  }
+
+  async finishPtt(): Promise<void> {
+    if (this.pttTranscribing) {
+      return;
+    }
+    const capture = this.pttCapture;
+    const chunks = this.pttChunks;
+    this.pttCapture = null;
+    this.pttChunks = [];
+    this.pttRecording = false;
+    if (!capture) {
+      return;
+    }
+    await closeMicCapture(capture);
+    const total = chunks.reduce((n, chunk) => n + chunk.length, 0);
+    const merged = new Float32Array(total);
+    let offset = 0;
+    for (const chunk of chunks) {
+      merged.set(chunk, offset);
+      offset += chunk.length;
+    }
+    const samples = resampleLinear(merged, capture.sampleRate, PTT_SAMPLE_RATE);
+    const duration = samples.length / PTT_SAMPLE_RATE;
+    if (duration < PTT_MIN_SECONDS || pcmRms(samples) < PTT_SILENCE_RMS) {
+      this.hooks.status("未识别到语音");
+      return;
+    }
+    this.pttTranscribing = true;
+    this.hooks.pttBusy(true);
+    this.hooks.status("识别中");
+    this.hooks.state("thinking");
+    let submitted = false;
+    try {
+      const sessionId = await this.hooks.getSessionId();
+      const wav = encodePcm16MonoWav(floatToPcm16(samples), PTT_SAMPLE_RATE);
+      const text = await this.hooks.transcribe(u8ToBase64(wav), sessionId);
+      if (!text) {
+        this.hooks.status("未识别到语音");
+        return;
+      }
+      submitted = true;
+      await this.hooks.submit(text, true);
+    } catch (error) {
+      if (error instanceof Error && error.name === "AbortError") {
+        this.hooks.status("识别超时");
+      } else {
+        this.hooks.status(`错误: ${error instanceof Error ? error.message : "识别失败"}`);
+      }
+    } finally {
+      this.pttTranscribing = false;
+      this.hooks.pttBusy(false);
+      if (!submitted) {
+        this.hooks.state("idle");
+      }
+    }
+  }
+
+  private wsUrl(path: string): string {
+    const base = `${this.baseUrl.replace(/^http/, "ws")}${path}`;
+    const token = encodeURIComponent(this.token);
+    return `${base}${path.includes("?") ? "&" : "?"}token=${token}`;
+  }
+
+  private send(message: object): void {
+    const socket = this.ws;
+    if (socket && socket.readyState === WebSocket.OPEN) {
+      socket.send(JSON.stringify(message));
+    }
+  }
+
+  private sendPcm(samples: Float32Array): void {
+    const socket = this.ws;
+    if (!socket || socket.readyState !== WebSocket.OPEN) {
+      return;
+    }
+    const pcm = floatToPcm16(samples);
+    socket.send(new Uint8Array(pcm.buffer, pcm.byteOffset, pcm.byteLength));
+  }
+
+  private async openSocket(sessionId: string): Promise<void> {
+    this.closeSocket();
+    const socket = new WebSocket(this.wsUrl("/v1/voice"));
+    socket.binaryType = "arraybuffer";
+    this.ws = socket;
+    await new Promise<void>((resolve, reject) => {
+      socket.addEventListener(
+        "open",
+        () => {
+          socket.send(JSON.stringify({ type: "hello", sessionId }));
+          resolve();
+        },
+        { once: true }
+      );
+      socket.addEventListener("error", () => reject(new Error("voice ws failed")), {
+        once: true
+      });
+    });
+    socket.addEventListener("message", (event) => this.onPayload(event.data));
+    socket.addEventListener("close", () => this.onSocketClose(socket));
+  }
+
+  private closeSocket(): void {
+    const socket = this.ws;
+    this.ws = null;
+    if (socket) {
+      try {
+        socket.close();
+      } catch {
+        // 已断开
+      }
+    }
+  }
+
+  private onSocketClose(socket: WebSocket): void {
+    if (this.ws === socket) {
+      this.ws = null;
+    }
+    if (!this.live) {
+      return;
+    }
+    if (this.reconnects < 1) {
+      this.reconnects += 1;
+      void (async () => {
+        try {
+          const sessionId = await this.hooks.getSessionId();
+          await this.openSocket(sessionId);
+          this.send({ type: "live_start" });
+        } catch {
+          await this.stopLive();
+          this.hooks.status("实时: 连接失败");
+        }
+      })();
+      return;
+    }
+    void this.stopLive();
+    this.hooks.status("实时: 已断开");
+  }
+
+  private async startMic(): Promise<void> {
+    await this.stopMic();
+    const capture = await openMicCapture((input, rate) => this.onMicFrame(input, rate));
+    if (!this.live) {
+      await closeMicCapture(capture);
+      return;
+    }
+    this.mic = capture;
+    this.resampler.configure(capture.sampleRate, PTT_SAMPLE_RATE);
+    this.resamplerRate = capture.sampleRate;
+    this.bargeBuffer = new BargeBuffer(PTT_SAMPLE_RATE);
+  }
+
+  private async stopMic(): Promise<void> {
+    const capture = this.mic;
+    this.mic = null;
+    await closeMicCapture(capture);
+  }
+
+  private onMicFrame(input: Float32Array, rate: number): void {
+    if (!this.live) {
+      return;
+    }
+    if (this.resamplerRate !== rate) {
+      this.resampler.configure(rate, PTT_SAMPLE_RATE);
+      this.resamplerRate = rate;
+    }
+    const resampled = this.resampler.push(input);
+    if (resampled.length === 0) {
+      return;
+    }
+    if (Date.now() < this.dropTailUntil) {
+      return;
+    }
+    const frameMs = (resampled.length / PTT_SAMPLE_RATE) * 1000;
+    const tick = tickLiveBargeGate(this.bargeGate, pcmRms(resampled), frameMs, this.holdMic);
+    if (tick.barge) {
+      this.handleBarge(resampled);
+      return;
+    }
+    if (!tick.send) {
+      this.bargeBuffer?.push(resampled);
+      return;
+    }
+    if (this.bargeBuffer) {
+      this.bargeBuffer.clear();
+    }
+    this.sendPcm(resampled);
+  }
+
+  private handleBarge(latest: Float32Array): void {
+    this.holdMic = false;
+    this.dropTailUntil = Date.now() + LIVE_BARGE_TAIL_MS;
+    this.bargeGate = createLiveBargeGate();
+    this.speech.cancel();
+    this.hooks.state("listening");
+    if (this.scope) {
+      this.send({ type: "barge", scope: this.scope });
+    }
+    // 门控期间被扣住的用户语音补发回去，别把打断后的开头吃掉。
+    const buffer = this.bargeBuffer;
+    this.bargeBuffer = new BargeBuffer(PTT_SAMPLE_RATE);
+    if (!buffer) {
+      return;
+    }
+    buffer.push(latest);
+    const replay = buffer.drain();
+    if (replay.length > 0) {
+      this.sendPcm(replay);
+    }
+  }
+
+  private onPayload(data: ArrayBuffer | Blob | string): void {
+    if (typeof data !== "string") {
+      if (data instanceof ArrayBuffer) {
+        this.onAudio(data);
+      } else if (typeof Blob !== "undefined" && data instanceof Blob) {
+        void data.arrayBuffer().then((buf) => this.onAudio(buf));
+      }
+      return;
+    }
+    let rec: Record<string, unknown>;
+    try {
+      rec = JSON.parse(data) as Record<string, unknown>;
+    } catch {
+      return;
+    }
+    if (typeof rec.scope === "object" && rec.scope) {
+      this.scope = rec.scope as VoiceScopeLite;
+    }
+    const type = String(rec.type ?? "");
+    if (type === "ready") {
+      this.hooks.status(
+        rec.asr === "whisper" ? "实时: 聆听中（本机）" : "实时: 聆听中（云端流式）"
+      );
+      return;
+    }
+    if (type === "status") {
+      this.onStatus(String(rec.phase ?? ""));
+      return;
+    }
+    if (type === "partial") {
+      const text = String(rec.text ?? "").trim();
+      if (text) {
+        this.hooks.status(`实时: ${text}`);
+      }
+      return;
+    }
+    if (type === "final") {
+      const text = String(rec.text ?? "").trim();
+      if (text) {
+        this.hooks.finalText(text);
+        // 服务端这就要取屏幕了，补拍要立刻发出去，别等它空手。
+        this.hooks.refreshScreen?.(text);
+      }
+      return;
+    }
+    if (type === "sentence") {
+      this.speech.say(String(rec.text ?? ""), rec.emotion as Emotion);
+      return;
+    }
+    if (type === "emotion") {
+      this.hooks.emotion(rec.emotion as Emotion);
+      return;
+    }
+    if (type === "audio_begin") {
+      const rate = Number(rec.sampleRate);
+      if (Number.isFinite(rate) && rate > 0) {
+        this.audioRate = rate;
+      }
+      return;
+    }
+    if (type === "audio_end" || type === "audio_skip") {
+      return;
+    }
+    if (type === "turn_done") {
+      this.speech.end();
+      return;
+    }
+    if (type === "error") {
+      this.hooks.status(`实时: ${String(rec.message ?? "错误")}`);
+      this.hooks.state("idle");
+      this.holdMic = false;
+      this.speech.fail();
+    }
+  }
+
+  private onStatus(phase: string): void {
+    if (phase === "idle") {
+      void this.stopLive();
+      return;
+    }
+    if (phase === "listening") {
+      this.holdMic = false;
+      this.dropTailUntil = 0;
+      this.hooks.state("listening");
+      return;
+    }
+    if (phase === "thinking") {
+      this.holdMic = true;
+      this.bargeGate = createLiveBargeGate();
+      this.hooks.state("thinking");
+      this.speech.begin("remote", this.hooks.speakEnabled());
+      return;
+    }
+    if (phase === "speaking") {
+      this.hooks.state("speaking");
+    }
+  }
+
+  private onAudio(pcm: ArrayBuffer): void {
+    this.speech.pushAudio(pcm.slice(0), this.audioRate);
+  }
+
+  private onAudioDrained(): void {
+    if (!this.live || !this.scope) {
+      return;
+    }
+    this.send({ type: "playback_done", scope: this.scope, reason: "drained" });
+  }
+}

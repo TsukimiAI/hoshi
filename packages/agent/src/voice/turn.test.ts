@@ -1,13 +1,9 @@
 import { describe, expect, it } from "vitest";
 import {
-  BARGE_HOLD_MS,
-  BARGE_RMS,
-  createBargeGate,
   decideAsrFinal,
   nextTurnFromFinally,
   playbackWatchdogMs,
-  shouldAcceptTtsEnd,
-  tickBargeGate
+  shouldAcceptPlaybackDone
 } from "./turn";
 
 describe("playbackWatchdogMs", () => {
@@ -47,11 +43,17 @@ describe("decideAsrFinal", () => {
   });
 });
 
-describe("shouldAcceptTtsEnd", () => {
+describe("shouldAcceptPlaybackDone", () => {
   it("只接受当前世代的自然播完", () => {
-    expect(shouldAcceptTtsEnd({ awaitingDrain: true, epoch: 3, msgEpoch: 3 })).toBe(true);
-    expect(shouldAcceptTtsEnd({ awaitingDrain: true, epoch: 3, msgEpoch: 2 })).toBe(false);
-    expect(shouldAcceptTtsEnd({ awaitingDrain: false, epoch: 3, msgEpoch: 3 })).toBe(false);
+    expect(shouldAcceptPlaybackDone({ awaitingDrain: true, scopeGeneration: 3, msgGeneration: 3 })).toBe(
+      true
+    );
+    expect(shouldAcceptPlaybackDone({ awaitingDrain: true, scopeGeneration: 3, msgGeneration: 2 })).toBe(
+      false
+    );
+    expect(shouldAcceptPlaybackDone({ awaitingDrain: false, scopeGeneration: 3, msgGeneration: 3 })).toBe(
+      false
+    );
   });
 });
 
@@ -102,36 +104,5 @@ describe("nextTurnFromFinally", () => {
         awaitingDrain: true
       })
     ).toEqual({ start: null, clearBusy: false, enterListening: false });
-  });
-});
-
-describe("tickBargeGate", () => {
-  it("短促超阈值不送音频也不打断", () => {
-    const gate = createBargeGate();
-    const tick = tickBargeGate(gate, BARGE_RMS, 80, true);
-    expect(tick).toEqual({ send: false, barge: false });
-  });
-
-  it("连续约 500ms 才打断，停播前样本不进入待发送", () => {
-    const gate = createBargeGate();
-    let barge = false;
-    let send = false;
-    for (let i = 0; i < 6; i += 1) {
-      const tick = tickBargeGate(gate, BARGE_RMS, 100, true);
-      if (tick.send) {
-        send = true;
-      }
-      if (tick.barge) {
-        barge = true;
-      }
-    }
-    expect(send).toBe(false);
-    expect(barge).toBe(true);
-    expect(BARGE_HOLD_MS).toBe(500);
-  });
-
-  it("未持麦时直通", () => {
-    const gate = createBargeGate();
-    expect(tickBargeGate(gate, 0, 20, false)).toEqual({ send: true, barge: false });
   });
 });

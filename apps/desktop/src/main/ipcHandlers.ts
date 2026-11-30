@@ -1,4 +1,4 @@
-import { dialog, ipcMain, shell, type BrowserWindow, type WebContents } from "electron";
+import { BrowserWindow, dialog, ipcMain, screen, shell, type WebContents } from "electron";
 import { copyFileSync, existsSync, mkdirSync, readFileSync, writeFileSync } from "node:fs";
 import { extname, join } from "node:path";
 import {
@@ -10,7 +10,8 @@ import {
   type McpServerConfig,
   type PersonaConfig
 } from "@hoshi/agent";
-import { PET_SCREEN, petScreenIntervalMs, petScreenUnchanged, resolveHoshiSettings, type HoshiSettings } from "@hoshi/shared";
+import { AVATAR_SCALE_MAX, AVATAR_SCALE_MIN, DEFAULT_LIVE2D_AUTO, PET_SCREEN, petScreenIntervalMs, petScreenUnchanged, resolveHoshiSettings, type HoshiSettings, type Live2dAutoToggles, type Live2dManifestResult } from "@hoshi/shared";
+import { buildLive2dManifest } from "./live2d/manifest";
 import {
   deleteWhisperModelFiles,
   downloadWhisperModel,
@@ -18,6 +19,7 @@ import {
   whisperCacheState
 } from "./whisperAssets";
 import { saveHoshiSettings } from "./settingsStore";
+import { scalePetWindow } from "./petWindow";
 import {
   listWallpaperHistory,
   readWallpaperDataUrl,
@@ -128,7 +130,7 @@ export function registerMainIpc(deps: IpcDeps): void {
   const setWallpaperEnabled = (wallpaper: boolean): void => {
     deps.setSettings({
       ...deps.getSettings(),
-      appearance: { wallpaper }
+      appearance: { ...deps.getSettings().appearance, wallpaper }
     });
     saveHoshiSettings(deps.userDataDir, deps.getSettings());
     deps.pushSettings();
@@ -149,6 +151,224 @@ export function registerMainIpc(deps: IpcDeps): void {
     useWallpaperHistory(deps.userDataDir, typeof id === "string" ? id : "");
     setWallpaperEnabled(true);
     return { ok: true as const };
+  });
+
+  ipcMain.handle("hoshi:set-avatar", (_event, mode: unknown) => {
+    const avatar = mode === "live2d" ? "live2d" : "sprite";
+    const settings = deps.getSettings();
+    deps.setSettings({
+      ...settings,
+      appearance: { ...settings.appearance, avatar }
+    });
+    saveHoshiSettings(deps.userDataDir, deps.getSettings());
+    deps.pushSettings();
+    return deps.getSettings().appearance;
+  });
+
+  ipcMain.handle("hoshi:pick-live2d-dir", async () => {
+    const parent = deps.getSettingsWindow() ?? deps.getMainWindow();
+    const picked =
+      parent && !parent.isDestroyed()
+        ? await dialog.showOpenDialog(parent, { properties: ["openDirectory"] })
+        : await dialog.showOpenDialog({ properties: ["openDirectory"] });
+    const dir = picked.canceled ? "" : picked.filePaths[0] ?? "";
+    if (!dir) {
+      return { ok: false as const };
+    }
+    const settings = deps.getSettings();
+    deps.setSettings({
+      ...settings,
+      appearance: {
+        ...settings.appearance,
+        live2dDir: dir,
+        live2dLibrary: settings.appearance.live2dLibrary.includes(dir)
+          ? settings.appearance.live2dLibrary
+          : [...settings.appearance.live2dLibrary, dir]
+      }
+    });
+    saveHoshiSettings(deps.userDataDir, deps.getSettings());
+    deps.pushSettings();
+    return { ok: true as const, dir };
+  });
+
+  ipcMain.handle("hoshi:use-live2d-dir", (_event, dir: unknown) => {
+    if (typeof dir !== "string") {
+      return { ok: false as const };
+    }
+    const next = dir.trim();
+    const settings = deps.getSettings();
+    const stored = settings.appearance.live2dLibrary.find((item) => item.trim() === next);
+    if (!next || !stored) {
+      return { ok: false as const };
+    }
+    if (settings.appearance.live2dDir !== stored) {
+      deps.setSettings({
+        ...settings,
+        appearance: { ...settings.appearance, live2dDir: stored }
+      });
+      saveHoshiSettings(deps.userDataDir, deps.getSettings());
+      deps.pushSettings();
+    }
+    return { ok: true as const };
+  });
+
+  ipcMain.handle("hoshi:remove-live2d-dir", (_event, dir: unknown) => {
+    if (typeof dir !== "string") {
+      return { ok: false as const };
+    }
+    const next = dir.trim();
+    const settings = deps.getSettings();
+    const live2dLibrary = settings.appearance.live2dLibrary.filter((item) => item.trim() !== next);
+    const live2dDir = settings.appearance.live2dDir.trim() === next ? "" : settings.appearance.live2dDir;
+    deps.setSettings({
+      ...settings,
+      appearance: { ...settings.appearance, live2dDir, live2dLibrary }
+    });
+    saveHoshiSettings(deps.userDataDir, deps.getSettings());
+    deps.pushSettings();
+    return { ok: true as const };
+  });
+
+  ipcMain.handle("hoshi:set-avatar-scale", (_event, value: unknown) => {
+    const settings = deps.getSettings();
+    const n = typeof value === "number" ? value : Number(value);
+    const avatarScale = Number.isFinite(n)
+      ? Math.min(AVATAR_SCALE_MAX, Math.max(AVATAR_SCALE_MIN, Math.round(n * 100) / 100))
+      : settings.appearance.avatarScale;
+    deps.setSettings({
+      ...settings,
+      appearance: { ...settings.appearance, avatarScale }
+    });
+    saveHoshiSettings(deps.userDataDir, deps.getSettings());
+    scalePetWindow(deps.getMainWindow(), avatarScale);
+    deps.pushSettings();
+    return deps.getSettings().appearance;
+  });
+
+  ipcMain.handle("hoshi:play-live2d-preset", (_event, kind: unknown, name: unknown) => {
+    if (
+      (kind !== "face" && kind !== "pose" && kind !== "motion") ||
+      typeof name !== "string" ||
+      !name.trim()
+    ) {
+      return { ok: false as const };
+    }
+    const win = deps.getMainWindow();
+    if (!win || win.isDestroyed()) {
+      return { ok: false as const };
+    }
+    win.webContents.send("hoshi:live2d-preset", kind, name.trim());
+    return { ok: true as const };
+  });
+
+  ipcMain.handle("hoshi:set-live2d-appearance", (_event, dir: unknown, names: unknown) => {
+    if (typeof dir !== "string" || !dir.trim() || !Array.isArray(names)) {
+      return { ok: false as const };
+    }
+    const key = dir.trim();
+    const list: string[] = [];
+    for (const item of names) {
+      if (typeof item === "string" && item.trim() && !list.includes(item.trim())) {
+        list.push(item.trim());
+      }
+    }
+    const settings = deps.getSettings();
+    const live2dAppearance = { ...settings.appearance.live2dAppearance };
+    if (list.length > 0) {
+      live2dAppearance[key] = list;
+    } else {
+      delete live2dAppearance[key];
+    }
+    deps.setSettings({
+      ...settings,
+      appearance: { ...settings.appearance, live2dAppearance }
+    });
+    saveHoshiSettings(deps.userDataDir, deps.getSettings());
+    deps.pushSettings();
+    return { ok: true as const, appearance: deps.getSettings().appearance };
+  });
+
+  ipcMain.handle("hoshi:set-live2d-framing", (_event, value: unknown) => {
+    if (value !== "auto" && value !== "full" && value !== "half") {
+      return { ok: false as const };
+    }
+    const settings = deps.getSettings();
+    deps.setSettings({
+      ...settings,
+      appearance: { ...settings.appearance, live2dFraming: value }
+    });
+    saveHoshiSettings(deps.userDataDir, deps.getSettings());
+    deps.pushSettings();
+    return { ok: true as const, appearance: deps.getSettings().appearance };
+  });
+
+  ipcMain.handle("hoshi:set-live2d-auto", (_event, dir: unknown, toggles: unknown) => {
+    if (typeof dir !== "string" || !dir.trim() || typeof toggles !== "object" || toggles === null) {
+      return { ok: false as const };
+    }
+    const input = toggles as Record<string, unknown>;
+    const next: Live2dAutoToggles = { ...DEFAULT_LIVE2D_AUTO };
+    for (const field of Object.keys(DEFAULT_LIVE2D_AUTO) as Array<keyof Live2dAutoToggles>) {
+      if (typeof input[field] === "boolean") {
+        next[field] = input[field];
+      }
+    }
+    const settings = deps.getSettings();
+    const live2dAuto = { ...settings.appearance.live2dAuto, [dir.trim()]: next };
+    deps.setSettings({
+      ...settings,
+      appearance: { ...settings.appearance, live2dAuto }
+    });
+    saveHoshiSettings(deps.userDataDir, deps.getSettings());
+    deps.pushSettings();
+    return { ok: true as const, appearance: deps.getSettings().appearance };
+  });
+
+  ipcMain.handle("hoshi:cursor-point", (event) => {
+    const cursor = screen.getCursorScreenPoint();
+    const win = BrowserWindow.fromWebContents(event.sender);
+    const bounds = win && !win.isDestroyed() ? win.getContentBounds() : { x: 0, y: 0 };
+    return { x: cursor.x - bounds.x, y: cursor.y - bounds.y };
+  });
+
+  ipcMain.handle("hoshi:clear-live2d-dir", () => {
+    const settings = deps.getSettings();
+    deps.setSettings({
+      ...settings,
+      appearance: { ...settings.appearance, live2dDir: "" }
+    });
+    saveHoshiSettings(deps.userDataDir, deps.getSettings());
+    deps.pushSettings();
+    return { ok: true as const };
+  });
+
+  ipcMain.handle("hoshi:set-live2d-mode", (_event, mode: unknown) => {
+    const live2dMode = mode === "emotion" || mode === "vts" ? mode : "auto";
+    const settings = deps.getSettings();
+    deps.setSettings({
+      ...settings,
+      appearance: { ...settings.appearance, live2dMode }
+    });
+    saveHoshiSettings(deps.userDataDir, deps.getSettings());
+    deps.pushSettings();
+    return deps.getSettings().appearance;
+  });
+
+  ipcMain.handle("hoshi:live2d-manifest", (_event, requestedDir?: unknown): Live2dManifestResult => {
+    const settings = deps.getSettings();
+    const stored =
+      typeof requestedDir === "string"
+        ? settings.appearance.live2dLibrary.find((item) => item.trim() === requestedDir.trim())
+        : undefined;
+    const dir = (stored ?? settings.appearance.live2dDir).trim();
+    if (!dir) {
+      return { ok: false, error: "未选择模型目录" };
+    }
+    try {
+      return { ok: true, manifest: buildLive2dManifest(dir, settings.appearance.live2dMode) };
+    } catch (error) {
+      return { ok: false, error: error instanceof Error ? error.message : "模型读取失败" };
+    }
   });
 
   ipcMain.handle("hoshi:clear-wallpaper", () => {
@@ -193,13 +413,23 @@ export function registerMainIpc(deps: IpcDeps): void {
     if (parsed.hostname !== "127.0.0.1" && parsed.hostname !== "localhost") {
       throw new Error("仅允许本机地址");
     }
-    const res = await fetch(parsed.toString().replace(/\/$/, ""), {
-      signal: AbortSignal.timeout(4000)
-    });
-    if (!res.ok) {
-      throw new Error(`HTTP ${res.status}`);
+    const base = parsed.toString().replace(/\/$/, "");
+    // GPT-SoVITS 的 api_v2 没有根路由，探测 /docs 与 /tts 才知道服务是否真的在。
+    let status = 0;
+    for (const path of ["/docs", "/tts"]) {
+      const res = await fetch(`${base}${path}`, {
+        method: "GET",
+        signal: AbortSignal.timeout(4000)
+      }).catch(() => null);
+      if (!res) {
+        continue;
+      }
+      status = res.status;
+      if (res.status !== 404) {
+        return { ok: true as const };
+      }
     }
-    return { ok: true as const };
+    throw new Error(`HTTP ${status || 0}`);
   });
 
   let whisperAbort: AbortController | null = null;

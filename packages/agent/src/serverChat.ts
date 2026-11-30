@@ -1,8 +1,7 @@
 import type { IncomingMessage, ServerResponse } from "node:http";
 import type { ChatRequestBody } from "@hoshi/shared";
 import { isAbortTimeout, sanitizeChatImages } from "./llm/openai";
-import { resolveDashscopeCreds, hasDashscopeVoiceKey } from "./voice/dashscopeCreds";
-import { transcribeWithWhisper } from "./voice/whisper";
+import { transcribeOnce } from "./voice/transcribe";
 import { runSessionChat } from "./chatTurn";
 import { freshPetScreen } from "./petScreen/slot";
 import { buildSessionContext } from "./sessionContext";
@@ -34,19 +33,12 @@ export async function handleChat(
     const started = Date.now();
     try {
       const voice = ctx.getSettings().voice;
-      const ds = resolveDashscopeCreds(voice);
-      let text = "";
-      if (hasDashscopeVoiceKey(voice)) {
-        text = await ctx.llm.transcribeWav(audioWavBase64, {
-          timeoutMs: 20000,
-          apiKey: ds.apiKey,
-          baseUrl: ds.baseUrl,
-          sessionId: body.sessionId?.trim()
-        });
-      } else {
-        const raw = audioWavBase64.trim().replace(/^data:audio\/wav;base64,/i, "");
-        text = await transcribeWithWhisper(voice, Buffer.from(raw, "base64"));
-      }
+      const text = await transcribeOnce({
+        llm: ctx.llm,
+        voice,
+        sessionId: body.sessionId,
+        audioWavBase64
+      });
       console.error(
         JSON.stringify({
           src: "hoshi.asr",

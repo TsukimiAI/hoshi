@@ -45,6 +45,8 @@ export class PetScreenSlot {
       return { ok: false, reason: "hash" };
     }
     if (this.frame && this.frame.hash === hash && this.frame.sessionId === input.sessionId) {
+      // 同一画面再次上报只是确认"现在还这样"，刷新时间，免得静态桌面的帧一直过期。
+      this.frame.at = input.now;
       return { ok: true, stored: false };
     }
     this.frame = {

@@ -44,6 +44,11 @@
           <button id="new-btn" type="button">新建</button>
           <button id="publish-btn" type="button" disabled>上线</button>
         </header>
+        <section id="pet-model" hidden>
+          <h2 class="ed-title">桌宠模型</h2>
+          <p id="pet-model-note" class="editor-hint"></p>
+          <div id="pet-model-stage"></div>
+        </section>
         <form id="skin-form" hidden>
           <h2 class="ed-title">基础信息</h2>
           <p class="editor-hint">面板/启动器只填元数据；界面与摆位在下方画布。</p>
@@ -235,6 +240,8 @@
         <div id="preview-body"></div>
       </div>
     </div>
+    <script src="./live2dcubismcore.min.js"></script>
+    <script src="./pixi.min.js"></script>
     <script src="./pdf.min.js"></script>
     <script src="./pdfLayout.js"></script>
     <script type="module" src="./workbench/main.js"></script>

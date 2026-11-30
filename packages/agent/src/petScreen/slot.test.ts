@@ -6,7 +6,7 @@ const HASH = "a".repeat(16);
 const OTHER = "b".repeat(16);
 
 describe("PetScreenSlot", () => {
-  it("相同哈希不刷新时间，换会话会改绑定", () => {
+  it("相同哈希只刷新时间，换会话会改绑定", () => {
     const slot = new PetScreenSlot();
     expect(
       slot.put({ sessionId: "a", mime: "image/jpeg", data: "YQ==", hash: HASH, now: 10 })
@@ -14,7 +14,8 @@ describe("PetScreenSlot", () => {
     expect(
       slot.put({ sessionId: "a", mime: "image/jpeg", data: "YQ==", hash: HASH.toUpperCase(), now: 99 })
     ).toEqual({ ok: true, stored: false });
-    expect(slot.read("a", 10 + PET_SCREEN.frameTtlMs + 1)).toBeNull();
+    expect(slot.read("a", 99 + PET_SCREEN.frameTtlMs)?.at).toBe(99);
+    expect(slot.read("a", 99 + PET_SCREEN.frameTtlMs + 1)).toBeNull();
 
     expect(
       slot.put({ sessionId: "b", mime: "image/jpeg", data: "YQ==", hash: HASH, now: 50 })

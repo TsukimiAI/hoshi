@@ -9,6 +9,7 @@ import type {
   Rail,
   WorkbenchApi
 } from "./types.js";
+import { syncPetModelPreview } from "./live2dPreview.js";
 
 export const wb = (window as Window & { hoshi?: WorkbenchApi }).hoshi;
 
@@ -198,6 +199,7 @@ export function applyChrome(): void {
   galleryEl.hidden = !(shop || (skin && !s.currentId));
   themeEd.hidden = !(editingSkin && isTheme);
   canvasEd.hidden = !(editingSkin && isPanelLauncher);
+  syncPetModelPreview(skin);
 }
 
 export function noteEl(text: string): HTMLParagraphElement {
