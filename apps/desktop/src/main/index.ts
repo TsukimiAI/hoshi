@@ -9,13 +9,14 @@ import {
   probeMcpServer,
   removeMcpServer,
   setMcpServerEnabled,
-  setTtsPcmSink,
   upsertMcpServer,
   type McpServerConfig
 } from "@hoshi/agent";
 import { PET_SCREEN, petScreenIntervalMs, petScreenUnchanged, resolveHoshiSettings } from "@hoshi/shared";
 import { downloadWhisperModel, resolveWhisperVoice } from "./whisperAssets";
 import { loadHoshiSettings, saveHoshiSettings } from "./settingsStore";
+import { PET_WINDOW_BASE, petWindowSize } from "./petWindow";
+import { bindLive2dMedia } from "./live2d/media";
 import {
   listWallpaperHistory,
   readWallpaperDataUrl,
@@ -24,7 +25,6 @@ import {
   writeWallpaper
 } from "./wallpaper";
 import { parseDocx } from "./docxParser";
-import { closeTtsPlayer, ensureTtsPlayer, playTtsPcm, stopTtsPlayer } from "./ttsPlayer";
 import {
   closePluginWindows,
   closePluginRuntime,
@@ -79,11 +79,17 @@ import {
 app.commandLine.appendSwitch("autoplay-policy", "no-user-gesture-required");
 app.commandLine.appendSwitch("disable-renderer-backgrounding");
 app.commandLine.appendSwitch("disable-backgrounding-occluded-windows");
+// macOS 26 上 ScreenCaptureKit 截图路径首次调用必返回空缩略图，换回旧快照路径。
+const disabledFeatures = app.commandLine.getSwitchValue("disable-features");
+app.commandLine.appendSwitch(
+  "disable-features",
+  disabledFeatures ? `${disabledFeatures},ScreenCaptureKitForSnapshots` : "ScreenCaptureKitForSnapshots"
+);
 
 let mainWindow: BrowserWindow | null = null;
 let settingsWindow: BrowserWindow | null = null;
 let workbenchWindow: BrowserWindow | null = null;
-const WINDOW_SIZE = { width: 520, height: 360 };
+const WINDOW_SIZE = PET_WINDOW_BASE;
 const SETTINGS_WINDOW_SIZE = { width: 760, height: 520 };
 const WORKBENCH_WINDOW_SIZE = { width: 1100, height: 720 };
 
@@ -212,9 +218,6 @@ async function bootstrap() {
     applySettings({ ...settings, voice: resolveWhisperVoice(settings.voice) });
     pushSettings();
   });
-  await ensureTtsPlayer();
-  setTtsPcmSink(playTtsPcm, stopTtsPlayer);
-
   session.defaultSession.setPermissionCheckHandler((_webContents, permission, _origin, details) => {
     if (permission !== "media") {
       return true;
@@ -378,9 +381,10 @@ async function bootstrap() {
   });
 
 
+  const petSize = petWindowSize(settings.appearance.avatarScale);
   mainWindow = new BrowserWindow({
-    width: WINDOW_SIZE.width,
-    height: WINDOW_SIZE.height,
+    width: petSize.width,
+    height: petSize.height,
     frame: false,
     transparent: true,
     hasShadow: false,
@@ -399,6 +403,10 @@ async function bootstrap() {
   reviveTransparentPetWindow(mainWindow);
   mainWindow.webContents.setBackgroundThrottling(false);
   mainWindow.webContents.setAudioMuted(false);
+  bindLive2dMedia(mainWindow.webContents.session, () => [
+    settings.appearance.live2dDir,
+    ...settings.appearance.live2dLibrary
+  ]);
 
   await mainWindow.loadFile(join(__dirname, "../renderer/index.html"));
   reviveTransparentPetWindow(mainWindow);
@@ -415,7 +423,6 @@ async function bootstrap() {
     if (workbenchWindow && !workbenchWindow.isDestroyed()) {
       workbenchWindow.close();
     }
-    closeTtsPlayer();
     closePluginWindows();
     close();
     publishWatch.close();

@@ -36,13 +36,16 @@ export function reviveTransparentPetWindow(win: BrowserWindow): void {
   }, 50);
 }
 
-export async function capturePetScreen(win: BrowserWindow): Promise<PetScreenShot> {
-  let status = "unknown";
+function readScreenAccess(): string {
   try {
-    status = systemPreferences.getMediaAccessStatus("screen");
+    return systemPreferences.getMediaAccessStatus("screen");
   } catch {
-    status = "unknown";
+    return "unknown";
   }
+}
+
+export async function capturePetScreen(win: BrowserWindow): Promise<PetScreenShot> {
+  let status = readScreenAccess();
   const gate = screenCaptureGate(status, deniedAttempted);
   if (gate === "restricted") {
     return { ok: false, reason: "restricted" };
@@ -58,19 +61,63 @@ export async function capturePetScreen(win: BrowserWindow): Promise<PetScreenSho
   if (!win.isDestroyed()) {
     displayId = String(screen.getDisplayMatching(win.getBounds()).id);
   }
-  try {
-    const sources = await desktopCapturer.getSources({
-      types: ["screen"],
-      thumbnailSize: { width: PET_SCREEN.maxEdge, height: PET_SCREEN.maxEdge }
-    });
-    const source = pickDisplaySource(sources, displayId);
-    if (!source || source.thumbnail.isEmpty()) {
-      return { ok: false, reason: "no-source" };
+  // 首次调用常返回空缩略图（权限刚生效/屏幕刚唤醒），重试两次基本能拿到。
+  for (let attempt = 0; attempt < 3; attempt += 1) {
+    try {
+      const sources = await desktopCapturer.getSources({
+        types: ["screen"],
+        thumbnailSize: { width: PET_SCREEN.maxEdge, height: PET_SCREEN.maxEdge },
+        fetchWindowIcons: false
+      });
+      const source = pickDisplaySource(sources, displayId);
+      if (source && !source.thumbnail.isEmpty()) {
+        return shotFromThumbnail(source.thumbnail);
+      }
+      status = readScreenAccess();
+      if (status === "restricted") {
+        return { ok: false, reason: "restricted" };
+      }
+      if (status === "denied") {
+        // 没权限时 getSources 不报错，只是返回空列表/空缩略图，别误报成「没有屏幕」。
+        deniedAttempted = true;
+        return { ok: false, reason: "denied" };
+      }
+      if (attempt === 2) {
+        console.error(
+          JSON.stringify({
+            src: "hoshi.screen",
+            status,
+            sources: sources.length,
+            picked: source ? source.display_id : "",
+            empty: true
+          })
+        );
+      }
+    } catch (error) {
+      // 没权限时 getSources 直接抛错（"Failed to get sources."），要报权限不足而不是「没有屏幕」。
+      status = readScreenAccess();
+      if (status === "restricted") {
+        return { ok: false, reason: "restricted" };
+      }
+      if (status === "denied") {
+        deniedAttempted = true;
+        return { ok: false, reason: "denied" };
+      }
+      if (attempt === 2) {
+        console.error(
+          JSON.stringify({
+            src: "hoshi.screen",
+            status,
+            error: error instanceof Error ? error.message : "getSources failed"
+          })
+        );
+      }
     }
-    return shotFromThumbnail(source.thumbnail);
-  } catch {
-    return { ok: false, reason: "failed" };
+    if (attempt < 2) {
+      await new Promise<void>((resolve) => setTimeout(resolve, 400 * (attempt + 1)));
+    }
   }
+  return { ok: false, reason: "no-source" };
 }
 
 function shotFromThumbnail(image: NativeImage): PetScreenShot {

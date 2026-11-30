@@ -40,7 +40,7 @@ interface PetScreenMemory {
 
 const PET_SCREEN_FAILURE = {
   permission: "需要允许录屏，才能看着桌面",
-  missing: "没有找到屏幕",
+  missing: "没有找到屏幕，若刚允许录屏请重启 Hoshi",
   failed: "看桌面失败"
 } as const;
 

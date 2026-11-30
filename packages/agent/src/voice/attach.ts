@@ -1,5 +1,11 @@
 import type { Server as HttpServer } from "node:http";
-import type { ChatSettings, VoiceSettings } from "@hoshi/shared";
+import type {
+  ChatSettings,
+  VoiceClientMessage,
+  VoiceScope,
+  VoiceServerMessage,
+  VoiceSettings
+} from "@hoshi/shared";
 import type { SessionContext } from "../sessionContext";
 import { WebSocket, WebSocketServer } from "ws";
 import { runSessionChat } from "../chatTurn";
@@ -7,23 +13,16 @@ import type { OpenAiCompatClient } from "../llm/openai";
 import type { AgentRuntime } from "../runtime";
 import type { MemoryRepo } from "../storage/memoryRepo";
 import type { SessionRepo } from "../storage/sessionRepo";
-import { FunAsrClient } from "./funAsr";
-import { hasDashscopeVoiceKey, resolveDashscopeCreds } from "./dashscopeCreds";
+import { hasDashscopeVoiceKey } from "./dashscopeCreds";
 import { applyGsvWeights } from "./gptSovits";
-import { createTtsEngine, type TtsEngine } from "./tts";
-import { sanitizeTtsText } from "./ttsText";
-import { WhisperAsrClient } from "./whisper";
-import { stopTtsPlayback } from "./ttsSink";
+import { openAsrSession, type AsrSession } from "./asrSession";
+import { TtsSession } from "./ttsSession";
 import { wsAuthorized } from "../agentAuth";
-import {
-  BARGE_RESUME_MS,
-  decideAsrFinal,
-  nextTurnFromFinally,
-  playbackWatchdogMs,
-  shouldAcceptTtsEnd
-} from "./turn";
+import { decideAsrFinal, nextTurnFromFinally, playbackWatchdogMs, shouldAcceptPlaybackDone } from "./turn";
 
 const IDLE_MS = 120_000;
+const SCREEN_GRACE_MS = 400;
+const SCREEN_GRACE_STEP_MS = 50;
 
 let voiceSessions = 0;
 
@@ -48,505 +47,567 @@ export interface VoiceGatewayDeps {
     ordinary: SessionContext
   ) => Promise<{ history: SessionContext["history"]; intervalId: string | null }>;
   takeScreen: (sessionId: string) => { mime: "image/jpeg"; data: string } | null;
-}
-
-function sendJson(ws: WebSocket, data: object): void {
-  if (ws.readyState === WebSocket.OPEN) {
-    ws.send(JSON.stringify(data));
-  }
+  screenEnabled: () => boolean;
 }
 
 function logVoice(payload: Record<string, unknown>): void {
   console.error(JSON.stringify({ src: "hoshi.voice", ...payload }));
 }
 
-async function handleClient(ws: WebSocket, deps: VoiceGatewayDeps): Promise<void> {
-  voiceSessions += 1;
-  let sessionId = "";
-  let sessionKind: "chat" | "desk" = "chat";
-  let asr: { start(): Promise<void>; sendPcm: (pcm: Buffer) => void; close: () => void } | null = null;
-  let tts: TtsEngine | null = null;
-  let gsvWeightsReady = false;
-  let ttsPlaying = false;
-  let turnBusy = false;
-  let pcmBytes = 0;
-  let lastRate = 22050;
-  let awaitingDrain = false;
-  let playbackTimer: ReturnType<typeof setTimeout> | null = null;
-  let bargeResumeTimer: ReturnType<typeof setTimeout> | null = null;
-  let chatAbort: AbortController | null = null;
-  let idleTimer: ReturnType<typeof setTimeout> | null = null;
-  let closed = false;
-  let pendingFinal: string | null = null;
-  let runTurnActive = false;
-  let epoch = 0;
-  let barged = false;
-  let asrFeed = true;
-  let funAsrRestarts = 0;
-  const startedAt = Date.now();
+class VoiceSession {
+  private sessionId = "";
+  private sessionKind: "chat" | "desk" = "chat";
+  private asr: AsrSession | null = null;
+  private readonly tts: TtsSession;
+  private live = false;
+  private generation = 0;
+  private scope: VoiceScope | null = null;
+  private turnBusy = false;
+  private ttsPlaying = false;
+  private awaitingDrain = false;
+  private pendingFinal: string | null = null;
+  private barged = false;
+  private chatAbort: AbortController | null = null;
+  private playbackTimer: ReturnType<typeof setTimeout> | null = null;
+  private idleTimer: ReturnType<typeof setTimeout> | null = null;
+  private gsvWeightsReady = false;
+  private asrFeed = true;
+  private closed = false;
+  private pcmBytes = 0;
+  private lastRate = 22050;
+  private helloDone: Promise<void> = Promise.resolve();
+  private pcmQueue: Buffer[] = [];
+  private readonly startedAt = Date.now();
 
-  const clearIdle = (): void => {
-    if (idleTimer) {
-      clearTimeout(idleTimer);
-      idleTimer = null;
-    }
-  };
+  constructor(
+    private readonly ws: WebSocket,
+    private readonly deps: VoiceGatewayDeps
+  ) {
+    this.tts = new TtsSession(
+      () => deps.getVoiceSettings(),
+      {
+        audioBegin: (index, sampleRate) => {
+          this.lastRate = sampleRate;
+          this.sendAudio("audio_begin", index, sampleRate);
+        },
+        pcm: (pcm) => {
+          this.pcmBytes += pcm.length;
+          if (!this.closed && this.ws.readyState === WebSocket.OPEN) {
+            this.ws.send(pcm, { binary: true, compress: false });
+          }
+        },
+        audioEnd: (index) => this.sendAudio("audio_end", index),
+        audioSkip: (index) => this.sendAudio("audio_skip", index),
+        error: (message) => {
+          this.send({ type: "error", message, scope: this.scope ?? undefined });
+        }
+      }
+    );
+  }
 
-  const bumpIdle = (): void => {
-    clearIdle();
-    idleTimer = setTimeout(() => {
-      sendJson(ws, { type: "status", phase: "idle_stop", epoch });
-      ws.close();
-    }, IDLE_MS);
-  };
-
-  const clearPlaybackWait = (): void => {
-    if (playbackTimer) {
-      clearTimeout(playbackTimer);
-      playbackTimer = null;
-    }
-  };
-
-  const clearBargeResume = (): void => {
-    if (bargeResumeTimer) {
-      clearTimeout(bargeResumeTimer);
-      bargeResumeTimer = null;
-    }
-  };
-
-  let asrKind: "fun-asr" | "whisper" = "fun-asr";
-
-  const enterListening = (): void => {
-    clearPlaybackWait();
-    clearBargeResume();
-    awaitingDrain = false;
-    ttsPlaying = false;
-    turnBusy = false;
-    barged = false;
-    asrFeed = true;
-    sendJson(ws, { type: "status", phase: "listening", asr: asrKind, epoch });
-  };
-
-  const finishPlayback = (forEpoch: number): void => {
-    if (epoch !== forEpoch) {
-      return;
-    }
-    if (!awaitingDrain && !ttsPlaying) {
-      return;
-    }
-    clearPlaybackWait();
-    awaitingDrain = false;
-    ttsPlaying = false;
-    sendJson(ws, { type: "tts_done", epoch });
-    enterListening();
-  };
-
-  const waitPlayback = (forEpoch: number): void => {
-    if (epoch !== forEpoch) {
-      return;
-    }
-    awaitingDrain = true;
-    ttsPlaying = true;
-    asrFeed = false;
-    bumpIdle();
-    sendJson(ws, { type: "tts_flush", epoch: forEpoch });
-    clearPlaybackWait();
-    const rate = tts?.sampleRate() ?? lastRate;
-    const ms = playbackWatchdogMs(pcmBytes, rate);
-    playbackTimer = setTimeout(() => {
-      finishPlayback(forEpoch);
-    }, ms);
-  };
-
-  const emitRate = (rate: number): void => {
-    if (rate > 0 && rate !== lastRate) {
-      lastRate = rate;
-      sendJson(ws, { type: "tts_format", sampleRate: rate, epoch });
-    }
-  };
-
-  const cleanup = (): void => {
-    if (closed) {
-      return;
-    }
-    closed = true;
-    voiceSessions = Math.max(0, voiceSessions - 1);
-    clearIdle();
-    clearPlaybackWait();
-    clearBargeResume();
-    chatAbort?.abort();
-    asr?.close();
-    tts?.cancel();
-    stopTtsPlayback();
-    asr = null;
-    tts = null;
-  };
-
-  const bargeIn = (): void => {
-    epoch += 1;
-    barged = true;
-    asrFeed = true;
-    pendingFinal = null;
-    clearPlaybackWait();
-    clearBargeResume();
-    ttsPlaying = false;
-    awaitingDrain = false;
-    chatAbort?.abort();
-    chatAbort = null;
-    tts?.cancel();
-    tts = null;
-    stopTtsPlayback();
-    bumpIdle();
-    bargeResumeTimer = setTimeout(() => {
-      if (closed || pendingFinal || runTurnActive) {
-        if (!pendingFinal && !runTurnActive) {
-          enterListening();
+  start(): void {
+    voiceSessions += 1;
+    this.ws.on("message", (raw, isBinary) => {
+      if (this.closed) {
+        return;
+      }
+      if (isBinary) {
+        if (!this.asrFeed) {
+          return;
+        }
+        const pcm = Buffer.from(raw as Buffer);
+        if (this.asr) {
+          this.asr.sendPcm(pcm);
+        } else if (this.live) {
+          // ASR 还在建连时先屯着，别把开口第一秒直接丢掉。
+          this.pcmQueue.push(pcm);
+          if (this.pcmQueue.length > 100) {
+            this.pcmQueue.shift();
+          }
         }
         return;
       }
-      enterListening();
-    }, BARGE_RESUME_MS);
-    logVoice({ phase: "barge", ms: Date.now() - startedAt, epoch });
-  };
-
-  const startTurn = (text: string): void => {
-    epoch += 1;
-    const myEpoch = epoch;
-    turnBusy = true;
-    barged = false;
-    asrFeed = false;
-    pendingFinal = null;
-    clearBargeResume();
-    bumpIdle();
-    void runTurn(text, myEpoch).finally(() => {
-      runTurnActive = false;
-      if (closed) {
+      let msg: VoiceClientMessage;
+      try {
+        msg = JSON.parse(raw.toString()) as VoiceClientMessage;
+      } catch {
         return;
       }
-      const next = nextTurnFromFinally({
-        myEpoch,
-        currentEpoch: epoch,
-        pendingFinal,
-        ttsPlaying,
-        awaitingDrain
-      });
-      pendingFinal = null;
-      if (next.start) {
-        startTurn(next.start);
-        return;
-      }
-      if (next.clearBusy) {
-        turnBusy = false;
-      }
-      if (next.enterListening) {
-        enterListening();
-        return;
-      }
-      if (barged && !pendingFinal) {
-        clearBargeResume();
-        bargeResumeTimer = setTimeout(() => {
-          if (!closed && !pendingFinal && !runTurnActive) {
-            enterListening();
-          }
-        }, BARGE_RESUME_MS);
-      }
+      this.onMessage(msg);
     });
-  };
+    this.ws.on("close", () => this.dispose());
+    this.ws.on("error", () => this.dispose());
+  }
 
-  const runTurn = async (text: string, myEpoch: number): Promise<void> => {
-    if (text.length < 2) {
-      return;
+  private send(message: VoiceServerMessage): void {
+    if (!this.closed && this.ws.readyState === WebSocket.OPEN) {
+      this.ws.send(JSON.stringify(message));
     }
-    runTurnActive = true;
-    chatAbort?.abort();
-    chatAbort = new AbortController();
-    const signal = chatAbort.signal;
-    pcmBytes = 0;
-    awaitingDrain = false;
-    sendJson(ws, { type: "final", text, epoch: myEpoch });
-    sendJson(ws, { type: "status", phase: "generating", epoch: myEpoch });
-    const llm = deps.getLlm();
-    const ordinary = await deps.buildHistory(sessionId);
-    const turned = deps.applyGlanceInterval
-      ? await deps.applyGlanceInterval(sessionId, text, sessionKind, ordinary)
-      : { history: ordinary.history, intervalId: null as string | null };
-    const { history, intervalId } = turned;
-    if (signal.aborted || myEpoch !== epoch) {
-      return;
-    }
-    const voice = deps.getVoiceSettings();
-    const ds = resolveDashscopeCreds(voice);
-    const speakOn = voice.ttsEnabled !== false;
-    ttsPlaying = speakOn;
-    let engine: TtsEngine | null = null;
-    try {
-      if (speakOn) {
-        engine = createTtsEngine(
-          voice,
-          ds,
-          (pcm) => {
-            if (myEpoch !== epoch) {
-              return;
-            }
-            pcmBytes += pcm.length;
-            if (pcmBytes === pcm.length) {
-              logVoice({ phase: "tts_pcm", n: pcm.length, rate: lastRate, epoch: myEpoch });
-            }
-            if (ws.readyState === WebSocket.OPEN) {
-              ws.send(pcm, { binary: true, compress: false });
-            }
-          },
-          () => {
-            waitPlayback(myEpoch);
-          },
-          (rate) => {
-            emitRate(rate);
-          }
-        );
-      }
-    } catch (error) {
-      const message = error instanceof Error ? error.message : "tts failed";
-      sendJson(ws, { type: "error", message, epoch: myEpoch });
-    }
-    tts = engine;
-    const ttsReady = engine
-      ? engine
-          .start()
-          .then(() => {
-            if (signal.aborted || myEpoch !== epoch || !engine) {
-              return;
-            }
-            lastRate = engine.sampleRate();
-            sendJson(ws, { type: "tts_format", sampleRate: lastRate, epoch: myEpoch });
-          })
-          .catch((error) => {
-            const raw = error instanceof Error ? error.message : "tts failed";
-            const message = raw.includes("418") || raw.includes("Model not found")
-              ? "TTS 模型/音色无效，已请改用 cosyvoice-v2 + longxiaochun_v2"
-              : raw;
-            sendJson(ws, { type: "error", message, epoch: myEpoch });
-            engine?.cancel();
-            if (tts === engine) {
-              tts = null;
-            }
-            engine = null;
-          })
-      : Promise.resolve();
-    try {
-      for await (const event of runSessionChat({
-        repo: deps.repo,
-        memoryRepo: deps.memoryRepo,
-        runtime: deps.getRuntime(),
-        llm,
-        chatSettings: deps.getChatSettings(),
-        sessionId,
-        message: text,
-        history,
-        compactUsage: ordinary.compactUsage,
-        signal,
-        screen: sessionKind === "chat" ? deps.takeScreen(sessionId) : null,
-        intervalId
-      })) {
-        if (signal.aborted || myEpoch !== epoch) {
-          break;
-        }
-        bumpIdle();
-        sendJson(ws, event);
-        if (engine && event.event === "sentence") {
-          await ttsReady;
-          if (engine && myEpoch === epoch) {
-            if (!ttsPlaying) {
-              ttsPlaying = true;
-            }
-            sendJson(ws, { type: "status", phase: "speaking", epoch: myEpoch });
-            const spoken = sanitizeTtsText(event.data.text);
-            if (spoken) {
-              await engine.speak(spoken, signal);
-            }
-          }
-        }
-      }
-      if (!signal.aborted && myEpoch === epoch && engine) {
-        await engine.finish();
-      }
-      if (!signal.aborted && myEpoch === epoch && !engine) {
-        sendJson(ws, { type: "tts_done", epoch: myEpoch });
-        ttsPlaying = false;
-        awaitingDrain = false;
-      }
-    } catch (error) {
-      if (!signal.aborted && myEpoch === epoch) {
-        const message = error instanceof Error ? error.message : "voice chat failed";
-        sendJson(ws, { type: "error", message, epoch: myEpoch });
-        logVoice({ phase: "chat", ok: false, ms: Date.now() - startedAt });
-      }
-      engine?.cancel();
-      if (tts === engine) {
-        tts = null;
-      }
-      if (!signal.aborted && myEpoch === epoch) {
-        ttsPlaying = false;
-        awaitingDrain = false;
-      }
-      return;
-    }
-    if (signal.aborted || myEpoch !== epoch) {
-      engine?.cancel();
-      if (tts === engine) {
-        tts = null;
-      }
-      ttsPlaying = false;
-      return;
-    }
-    logVoice({ phase: "turn", ok: true, ms: Date.now() - startedAt, epoch: myEpoch });
-  };
+  }
 
-  const onFinal = (finalText: string): void => {
-    bumpIdle();
+  private sendAudio(
+    type: "audio_begin" | "audio_end" | "audio_skip",
+    index: number,
+    sampleRate?: number
+  ): void {
+    const scope = this.scope;
+    if (!scope) {
+      return;
+    }
+    if (type === "audio_begin") {
+      this.send({ type, scope, index, sampleRate: sampleRate ?? this.lastRate });
+      return;
+    }
+    this.send({ type, scope, index });
+  }
+
+  private current(scope: VoiceScope): boolean {
+    return !this.closed && this.scope !== null && this.scope.generation === scope.generation;
+  }
+
+  private bumpIdle(): void {
+    if (this.idleTimer) {
+      clearTimeout(this.idleTimer);
+    }
+    this.idleTimer = setTimeout(() => {
+      this.send({ type: "status", phase: "idle", scope: null });
+      this.ws.close();
+    }, IDLE_MS);
+  }
+
+  private clearPlaybackWait(): void {
+    if (this.playbackTimer) {
+      clearTimeout(this.playbackTimer);
+      this.playbackTimer = null;
+    }
+  }
+
+  private enterListening(): void {
+    this.clearPlaybackWait();
+    this.awaitingDrain = false;
+    this.ttsPlaying = false;
+    this.turnBusy = false;
+    this.barged = false;
+    this.asrFeed = true;
+    if (this.live) {
+      this.send({ type: "status", phase: "listening", scope: null });
+    }
+  }
+
+  private finishPlayback(scope: VoiceScope): void {
+    if (!this.current(scope)) {
+      return;
+    }
+    this.enterListening();
+  }
+
+  private awaitPlayback(scope: VoiceScope): void {
+    this.awaitingDrain = true;
+    this.asrFeed = false;
+    this.bumpIdle();
+    this.clearPlaybackWait();
+    this.playbackTimer = setTimeout(() => {
+      this.finishPlayback(scope);
+    }, playbackWatchdogMs(this.pcmBytes, this.lastRate));
+  }
+
+  private newScope(): VoiceScope {
+    this.generation += 1;
+    return {
+      sessionId: this.sessionId,
+      turnId: `${this.generation.toString(36)}-${Date.now().toString(36)}`,
+      generation: this.generation
+    };
+  }
+
+  private bargeIn(): void {
+    const previous = this.scope;
+    this.scope = null;
+    this.generation += 1;
+    this.barged = true;
+    this.asrFeed = true;
+    this.pendingFinal = null;
+    this.clearPlaybackWait();
+    this.ttsPlaying = false;
+    this.awaitingDrain = false;
+    this.chatAbort?.abort();
+    this.chatAbort = null;
+    this.tts.interrupt();
+    this.bumpIdle();
+    if (previous) {
+      this.send({ type: "turn_done", scope: previous, reason: "barge" });
+    }
+    this.enterListening();
+    logVoice({ phase: "barge", ms: Date.now() - this.startedAt });
+  }
+
+  private onFinal(finalText: string): void {
+    if (this.closed) {
+      return;
+    }
+    this.bumpIdle();
     const text = finalText.trim();
     if (text.length < 2) {
       return;
     }
-    const decision = decideAsrFinal({ turnBusy, ttsPlaying, awaitingDrain, barged });
+    const decision = decideAsrFinal({
+      turnBusy: this.turnBusy,
+      ttsPlaying: this.ttsPlaying,
+      awaitingDrain: this.awaitingDrain,
+      barged: this.barged
+    });
     if (decision === "drop") {
       return;
     }
     if (decision === "queue") {
-      pendingFinal = text;
-      if (!runTurnActive) {
-        const next = pendingFinal;
-        pendingFinal = null;
+      this.pendingFinal = text;
+      if (!this.turnBusy) {
+        const next = this.pendingFinal;
+        this.pendingFinal = null;
         if (next) {
-          startTurn(next);
+          this.startTurn(next);
         }
       }
       return;
     }
-    startTurn(text);
-  };
+    this.startTurn(text);
+  }
 
-  const onPartial = (partial: string): void => sendJson(ws, { type: "partial", text: partial });
-
-  const openFunAsr = async (voice: VoiceSettings): Promise<void> => {
-    const ds = resolveDashscopeCreds(voice);
-    asr?.close();
-    asr = new FunAsrClient(
-      ds.apiKey,
-      ds.baseUrl,
-      onPartial,
-      onFinal,
-      voice.hotwords,
-      voice.hotwordVocabularyId,
-      (usage) => {
-        deps.getLlm().noteUsage("asr", usage, sessionId, "fun-asr-realtime");
-      },
-      (error) => {
-        logVoice({ phase: "asr_failed", message: error.message });
-        if (closed || funAsrRestarts >= 1) {
-          sendJson(ws, { type: "error", message: error.message });
-          return;
+  private startTurn(text: string): void {
+    const scope = this.newScope();
+    this.scope = scope;
+    this.turnBusy = true;
+    this.barged = false;
+    this.asrFeed = false;
+    this.pendingFinal = null;
+    this.bumpIdle();
+    void this.runTurn(text, scope)
+      .catch((error: unknown) => {
+        if (!this.closed && this.current(scope)) {
+          this.send({
+            type: "error",
+            message: error instanceof Error ? error.message : "voice chat failed",
+            scope
+          });
         }
-        funAsrRestarts += 1;
-        void (async () => {
-          try {
-            await openFunAsr(deps.getVoiceSettings());
-            sendJson(ws, { type: "status", phase: "listening", asr: "fun-asr", epoch });
-          } catch (restartError) {
-            const message = restartError instanceof Error ? restartError.message : "fun-asr restart failed";
-            sendJson(ws, { type: "error", message });
-          }
-        })();
-      }
-    );
-    await asr.start();
-    asrKind = "fun-asr";
-  };
+      })
+      .finally(() => this.afterTurn(scope));
+  }
 
-  ws.on("message", (raw, isBinary) => {
-    if (closed) {
+  private async runTurn(text: string, scope: VoiceScope): Promise<void> {
+    if (text.length < 2) {
       return;
     }
-    if (isBinary) {
-      if (asrFeed) {
-        asr?.sendPcm(Buffer.from(raw as Buffer));
-      }
+    this.chatAbort?.abort();
+    this.chatAbort = new AbortController();
+    const signal = this.chatAbort.signal;
+    this.pcmBytes = 0;
+    this.awaitingDrain = false;
+    this.send({ type: "final", text, scope });
+    this.send({ type: "status", phase: "thinking", scope });
+    const llm = this.deps.getLlm();
+    const ordinary = await this.deps.buildHistory(this.sessionId);
+    const turned = this.deps.applyGlanceInterval
+      ? await this.deps.applyGlanceInterval(this.sessionId, text, this.sessionKind, ordinary)
+      : { history: ordinary.history, intervalId: null as string | null };
+    const { history, intervalId } = turned;
+    if (signal.aborted || !this.current(scope)) {
       return;
     }
-    let msg: { type?: string; sessionId?: string; epoch?: number };
+    const voice = this.deps.getVoiceSettings();
+    const speakOn = voice.ttsEnabled !== false;
+    this.ttsPlaying = speakOn;
+    let spoken = false;
     try {
-      msg = JSON.parse(raw.toString()) as { type?: string; sessionId?: string; epoch?: number };
-    } catch {
+      for await (const event of runSessionChat({
+        repo: this.deps.repo,
+        memoryRepo: this.deps.memoryRepo,
+        runtime: this.deps.getRuntime(),
+        llm,
+        chatSettings: this.deps.getChatSettings(),
+        sessionId: this.sessionId,
+        message: text,
+        history,
+        compactUsage: ordinary.compactUsage,
+        signal,
+        screen: this.sessionKind === "chat" ? await this.takeScreenWithGrace(scope) : null,
+        intervalId
+      })) {
+        if (signal.aborted || !this.current(scope)) {
+          break;
+        }
+        this.bumpIdle();
+        if (event.event === "sentence") {
+          this.send({
+            type: "sentence",
+            text: event.data.text,
+            emotion: event.data.emotion,
+            index: event.data.index,
+            scope
+          });
+          if (speakOn) {
+            if (!spoken) {
+              spoken = true;
+              this.send({ type: "status", phase: "speaking", scope });
+            }
+            await this.tts.speak(event.data.index, event.data.text);
+          }
+          continue;
+        }
+        if (event.event === "emotion") {
+          this.send({ type: "emotion", emotion: event.data.emotion, scope });
+          continue;
+        }
+        if (event.event === "error") {
+          this.send({ type: "error", message: event.data.message, scope });
+        }
+      }
+      if (signal.aborted || !this.current(scope)) {
+        return;
+      }
+      if (speakOn) {
+        await this.tts.finish();
+      }
+    } catch (error) {
+      if (!signal.aborted && this.current(scope)) {
+        const message = error instanceof Error ? error.message : "voice chat failed";
+        this.send({ type: "error", message, scope });
+        logVoice({ phase: "chat", ok: false, ms: Date.now() - this.startedAt });
+      }
+      this.send({ type: "turn_done", scope, reason: "error" });
+      if (this.current(scope)) {
+        this.ttsPlaying = false;
+        this.enterListening();
+      }
       return;
     }
+    if (signal.aborted || !this.current(scope)) {
+      return;
+    }
+    logVoice({ phase: "turn", ok: true, ms: Date.now() - this.startedAt, generation: scope.generation });
+    this.send({ type: "turn_done", scope, reason: "done" });
+    this.ttsPlaying = false;
+    if (speakOn && this.pcmBytes > 0) {
+      this.awaitPlayback(scope);
+      return;
+    }
+    this.enterListening();
+  }
+
+  /**
+   * 实时轮的截图由客户端收到 final 后补拍上传，和这一轮取图是并发的。
+   * 槽里没有可用帧时短暂等一下，别把刚拍好的画面浪费成「这一轮看不到屏幕」。
+   */
+  private async takeScreenWithGrace(scope: VoiceScope): Promise<{ mime: "image/jpeg"; data: string } | null> {
+    const first = this.deps.takeScreen(this.sessionId);
+    if (first || !this.deps.screenEnabled()) {
+      return first;
+    }
+    for (let waited = 0; waited < SCREEN_GRACE_MS; waited += SCREEN_GRACE_STEP_MS) {
+      await new Promise<void>((resolve) => {
+        setTimeout(resolve, SCREEN_GRACE_STEP_MS);
+      });
+      if (!this.current(scope)) {
+        return null;
+      }
+      const retry = this.deps.takeScreen(this.sessionId);
+      if (retry) {
+        return retry;
+      }
+    }
+    return null;
+  }
+
+  private afterTurn(scope: VoiceScope): void {
+    if (this.closed || !this.current(scope)) {
+      return;
+    }
+    const next = nextTurnFromFinally({
+      myEpoch: scope.generation,
+      currentEpoch: this.scope?.generation ?? this.generation,
+      pendingFinal: this.pendingFinal,
+      ttsPlaying: this.ttsPlaying,
+      awaitingDrain: this.awaitingDrain
+    });
+    this.pendingFinal = null;
+    if (next.start) {
+      this.startTurn(next.start);
+      return;
+    }
+    if (next.clearBusy) {
+      this.turnBusy = false;
+    }
+    if (next.enterListening) {
+      this.enterListening();
+    }
+  }
+
+  private onMessage(msg: VoiceClientMessage): void {
     if (msg.type === "stop") {
-      ws.close();
+      this.dispose();
+      this.ws.close();
       return;
     }
     if (msg.type === "barge") {
-      bargeIn();
+      this.bargeIn();
       return;
     }
-    if (msg.type === "tts_end") {
-      const msgEpoch = typeof msg.epoch === "number" ? msg.epoch : epoch;
-      if (shouldAcceptTtsEnd({ awaitingDrain, epoch, msgEpoch })) {
-        finishPlayback(msgEpoch);
+    if (msg.type === "playback_done") {
+      const scope = this.scope;
+      if (
+        scope &&
+        shouldAcceptPlaybackDone({
+          awaitingDrain: this.awaitingDrain,
+          scopeGeneration: scope.generation,
+          msgGeneration: msg.scope.generation
+        })
+      ) {
+        this.finishPlayback(scope);
       }
       return;
     }
-    if (msg.type === "start" && msg.sessionId && !asr) {
-      sessionId = msg.sessionId.trim();
-      void (async () => {
-        try {
-          await deps.ready;
-          const session = await deps.repo.getSession(sessionId);
-          if (!session) {
-            sendJson(ws, { type: "error", message: "session not found" });
-            ws.close();
-            return;
-          }
-          sessionKind = session.kind;
-          const voice = deps.getVoiceSettings();
-          if (voice.ttsBackend === "gpt-sovits" && !gsvWeightsReady) {
-            gsvWeightsReady = true;
-            try {
-              await applyGsvWeights(voice);
-            } catch (error) {
-              const message = error instanceof Error ? error.message : "gsv weights failed";
-              sendJson(ws, { type: "error", message });
-              logVoice({ phase: "gsv_weights", ok: false, message });
-            }
-          }
-          if (voice.asrBackend === "whisper") {
-            asrKind = "whisper";
-            asr = new WhisperAsrClient(voice, onPartial, onFinal);
-            await asr.start();
-            sendJson(ws, { type: "status", phase: "listening", asr: "whisper", epoch });
-          } else if (hasDashscopeVoiceKey(voice)) {
-            await openFunAsr(voice);
-            sendJson(ws, { type: "status", phase: "listening", asr: "fun-asr", epoch });
-          } else {
-            sendJson(ws, { type: "error", message: "请填写百炼语音 Key，或在设置中改用本机 Whisper" });
-            ws.close();
-            return;
-          }
-          bumpIdle();
-          logVoice({ phase: "start", ms: Date.now() - startedAt });
-        } catch (error) {
-          const message = error instanceof Error ? error.message : "voice start failed";
-          sendJson(ws, { type: "error", message });
-          ws.close();
-        }
-      })();
+    if (msg.type === "hello") {
+      this.helloDone = this.onHello(msg.sessionId);
+      return;
     }
-  });
+    if (msg.type === "live_start") {
+      void this.onLiveStart();
+      return;
+    }
+    if (msg.type === "live_stop") {
+      this.live = false;
+      this.asr?.close();
+      this.asr = null;
+      this.pcmQueue = [];
+      this.asrFeed = false;
+    }
+  }
 
-  ws.on("close", () => {
-    cleanup();
-    logVoice({ phase: "close", ms: Date.now() - startedAt });
-  });
-  ws.on("error", () => {
-    cleanup();
-  });
+  private async onHello(sessionId: string): Promise<void> {
+    const id = sessionId.trim();
+    if (!id || this.sessionId) {
+      return;
+    }
+    try {
+      await this.deps.ready;
+      const session = await this.deps.repo.getSession(id);
+      if (!session) {
+        this.send({ type: "error", message: "session not found" });
+        this.ws.close();
+        return;
+      }
+      this.sessionId = id;
+      this.sessionKind = session.kind;
+      this.bumpIdle();
+      logVoice({ phase: "hello", ms: Date.now() - this.startedAt });
+    } catch (error) {
+      this.send({
+        type: "error",
+        message: error instanceof Error ? error.message : "voice hello failed"
+      });
+      this.ws.close();
+    }
+  }
+
+  private async onLiveStart(): Promise<void> {
+    await this.helloDone;
+    if (this.closed || this.live) {
+      return;
+    }
+    if (!this.sessionId) {
+      this.send({ type: "error", message: "请先绑定会话" });
+      return;
+    }
+    const voice = this.deps.getVoiceSettings();
+    if (voice.asrBackend !== "whisper" && !hasDashscopeVoiceKey(voice)) {
+      this.send({ type: "error", message: "请填写百炼语音 Key，或在设置中改用本机 Whisper" });
+      return;
+    }
+    this.live = true;
+    try {
+      if (voice.ttsBackend === "gpt-sovits" && !this.gsvWeightsReady) {
+        this.gsvWeightsReady = true;
+        try {
+          await applyGsvWeights(voice);
+        } catch (error) {
+          const message = error instanceof Error ? error.message : "gsv weights failed";
+          this.send({ type: "error", message });
+          logVoice({ phase: "gsv_weights", ok: false, message });
+        }
+      }
+      const asr = await openAsrSession(
+        () => this.deps.getVoiceSettings(),
+        {
+          partial: (text) => {
+            const scope = this.scope;
+            if (this.closed || !text) {
+              return;
+            }
+            this.send({
+              type: "partial",
+              text,
+              scope: scope ?? {
+                sessionId: this.sessionId,
+                turnId: "",
+                generation: this.generation
+              }
+            });
+          },
+          final: (text) => this.onFinal(text),
+          error: (message) => {
+            logVoice({ phase: "asr_failed", message });
+            this.send({
+              type: "error",
+              message,
+              scope: this.scope ?? {
+                sessionId: this.sessionId,
+                turnId: "",
+                generation: this.generation
+              }
+            });
+          },
+          usage: (usage) => {
+            this.deps.getLlm().noteUsage("asr", usage, this.sessionId, "fun-asr-realtime");
+          }
+        }
+      );
+      this.asr = asr;
+      this.send({ type: "ready", asr: asr.kind });
+      const queued = this.pcmQueue;
+      this.pcmQueue = [];
+      for (const pcm of queued) {
+        asr.sendPcm(pcm);
+      }
+      this.enterListening();
+      this.bumpIdle();
+      logVoice({ phase: "live_start", asr: asr.kind, ms: Date.now() - this.startedAt });
+    } catch (error) {
+      this.live = false;
+      this.send({
+        type: "error",
+        message: error instanceof Error ? error.message : "voice start failed"
+      });
+    }
+  }
+
+  private dispose(): void {
+    if (this.closed) {
+      return;
+    }
+    this.closed = true;
+    voiceSessions = Math.max(0, voiceSessions - 1);
+    if (this.idleTimer) {
+      clearTimeout(this.idleTimer);
+      this.idleTimer = null;
+    }
+    this.clearPlaybackWait();
+    this.chatAbort?.abort();
+    this.asr?.close();
+    this.asr = null;
+    this.tts.close();
+    this.scope = null;
+    logVoice({ phase: "close", ms: Date.now() - this.startedAt });
+  }
 }
 
 export function attachVoiceGateway(server: HttpServer, deps: VoiceGatewayDeps): void {
@@ -561,7 +622,8 @@ export function attachVoiceGateway(server: HttpServer, deps: VoiceGatewayDeps): 
       return;
     }
     wss.handleUpgrade(req, socket, head, (ws) => {
-      void handleClient(ws, deps);
+      const session = new VoiceSession(ws, deps);
+      session.start();
     });
   });
 }

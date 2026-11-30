@@ -331,6 +331,27 @@ button:disabled {
   color: var(--ink-3);
 }
 
+#pet-model {
+  flex: none;
+  padding: 16px 16px 0;
+}
+
+#pet-model[hidden] {
+  display: none;
+}
+
+#pet-model-stage {
+  width: 280px;
+  height: 420px;
+  position: relative;
+}
+
+#pet-model-stage canvas {
+  width: 280px;
+  height: 420px;
+  display: block;
+}
+
 #skin-form,
 #theme-ed,
 #canvas-ed {

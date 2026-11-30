@@ -137,6 +137,76 @@
           </div>
           <div class="section hidden" data-section="theme">
             <h1>主题</h1>
+            <p class="section-lead">形象</p>
+            <div class="section-card">
+              <div class="radio-row">
+                <label class="inline"><input id="avatar-sprite" type="radio" name="avatarMode" value="sprite" />立绘</label>
+                <label class="inline"><input id="avatar-live2d" type="radio" name="avatarMode" value="live2d" />Live2D</label>
+              </div>
+              <div class="avatar-scale-row">
+                <label for="avatar-scale">大小</label>
+                <input id="avatar-scale" type="range" min="60" max="160" step="5" value="100" />
+                <output id="avatar-scale-value" for="avatar-scale">100%</output>
+              </div>
+              <div id="sprite-row" class="avatar-source-row">
+                <label>立绘
+                  <select id="sprite-model" disabled>
+                    <option value="">默认立绘</option>
+                  </select>
+                </label>
+                <div class="plugin-actions">
+                  <button id="sprite-pick" type="button">添加立绘</button>
+                  <button id="sprite-remove" type="button">移除</button>
+                </div>
+              </div>
+              <div id="live2d-row" class="avatar-source-row hidden">
+                <label>模型
+                  <select id="avatar-model"></select>
+                </label>
+                <label>模式
+                  <select id="live2d-mode">
+                    <option value="auto">自动</option>
+                    <option value="emotion">表情（立绘差分）</option>
+                    <option value="vts">VTS（状态参数）</option>
+                  </select>
+                </label>
+                <p id="live2d-mode-hint" class="field-hint"></p>
+                <div class="plugin-actions">
+                  <button id="live2d-pick" type="button">添加模型</button>
+                  <button id="live2d-remove" type="button">移除</button>
+                  <button id="live2d-cap-open" type="button">模型能力</button>
+                </div>
+              </div>
+            </div>
+            <div id="live2d-panel" class="live2d-panel hidden">
+              <div class="live2d-panel-head">
+                <h2>模型能力</h2>
+                <select id="live2d-cap-model"></select>
+                <button id="live2d-cap-close" type="button">关闭</button>
+              </div>
+              <p id="live2d-panel-note" class="field-hint"></p>
+              <p class="field-hint">点表情/姿势/动作组会同时让桌宠执行；外观为常驻开关（需当前形象为 Live2D）。构图与自动行为只改桌宠。</p>
+              <div class="live2d-panel-body">
+                <div id="live2d-cap-stage" class="live2d-cap-stage"></div>
+                <div class="live2d-cap-lists">
+                  <pre id="live2d-cap-summary" class="live2d-cap-summary"></pre>
+                  <p class="field-hint">构图（桌宠）</p>
+                  <div id="live2d-cap-framing" class="live2d-chips"></div>
+                  <p class="field-hint">自动行为（桌宠）</p>
+                  <div id="live2d-cap-auto" class="live2d-chips"></div>
+                  <p class="field-hint">表情（脸）</p>
+                  <div id="live2d-cap-expressions" class="live2d-chips"></div>
+                  <p class="field-hint">姿势 / 眼神特效</p>
+                  <div id="live2d-cap-poses" class="live2d-chips"></div>
+                  <p class="field-hint">常驻外观（点选切换）</p>
+                  <div id="live2d-cap-appearances" class="live2d-chips"></div>
+                  <p class="field-hint">动作组</p>
+                  <div id="live2d-cap-motions" class="live2d-chips"></div>
+                  <p class="field-hint">命中区</p>
+                  <div id="live2d-cap-hits" class="live2d-chips"></div>
+                </div>
+              </div>
+            </div>
             <p class="section-lead">壁纸</p>
             <div class="section-card">
               <p class="field-hint">上传后框选要保留的区域</p>
@@ -324,6 +394,12 @@
         </div>
       </div>
     </div>
+    <script src="./live2dcubismcore.min.js"></script>
+    <script src="./pixi.min.js"></script>
+    <script src="./live2dMotion.js"></script>
+    <script src="./live2dDriver.js"></script>
+    <script src="./live2dPose.js"></script>
+    <script src="./live2dCapability.js"></script>
     <script src="./settingsPanels.js"></script>
     <script src="./settings.js"></script>
   </body>

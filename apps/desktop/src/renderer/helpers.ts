@@ -89,6 +89,13 @@ interface PresentationConfig {
 }
 
 interface HoshiSettings {
+  appearance?: {
+    wallpaper: boolean;
+    avatar?: "sprite" | "live2d";
+    live2dDir?: string;
+    avatarScale?: number;
+    live2dAppearance?: Record<string, string[]>;
+  };
   model: { apiKey: string; baseUrl: string; model: string };
   chat: {
     contextBudget: number;
@@ -121,11 +128,44 @@ interface HoshiApi {
   setIgnoreMouseEvents: (ignore: boolean) => Promise<void>;
   onPetMouseReset: (handler: () => void) => void;
   moveWindowBy: (dx: number, dy: number) => Promise<void>;
+  cursorPoint: () => Promise<{ x: number; y: number }>;
   openSettings: () => Promise<void>;
   openWorkbench: () => Promise<void>;
   getSettings: () => Promise<HoshiSettings>;
+  live2dManifest?: () => Promise<
+    | {
+        ok: true;
+        manifest: {
+          id: string;
+          modelUrl: string;
+          mode: "emotion" | "vts";
+          expressions: Record<string, string>;
+          bindings: {
+            emotions: Record<string, string>;
+            motions: Record<string, string>;
+            idleGroup: string;
+            tapGroup: string;
+          };
+          suggested?: unknown;
+          toggleIds?: string[];
+          lipSyncIds: string[];
+          capabilities?: {
+            expressions: string[];
+            motionGroups: Array<{ name: string; count: number; sound: boolean }>;
+            hitAreas: string[];
+            lipSyncIds: string[];
+            toggleIds: string[];
+            hasPhysics: boolean;
+            hasPose: boolean;
+          };
+        };
+      }
+    | { ok: false; error: string }
+  >;
   saveSettings: (settings: HoshiSettings) => Promise<HoshiSettings>;
   onSettingsUpdated: (handler: (settings: HoshiSettings) => void) => void;
+  onLive2dPreset?: (handler: (kind: "face" | "pose" | "motion", name: string) => void) => void;
+  playLive2dPreset?: (kind: "face" | "pose" | "motion", name: string) => Promise<{ ok: boolean }>;
   chat: (
     payload: {
       message: string;
@@ -157,19 +197,6 @@ interface HoshiApi {
   deleteSession: (sessionId: string) => Promise<void>;
   listSessionMessages: (sessionId: string) => Promise<SessionMessagesResponse>;
   transcribe: (audioWavBase64: string, sessionId?: string) => Promise<string>;
-  startVoice: (
-    sessionId: string,
-    onEvent: (payload: Record<string, unknown>) => void
-  ) => Promise<void>;
-  sendVoicePcm: (pcm: ArrayBuffer) => void;
-  bargeVoice: () => void;
-  voiceTtsEnd: () => void;
-  stopVoice: () => void;
-  onVoiceClose: (handler: () => void) => void;
-  startSpeak: (onEvent: (payload: Record<string, unknown>) => void) => Promise<void>;
-  speakText: (text: string) => void;
-  finishSpeak: () => void;
-  stopSpeak: () => void;
   rememberKbChunk?: (chunkId: string) => Promise<{ id: string }>;
 }
 
@@ -177,18 +204,6 @@ interface RendererState {
   fadeTimerId: number | null;
   panelIdleCloseTimerId: number | null;
   panelOpen: boolean;
-}
-
-interface TypedSentenceTask {
-  text: string;
-  emotion: Emotion;
-}
-
-interface TypewriterState {
-  queue: TypedSentenceTask[];
-  running: boolean;
-  doneReceived: boolean;
-  sessionId: number;
 }
 
 const presentation = {
@@ -213,6 +228,12 @@ async function setPetEmotion(
   emotion: Emotion,
   spriteCache: Map<Emotion, string>
 ): Promise<void> {
+  if (petAvatarLive()) {
+    petAvatarEmotion(emotion);
+    imgElement.hidden = true;
+    return;
+  }
+  imgElement.hidden = false;
   if (!spriteCache.has(emotion)) {
     const dataUrl = await hoshi.getSpriteData(emotion);
     spriteCache.set(emotion, dataUrl);
@@ -350,17 +371,6 @@ function enqueueTypingBubble(replies: HTMLDivElement): HTMLDivElement {
   return bubble;
 }
 
-function appendTypingChar(bubble: HTMLDivElement, char: string): void {
-  const span = document.createElement("span");
-  span.className = "reply-char-pop";
-  span.textContent = char;
-  bubble.appendChild(span);
-  const replies = bubble.parentElement;
-  if (replies) {
-    replies.scrollTop = replies.scrollHeight;
-  }
-}
-
 function appendStaticBubble(replies: HTMLDivElement, text: string): void {
   const bubble = enqueueTypingBubble(replies);
   bubble.textContent = text;
@@ -479,238 +489,3 @@ function waitMs(ms: number): Promise<void> {
     window.setTimeout(resolve, ms);
   });
 }
-
-const PTT_SAMPLE_RATE = 16000;
-const PTT_MAX_SECONDS = 18;
-const PTT_MIN_SECONDS = 0.4;
-const PTT_SILENCE_RMS = 0.008;
-const LIVE_BARGE_RMS = 0.06;
-const LIVE_BARGE_HOLD_MS = 500;
-const LIVE_BARGE_TAIL_MS = 250;
-
-type LiveBargeGate = { loudMs: number };
-
-function createLiveBargeGate(): LiveBargeGate {
-  return { loudMs: 0 };
-}
-
-function tickLiveBargeGate(
-  gate: LiveBargeGate,
-  rms: number,
-  frameMs: number,
-  holding: boolean
-): { send: boolean; barge: boolean } {
-  if (!holding) {
-    gate.loudMs = 0;
-    return { send: true, barge: false };
-  }
-  if (rms >= LIVE_BARGE_RMS) {
-    gate.loudMs += frameMs;
-    if (gate.loudMs >= LIVE_BARGE_HOLD_MS) {
-      gate.loudMs = 0;
-      return { send: false, barge: true };
-    }
-    return { send: false, barge: false };
-  }
-  gate.loudMs = 0;
-  return { send: false, barge: false };
-}
-
-function resampleLinear(input: Float32Array, fromRate: number, toRate: number): Float32Array {
-  if (fromRate === toRate || input.length === 0) {
-    return input;
-  }
-  const outLen = Math.max(1, Math.round((input.length * toRate) / fromRate));
-  const out = new Float32Array(outLen);
-  if (outLen === 1) {
-    out[0] = input[0];
-    return out;
-  }
-  const ratio = (input.length - 1) / (outLen - 1);
-  for (let i = 0; i < outLen; i += 1) {
-    const x = i * ratio;
-    const i0 = Math.floor(x);
-    const i1 = Math.min(i0 + 1, input.length - 1);
-    const f = x - i0;
-    out[i] = input[i0] * (1 - f) + input[i1] * f;
-  }
-  return out;
-}
-
-function floatToPcm16(samples: Float32Array): Int16Array {
-  const out = new Int16Array(samples.length);
-  for (let i = 0; i < samples.length; i += 1) {
-    const s = Math.max(-1, Math.min(1, samples[i] ?? 0));
-    out[i] = s < 0 ? Math.round(s * 0x8000) : Math.round(s * 0x7fff);
-  }
-  return out;
-}
-
-function pcmRms(samples: Float32Array): number {
-  if (samples.length === 0) {
-    return 0;
-  }
-  const windowSize = 3200;
-  let max = 0;
-  for (let start = 0; start < samples.length; start += windowSize) {
-    const end = Math.min(start + windowSize, samples.length);
-    let sum = 0;
-    for (let i = start; i < end; i += 1) {
-      const v = samples[i] ?? 0;
-      sum += v * v;
-    }
-    const rms = Math.sqrt(sum / (end - start));
-    if (rms > max) {
-      max = rms;
-    }
-  }
-  return max;
-}
-
-function encodePcm16MonoWav(pcm: Int16Array, sampleRate: number): Uint8Array {
-  const dataSize = pcm.byteLength;
-  const buffer = new ArrayBuffer(44 + dataSize);
-  const view = new DataView(buffer);
-  const writeAscii = (offset: number, text: string): void => {
-    for (let i = 0; i < text.length; i += 1) {
-      view.setUint8(offset + i, text.charCodeAt(i));
-    }
-  };
-  writeAscii(0, "RIFF");
-  view.setUint32(4, 36 + dataSize, true);
-  writeAscii(8, "WAVE");
-  writeAscii(12, "fmt ");
-  view.setUint32(16, 16, true);
-  view.setUint16(20, 1, true);
-  view.setUint16(22, 1, true);
-  view.setUint32(24, sampleRate, true);
-  view.setUint32(28, sampleRate * 2, true);
-  view.setUint16(32, 2, true);
-  view.setUint16(34, 16, true);
-  writeAscii(36, "data");
-  view.setUint32(40, dataSize, true);
-  const bytes = new Uint8Array(buffer);
-  bytes.set(new Uint8Array(pcm.buffer, pcm.byteOffset, dataSize), 44);
-  return bytes;
-}
-
-function u8ToBase64(bytes: Uint8Array): string {
-  let binary = "";
-  const chunk = 0x2000;
-  for (let i = 0; i < bytes.length; i += chunk) {
-    binary += String.fromCharCode(...bytes.subarray(i, i + chunk));
-  }
-  return btoa(binary);
-}
-
-const HOSHI_CAP_WORKLET = `
-class HoshiCap extends AudioWorkletProcessor {
-  constructor() {
-    super();
-    this._buf = new Float32Array(2048);
-    this._n = 0;
-    this.port.onmessage = (e) => {
-      if (e.data === "flush") {
-        this.flush();
-      }
-    };
-  }
-  flush() {
-    if (this._n === 0) {
-      return;
-    }
-    this.port.postMessage(this._buf.slice(0, this._n));
-    this._n = 0;
-  }
-  process(inputs) {
-    const ch = inputs[0] && inputs[0][0];
-    if (!ch) {
-      return true;
-    }
-    let i = 0;
-    while (i < ch.length) {
-      const take = Math.min(ch.length - i, this._buf.length - this._n);
-      this._buf.set(ch.subarray(i, i + take), this._n);
-      this._n += take;
-      i += take;
-      if (this._n >= this._buf.length) {
-        this.flush();
-      }
-    }
-    return true;
-  }
-}
-registerProcessor("hoshi-cap", HoshiCap);
-`;
-
-type MicCapture = {
-  stream: MediaStream;
-  context: AudioContext;
-  source: MediaStreamAudioSourceNode;
-  mute: GainNode;
-  worklet: AudioWorkletNode | null;
-  processor: ScriptProcessorNode | null;
-  sampleRate: number;
-};
-
-async function openMicCapture(onFrame: (input: Float32Array) => void): Promise<MicCapture> {
-  const stream = await navigator.mediaDevices.getUserMedia({
-    audio: { echoCancellation: true, noiseSuppression: true, channelCount: 1 }
-  });
-  const context = new AudioContext();
-  if (context.state === "suspended") {
-    await context.resume();
-  }
-  const source = context.createMediaStreamSource(stream);
-  const mute = context.createGain();
-  mute.gain.value = 0;
-  let worklet: AudioWorkletNode | null = null;
-  let processor: ScriptProcessorNode | null = null;
-  try {
-    const blob = new Blob([HOSHI_CAP_WORKLET], { type: "application/javascript" });
-    const url = URL.createObjectURL(blob);
-    await context.audioWorklet.addModule(url);
-    URL.revokeObjectURL(url);
-    worklet = new AudioWorkletNode(context, "hoshi-cap");
-    worklet.port.onmessage = (event) => {
-      const data = event.data as Float32Array;
-      onFrame(new Float32Array(data));
-    };
-    source.connect(worklet);
-    worklet.connect(mute);
-  } catch {
-    processor = context.createScriptProcessor(4096, 1, 1);
-    processor.onaudioprocess = (event) => {
-      onFrame(new Float32Array(event.inputBuffer.getChannelData(0)));
-    };
-    source.connect(processor);
-    processor.connect(mute);
-  }
-  mute.connect(context.destination);
-  return { stream, context, source, mute, worklet, processor, sampleRate: context.sampleRate };
-}
-
-async function closeMicCapture(cap: MicCapture | null): Promise<void> {
-  if (!cap) {
-    return;
-  }
-  if (cap.processor) {
-    cap.processor.onaudioprocess = null;
-    cap.processor.disconnect();
-  }
-  if (cap.worklet) {
-    try {
-      cap.worklet.port.postMessage("flush");
-    } catch {
-      // ignore
-    }
-    cap.worklet.port.onmessage = null;
-    cap.worklet.disconnect();
-  }
-  cap.source.disconnect();
-  cap.mute.disconnect();
-  cap.stream.getTracks().forEach((track) => track.stop());
-  await cap.context.close();
-}
-
-

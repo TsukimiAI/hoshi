@@ -9,7 +9,10 @@ const MIME: Record<string, string> = {
   ".flac": "audio/flac",
   ".wav": "audio/wav",
   ".ogg": "audio/ogg",
-  ".opus": "audio/ogg"
+  ".opus": "audio/ogg",
+  ".png": "image/png",
+  ".webp": "image/webp",
+  ".json": "application/json"
 };
 
 export function mediaMime(abs: string): string {

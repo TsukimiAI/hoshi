@@ -20,6 +20,7 @@ import { matchGlanceInterval } from "./petScreen/content";
 import { buildSessionContext, type SessionContext } from "./sessionContext";
 import { attachVoiceGateway, voiceSessionCount } from "./voice/attach";
 import { attachTtsGateway } from "./voice/ttsGateway";
+import { warmTts } from "./voice/ttsSession";
 import { applyGsvWeights } from "./voice/gptSovits";
 import { OpenAiCompatEmbedding } from "./knowledge/embedding";
 import { KnowledgeService } from "./knowledge/service";
@@ -192,16 +193,23 @@ export function createAgentServer(config: AgentServerConfig) {
       voiceSessionCount() === 0 &&
       (voice.gsvGptWeights.trim() || voice.gsvSovitsWeights.trim())
     ) {
-      void applyGsvWeights(voice).catch((error) => {
-        console.error(
-          JSON.stringify({
-            src: "hoshi.voice",
-            phase: "gsv_weights_save",
-            ok: false,
-            message: error instanceof Error ? error.message : "gsv weights failed"
-          })
-        );
-      });
+      void applyGsvWeights(voice)
+        .catch((error) => {
+          console.error(
+            JSON.stringify({
+              src: "hoshi.voice",
+              phase: "gsv_weights_save",
+              ok: false,
+              message: error instanceof Error ? error.message : "gsv weights failed"
+            })
+          );
+        })
+        // 换权重后参考音频的 prompt 缓存也变了，顺手重新预热。
+        .then(() => {
+          if (voiceSessionCount() === 0) {
+            void warmTts(voice);
+          }
+        });
     }
   };
 
@@ -347,7 +355,8 @@ export function createAgentServer(config: AgentServerConfig) {
         sessionId,
         now: Date.now(),
         slot: petSlot
-      })
+      }),
+    screenEnabled: () => lastSettings.screen.enabled
   });
   attachTtsGateway(server, {
     authToken,

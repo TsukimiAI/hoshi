@@ -102,11 +102,9 @@ export async function runPetGlance(input: {
         ]
       }
     ]);
-    if (
-      input.signal?.aborted ||
-      !input.stillEnabled() ||
-      input.slot.read(input.sessionId, input.now)?.hash !== frame.hash
-    ) {
+    // 模型思考期间桌面多半会变（渲染层每隔一会儿就上报新画面），
+    // 这里不能因为哈希变了就丢掉整轮，否则主动说话几乎总被吞掉。
+    if (input.signal?.aborted || !input.stillEnabled()) {
       return [done];
     }
     const decision = parsePetGlance(result.content ?? "");
@@ -136,7 +134,7 @@ export async function runPetGlance(input: {
       emotion: decision.emotion,
       ...(intervalId ? { intervalId } : {})
     });
-    if (intervalId && input.slot.read(input.sessionId, input.now)?.hash === frame.hash) {
+    if (intervalId) {
       input.slot.markSpoken(frame.hash, input.now);
       input.slot.beginInterval(input.sessionId, intervalId, input.now);
     }

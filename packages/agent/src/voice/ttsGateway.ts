@@ -3,11 +3,7 @@ import type { VoiceSettings } from "@hoshi/shared";
 import { wsAuthorized } from "../agentAuth";
 import { WebSocket, WebSocketServer } from "ws";
 import type { OpenAiCompatClient } from "../llm/openai";
-import { resolveDashscopeCreds } from "./dashscopeCreds";
-import { applyGsvWeights } from "./gptSovits";
-import { createTtsEngine, type TtsEngine } from "./tts";
-import { emitTtsPcm, stopTtsPlayback } from "./ttsSink";
-import { sanitizeTtsText } from "./ttsText";
+import { TtsSession, warmTts } from "./ttsSession";
 
 export function attachTtsGateway(
   server: HttpServer,
@@ -28,94 +24,76 @@ export function attachTtsGateway(
       return;
     }
     wss.handleUpgrade(req, socket, head, (ws) => {
-      void handleTts(ws, deps);
+      handleTts(ws, deps);
     });
   });
+  // 装配完就把 GSV 的权重与参考音频缓存热起来，第一次说话不用等冷启动。
+  setTimeout(() => {
+    void warmTts(deps.getVoiceSettings());
+  }, 1000).unref?.();
 }
 
-async function handleTts(
+function handleTts(
   ws: WebSocket,
   deps: {
     getLlm: () => OpenAiCompatClient;
     getVoiceSettings: () => VoiceSettings;
   }
-): Promise<void> {
-  let tts: TtsEngine | null = null;
+): void {
   let closed = false;
-  let pcmBytes = 0;
-  let lastRate = 22050;
-  let doneTimer: ReturnType<typeof setTimeout> | null = null;
-  let chain = Promise.resolve();
+  let latestRun = 0;
+  let current: { run: number; index: number } | null = null;
+  let chain: Promise<void> = Promise.resolve();
+
   const sendJson = (data: object): void => {
     if (ws.readyState === WebSocket.OPEN) {
       ws.send(JSON.stringify(data));
     }
   };
-  const emitTtsDone = (): void => {
-    if (doneTimer) {
-      clearTimeout(doneTimer);
-      doneTimer = null;
+
+  const tts = new TtsSession(() => deps.getVoiceSettings(), {
+    audioBegin: (index, sampleRate) => {
+      const at = current;
+      if (!at || at.index !== index) {
+        return;
+      }
+      sendJson({ type: "pcm_begin", run: at.run, index, sampleRate });
+    },
+    pcm: (pcm) => {
+      if (!closed && ws.readyState === WebSocket.OPEN) {
+        ws.send(pcm, { binary: true, compress: false });
+      }
+    },
+    audioEnd: () => undefined,
+    audioSkip: (index) => {
+      const at = current;
+      if (!at || at.index !== index) {
+        return;
+      }
+      sendJson({ type: "sentence_skip", run: at.run, index });
+    },
+    error: (message) => {
+      sendJson({ type: "error", run: current?.run ?? 0, message });
     }
-    const rate = tts?.sampleRate() ?? lastRate;
-    const ms =
-      pcmBytes < 2
-        ? 0
-        : Math.min(12000, Math.max(800, Math.ceil((pcmBytes / 2 / Math.max(rate, 1)) * 1000) + 700));
-    doneTimer = setTimeout(() => {
-      sendJson({ type: "tts_done" });
-    }, ms);
-  };
+  });
+
   const enqueue = (fn: () => Promise<void>): void => {
-    chain = chain.then(async () => {
-      if (closed) {
-        return;
+    chain = chain.then(fn).catch((error: unknown) => {
+      if (!closed) {
+        sendJson({
+          type: "error",
+          run: current?.run ?? 0,
+          message: error instanceof Error ? error.message : "tts failed"
+        });
       }
-      await fn();
-    }).catch((error) => {
-      if (closed) {
-        return;
-      }
-      const message = error instanceof Error ? error.message : "tts failed";
-      sendJson({ type: "error", message });
-      emitTtsDone();
     });
   };
-  const ensure = async (): Promise<TtsEngine> => {
-    if (tts) {
-      return tts;
-    }
-    const voice = deps.getVoiceSettings();
-    if (voice.ttsBackend === "gpt-sovits") {
-      await applyGsvWeights(voice);
-    }
-    const ds = resolveDashscopeCreds(voice);
-    tts = createTtsEngine(
-      voice,
-      ds,
-      (pcm) => {
-        pcmBytes += pcm.length;
-        lastRate = tts?.sampleRate() ?? lastRate;
-        emitTtsPcm(pcm, lastRate);
-        if (ws.readyState === WebSocket.OPEN) {
-          ws.send(pcm, { binary: true, compress: false });
-        }
-      },
-      () => {
-        emitTtsDone();
-      },
-      (rate) => {
-        sendJson({ type: "tts_format", sampleRate: rate });
-      }
-    );
-    await tts.start();
-    sendJson({ type: "tts_format", sampleRate: tts.sampleRate() });
-    return tts;
-  };
+
   ws.on("message", (raw, isBinary) => {
     if (isBinary) {
       return;
     }
-    let msg: { type?: string; text?: string };
+    let msg: { type?: string; text?: string; index?: number; run?: number };
     try {
       msg = JSON.parse(raw.toString()) as { type?: string; text?: string };
     } catch {
@@ -123,34 +101,53 @@ async function handleTts(
     }
     if (msg.type === "stop") {
       closed = true;
-      tts?.cancel();
-      stopTtsPlayback();
+      current = null;
+      tts.close();
       ws.close();
       return;
     }
-    if (msg.type === "speak" && msg.text) {
-      if (deps.getVoiceSettings().ttsEnabled === false) {
-        return;
-      }
-      const text = sanitizeTtsText(msg.text);
-      if (!text) {
-        return;
-      }
+    if (msg.type === "interrupt") {
+      current = null;
+      tts.interrupt();
+      return;
+    }
+    if (msg.type === "speak" && typeof msg.text === "string") {
+      const index = typeof msg.index === "number" ? msg.index : 0;
+      const run = typeof msg.run === "number" ? msg.run : 0;
+      const text = msg.text;
+      latestRun = Math.max(latestRun, run);
       enqueue(async () => {
-        const engine = await ensure();
-        await engine.speak(text, undefined);
+        // 上一轮的句子不能再占着引擎，否则新一轮只能排在它后面。
+        if (closed || run < latestRun) {
+          return;
+        }
+        current = { run, index };
+        sendJson({ type: "speak_start", run, index });
+        await tts.speak(index, text);
       });
+      return;
     }
     if (msg.type === "finish") {
+      const run = typeof msg.run === "number" ? msg.run : 0;
       enqueue(async () => {
-        await tts?.finish();
+        if (closed) {
+          return;
+        }
+        // 旧一轮的 finish 绝不能去结束新一轮的合成任务。
+        if (run < latestRun) {
+          sendJson({ type: "tts_done", run });
+          return;
+        }
+        await tts.finish();
+        current = null;
+        sendJson({ type: "tts_done", run });
       });
     }
   });
+
   ws.on("close", () => {
     closed = true;
-    tts?.cancel();
-    tts = null;
-    stopTtsPlayback();
+    current = null;
+    tts.close();
   });
 }

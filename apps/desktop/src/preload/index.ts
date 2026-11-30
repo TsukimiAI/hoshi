@@ -6,6 +6,7 @@ import type {
   Emotion,
   PetScreenShot,
   HoshiSettings,
+  Live2dManifestResult,
   KnowledgeChunkItem,
   KnowledgeCollection,
   KnowledgeCollectionsResponse,
@@ -36,51 +37,10 @@ interface RendererConfig {
 let activeController: AbortController | null = null;
 let glanceController: AbortController | null = null;
 let transcribeController: AbortController | null = null;
-let voiceWs: WebSocket | null = null;
-let ttsWs: WebSocket | null = null;
-function bytesToB64(bytes: Uint8Array): string {
-  const chunk = 0x2000;
-  let bin = "";
-  for (let i = 0; i < bytes.length; i += chunk) {
-    bin += String.fromCharCode(...bytes.subarray(i, i + chunk));
-  }
-  return btoa(bin);
-}
-
-function emitWsPayload(
-  onEvent: (payload: Record<string, unknown>) => void,
-  data: unknown
-): void {
-  if (data instanceof ArrayBuffer) {
-    onEvent({ type: "pcm", b64: bytesToB64(new Uint8Array(data)) });
-    return;
-  }
-  if (typeof Uint8Array !== "undefined" && data instanceof Uint8Array) {
-    onEvent({ type: "pcm", b64: bytesToB64(data) });
-    return;
-  }
-  if (typeof Blob !== "undefined" && data instanceof Blob) {
-    void data.arrayBuffer().then((buf) => {
-      onEvent({ type: "pcm", b64: bytesToB64(new Uint8Array(buf)) });
-    });
-    return;
-  }
-  if (typeof data === "string") {
-    try {
-      onEvent(JSON.parse(data) as Record<string, unknown>);
-    } catch {
-      // ignore
-    }
-  }
-}
 let configCache: RendererConfig | null = null;
 
 function agentHeaders(config: RendererConfig, extra?: Record<string, string>): Record<string, string> {
   return { Authorization: `Bearer ${config.agentToken}`, ...extra };
-}
-
-function agentWsUrl(config: RendererConfig, path: string): string {
-  return `${config.agentBaseUrl.replace(/^http/, "ws")}${path}?token=${encodeURIComponent(config.agentToken)}`;
 }
 
 function parseSseChunk(chunk: string): AgentEvent[] {
@@ -320,6 +280,59 @@ const hoshiApi = {
   },
   async useWallpaperHistory(id: string) {
     return (await ipcRenderer.invoke("hoshi:use-wallpaper-history", id)) as { ok: true };
+  },
+  async setAvatar(mode: "sprite" | "live2d") {
+    return (await ipcRenderer.invoke("hoshi:set-avatar", mode)) as HoshiSettings["appearance"];
+  },
+  async pickLive2dDir() {
+    return (await ipcRenderer.invoke("hoshi:pick-live2d-dir")) as { ok: boolean; dir?: string };
+  },
+  async clearLive2dDir() {
+    return (await ipcRenderer.invoke("hoshi:clear-live2d-dir")) as { ok: true };
+  },
+  async useLive2dDir(dir: string) {
+    return (await ipcRenderer.invoke("hoshi:use-live2d-dir", dir)) as { ok: boolean };
+  },
+  async removeLive2dDir(dir: string) {
+    return (await ipcRenderer.invoke("hoshi:remove-live2d-dir", dir)) as { ok: boolean };
+  },
+  async cursorPoint() {
+    return (await ipcRenderer.invoke("hoshi:cursor-point")) as { x: number; y: number };
+  },
+  async live2dManifest(dir?: string) {
+    return (await ipcRenderer.invoke("hoshi:live2d-manifest", dir)) as Live2dManifestResult;
+  },
+  async setLive2dMode(mode: "auto" | "emotion" | "vts") {
+    return (await ipcRenderer.invoke("hoshi:set-live2d-mode", mode)) as HoshiSettings["appearance"];
+  },
+  async setAvatarScale(scale: number) {
+    return (await ipcRenderer.invoke("hoshi:set-avatar-scale", scale)) as HoshiSettings["appearance"];
+  },
+  async playLive2dPreset(kind: "face" | "pose" | "motion", name: string) {
+    return (await ipcRenderer.invoke("hoshi:play-live2d-preset", kind, name)) as { ok: boolean };
+  },
+  onLive2dPreset(handler: (kind: "face" | "pose" | "motion", name: string) => void) {
+    ipcRenderer.on("hoshi:live2d-preset", (_event, kind: "face" | "pose" | "motion", name: string) => {
+      handler(kind, name);
+    });
+  },
+  async setLive2dAppearance(dir: string, names: string[]) {
+    return (await ipcRenderer.invoke("hoshi:set-live2d-appearance", dir, names)) as {
+      ok: boolean;
+      appearance?: HoshiSettings["appearance"];
+    };
+  },
+  async setLive2dFraming(mode: "auto" | "full" | "half") {
+    return (await ipcRenderer.invoke("hoshi:set-live2d-framing", mode)) as {
+      ok: boolean;
+      appearance?: HoshiSettings["appearance"];
+    };
+  },
+  async setLive2dAuto(dir: string, toggles: HoshiSettings["appearance"]["live2dAuto"][string]) {
+    return (await ipcRenderer.invoke("hoshi:set-live2d-auto", dir, toggles)) as {
+      ok: boolean;
+      appearance?: HoshiSettings["appearance"];
+    };
   },
   async previewTheme(tokens: { bg?: string; font?: string; dialog?: string; menu?: string } | null) {
     return (await ipcRenderer.invoke("hoshi:preview-theme", tokens)) as { ok: true };
@@ -655,14 +668,15 @@ const hoshiApi = {
     return body.join === true;
   },
   async glance(sessionId: string, onEvent: (event: AgentEvent) => void) {
+    const controller = new AbortController();
     glanceController?.abort();
-    glanceController = new AbortController();
+    glanceController = controller;
     const config = await hoshiApi.getConfig();
     const response = await fetch(`${config.agentBaseUrl}/v1/pet/glance`, {
       method: "POST",
       headers: agentHeaders(config, { "Content-Type": "application/json" }),
       body: JSON.stringify({ sessionId }),
-      signal: glanceController.signal
+      signal: controller.signal
     });
     if (!response.ok || !response.body) {
       throw new Error(`glance request failed: ${response.status}`);
@@ -966,97 +980,6 @@ const hoshiApi = {
     }
     const data = (await response.json()) as { text?: string };
     return (data.text ?? "").trim();
-  },
-  async startVoice(sessionId: string, onEvent: (payload: Record<string, unknown>) => void) {
-    hoshiApi.stopVoice();
-    const config = await hoshiApi.getConfig();
-    const wsUrl = agentWsUrl(config, "/v1/voice");
-    await new Promise<void>((resolve, reject) => {
-      const socket = new WebSocket(wsUrl);
-      socket.binaryType = "arraybuffer";
-      voiceWs = socket;
-      socket.addEventListener("open", () => {
-        socket.send(JSON.stringify({ type: "start", sessionId }));
-        resolve();
-      });
-      socket.addEventListener("error", () => {
-        reject(new Error("voice ws failed"));
-      });
-      socket.addEventListener("message", (event) => {
-        emitWsPayload(onEvent, event.data);
-      });
-    });
-  },
-  sendVoicePcm(pcm: ArrayBuffer) {
-    if (voiceWs && voiceWs.readyState === WebSocket.OPEN) {
-      voiceWs.send(pcm);
-    }
-  },
-  bargeVoice() {
-    if (voiceWs && voiceWs.readyState === WebSocket.OPEN) {
-      voiceWs.send(JSON.stringify({ type: "barge" }));
-    }
-  },
-  voiceTtsEnd() {
-    if (voiceWs && voiceWs.readyState === WebSocket.OPEN) {
-      voiceWs.send(JSON.stringify({ type: "tts_end" }));
-    }
-  },
-  stopVoice() {
-    if (voiceWs && voiceWs.readyState === WebSocket.OPEN) {
-      try {
-        voiceWs.send(JSON.stringify({ type: "stop" }));
-      } catch {
-        // ignore
-      }
-    }
-    voiceWs?.close();
-    voiceWs = null;
-  },
-  onVoiceClose(handler: () => void) {
-    const socket = voiceWs;
-    if (!socket) {
-      return;
-    }
-    socket.addEventListener("close", () => handler());
-  },
-  async startSpeak(onEvent: (payload: Record<string, unknown>) => void) {
-    hoshiApi.stopSpeak();
-    const config = await hoshiApi.getConfig();
-    const wsUrl = agentWsUrl(config, "/v1/tts");
-    await new Promise<void>((resolve, reject) => {
-      const socket = new WebSocket(wsUrl);
-      socket.binaryType = "arraybuffer";
-      ttsWs = socket;
-      socket.addEventListener("open", () => resolve());
-      socket.addEventListener("error", () => {
-        reject(new Error("tts ws failed"));
-      });
-      socket.addEventListener("message", (event) => {
-        emitWsPayload(onEvent, event.data);
-      });
-    });
-  },
-  speakText(text: string) {
-    if (ttsWs && ttsWs.readyState === WebSocket.OPEN) {
-      ttsWs.send(JSON.stringify({ type: "speak", text }));
-    }
-  },
-  finishSpeak() {
-    if (ttsWs && ttsWs.readyState === WebSocket.OPEN) {
-      ttsWs.send(JSON.stringify({ type: "finish" }));
-    }
-  },
-  stopSpeak() {
-    if (ttsWs && ttsWs.readyState === WebSocket.OPEN) {
-      try {
-        ttsWs.send(JSON.stringify({ type: "stop" }));
-      } catch {
-        // ignore
-      }
-    }
-    ttsWs?.close();
-    ttsWs = null;
   }
 };
 

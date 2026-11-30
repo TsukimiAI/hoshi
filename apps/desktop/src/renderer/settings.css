@@ -359,6 +359,26 @@ textarea {
   border-radius: 12px;
 }
 
+.avatar-scale-row {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  margin: 0 0 12px;
+  font-size: 12px;
+  color: #54608a;
+}
+
+.avatar-scale-row input[type="range"] {
+  flex: 1;
+  accent-color: var(--accent);
+}
+
+.avatar-scale-row output {
+  min-width: 40px;
+  text-align: right;
+  font-variant-numeric: tabular-nums;
+}
+
 label.inline {
   position: relative;
   flex: 1;
@@ -691,4 +711,89 @@ details summary {
   text-align: center;
   font-size: 13px;
   color: #9aa6c8;
+}
+
+.avatar-source-row {
+  margin-top: 4px;
+}
+
+.live2d-panel {
+  margin-top: 12px;
+  padding: 14px;
+  border: 1px solid var(--line, #2a3350);
+  border-radius: 12px;
+  background: rgba(12, 16, 28, 0.55);
+}
+
+.live2d-panel-head {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+}
+
+.live2d-panel-head h2 {
+  margin: 0;
+  margin-right: auto;
+  font-size: 15px;
+}
+
+.live2d-panel-body {
+  display: flex;
+  gap: 16px;
+  align-items: flex-start;
+  margin-top: 10px;
+}
+
+.live2d-cap-stage {
+  position: relative;
+  flex: 0 0 240px;
+  width: 240px;
+  height: 360px;
+  border-radius: 10px;
+  overflow: hidden;
+  background: repeating-conic-gradient(#161c2c 0 25%, #1b2233 0 50%) 50% / 20px 20px;
+}
+
+.live2d-cap-lists {
+  flex: 1;
+  min-width: 0;
+}
+
+.live2d-cap-summary {
+  margin: 0 0 10px;
+  font-size: 12px;
+  line-height: 1.6;
+  color: #b9c4e2;
+  white-space: pre-wrap;
+  font-family: inherit;
+}
+
+.live2d-chips {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 6px;
+  margin-bottom: 10px;
+  font-size: 12px;
+  color: #9aa6c8;
+}
+
+.live2d-chip {
+  padding: 4px 9px;
+  border: 1px solid var(--line, #2a3350);
+  border-radius: 999px;
+  background: rgba(255, 255, 255, 0.04);
+  color: inherit;
+  font-size: 12px;
+  cursor: pointer;
+}
+
+.live2d-chip:hover {
+  border-color: #6f8bff;
+  color: #dfe6ff;
+}
+
+.live2d-chip.is-on {
+  background: var(--accent);
+  border-color: var(--accent);
+  color: #fff;
 }

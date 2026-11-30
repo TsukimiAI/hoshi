@@ -20,8 +20,8 @@ body {
   position: absolute;
   left: 0;
   bottom: 0;
-  width: 520px;
-  height: 360px;
+  width: 100%;
+  height: 100%;
 }
 
 #scene {
@@ -40,13 +40,21 @@ body {
   position: relative;
   z-index: 2;
   flex-shrink: 0;
-  width: 168px;
-  height: 280px;
+  width: calc(168px * var(--avatar-scale, 1));
+  height: calc(280px * var(--avatar-scale, 1));
   border: none;
+  outline: none;
+  appearance: none;
+  -webkit-appearance: none;
   padding: 0;
   margin: 0;
   background: transparent;
   cursor: pointer;
+}
+
+#pet-anchor:focus,
+#pet-anchor:focus-visible {
+  outline: none;
 }
 
 #pet-anchor.is-dragging {
@@ -108,12 +116,39 @@ body {
 
 #pet {
   display: block;
-  width: 168px;
-  height: 280px;
+  width: 100%;
+  height: 100%;
   object-fit: contain;
   object-position: center bottom;
   user-select: none;
   -webkit-user-drag: none;
+}
+
+#pet[hidden] {
+  display: none !important;
+}
+
+#live2d-note {
+  position: absolute;
+  left: 8px;
+  right: 8px;
+  bottom: 8px;
+  margin: 0;
+  padding: 4px 6px;
+  border-radius: 8px;
+  background: rgba(255, 255, 255, 0.92);
+  color: #4a5aa0;
+  font-size: 11px;
+  line-height: 1.3;
+  pointer-events: none;
+}
+
+#pet-anchor canvas {
+  display: block;
+  width: 100%;
+  height: 100%;
+  background: transparent;
+  pointer-events: none;
 }
 
 #dock {

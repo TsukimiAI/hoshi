@@ -85,8 +85,44 @@ export interface ScreenSettings {
   enabled: boolean;
 }
 
+export type AvatarKind = "sprite" | "live2d";
+
+/** auto：按模型内容判定；其余值强制指定 */
+export type Live2dModeSetting = "auto" | "emotion" | "vts";
+
+export type Live2dFramingSetting = "auto" | "full" | "half";
+
+export interface Live2dAutoToggles {
+  head: boolean;
+  body: boolean;
+  blink: boolean;
+  pose: boolean;
+  variety: boolean;
+  sound: boolean;
+}
+
+export const DEFAULT_LIVE2D_AUTO: Live2dAutoToggles = {
+  head: true,
+  body: true,
+  blink: true,
+  pose: true,
+  variety: true,
+  sound: true
+};
+
 export interface AppearanceSettings {
   wallpaper: boolean;
+  avatar: AvatarKind;
+  live2dDir: string;
+  live2dLibrary: string[];
+  live2dMode: Live2dModeSetting;
+  avatarScale: number;
+  /** 模型目录 -> 常驻外观表情名 */
+  live2dAppearance: Record<string, string[]>;
+  /** auto：待机半身、说话特写；full/half 强制构图 */
+  live2dFraming: Live2dFramingSetting;
+  /** 模型目录 -> 自动行为开关 */
+  live2dAuto: Record<string, Live2dAutoToggles>;
 }
 
 export interface HoshiSettings {
@@ -173,7 +209,15 @@ export const DEFAULT_HOSHI_SETTINGS: HoshiSettings = {
     enabled: false
   },
   appearance: {
-    wallpaper: false
+    wallpaper: false,
+    avatar: "sprite",
+    live2dDir: "",
+    live2dLibrary: [],
+    live2dMode: "auto",
+    avatarScale: 1,
+    live2dAppearance: {},
+    live2dFraming: "auto",
+    live2dAuto: {}
   }
 };
 
@@ -351,10 +395,113 @@ export function resolveHoshiSettings(stored: unknown): HoshiSettings {
     screen: {
       enabled: readBoolean(screen.enabled, seeded.screen.enabled)
     },
-    appearance: {
-      wallpaper: readBoolean(appearance.wallpaper, seeded.appearance.wallpaper)
-    }
+    appearance: resolveAppearance(appearance, seeded.appearance)
   };
+}
+
+function resolveAppearance(value: Record<string, unknown>, seeded: AppearanceSettings): AppearanceSettings {
+  const live2dDir = readString(value.live2dDir, seeded.live2dDir).trim();
+  const seen = new Set<string>();
+  const live2dLibrary: string[] = [];
+  const raw = Array.isArray(value.live2dLibrary) ? value.live2dLibrary : [];
+  for (const item of raw) {
+    if (typeof item !== "string") {
+      continue;
+    }
+    const dir = item.trim();
+    if (!dir || seen.has(dir)) {
+      continue;
+    }
+    seen.add(dir);
+    live2dLibrary.push(dir);
+  }
+  if (live2dDir && !seen.has(live2dDir)) {
+    live2dLibrary.push(live2dDir);
+  }
+  return {
+    wallpaper: readBoolean(value.wallpaper, seeded.wallpaper),
+    avatar: value.avatar === "live2d" ? "live2d" : "sprite",
+    live2dDir,
+    live2dLibrary,
+    live2dMode: readLive2dMode(value.live2dMode, seeded.live2dMode),
+    avatarScale: readAvatarScale(value.avatarScale, seeded.avatarScale),
+    live2dAppearance: readLive2dAppearance(value.live2dAppearance, seeded.live2dAppearance),
+    live2dFraming: readLive2dFraming(value.live2dFraming, seeded.live2dFraming),
+    live2dAuto: readLive2dAuto(value.live2dAuto, seeded.live2dAuto)
+  };
+}
+
+function readLive2dFraming(value: unknown, fallback: Live2dFramingSetting): Live2dFramingSetting {
+  return value === "auto" || value === "full" || value === "half" ? value : fallback;
+}
+
+function readLive2dAuto(
+  value: unknown,
+  fallback: Record<string, Live2dAutoToggles>
+): Record<string, Live2dAutoToggles> {
+  if (!isRecord(value)) {
+    return { ...fallback };
+  }
+  const out: Record<string, Live2dAutoToggles> = {};
+  for (const [key, raw] of Object.entries(value)) {
+    const dir = key.trim();
+    if (!dir || !isRecord(raw)) {
+      continue;
+    }
+    const toggles: Live2dAutoToggles = { ...DEFAULT_LIVE2D_AUTO };
+    for (const field of Object.keys(DEFAULT_LIVE2D_AUTO) as Array<keyof Live2dAutoToggles>) {
+      if (typeof raw[field] === "boolean") {
+        toggles[field] = raw[field];
+      }
+    }
+    out[dir] = toggles;
+  }
+  return out;
+}
+
+function readLive2dAppearance(
+  value: unknown,
+  fallback: Record<string, string[]>
+): Record<string, string[]> {
+  if (!isRecord(value)) {
+    return { ...fallback };
+  }
+  const out: Record<string, string[]> = {};
+  for (const [key, raw] of Object.entries(value)) {
+    const dir = key.trim();
+    if (!dir || !Array.isArray(raw)) {
+      continue;
+    }
+    const names: string[] = [];
+    for (const item of raw) {
+      if (typeof item !== "string") {
+        continue;
+      }
+      const name = item.trim();
+      if (name && !names.includes(name)) {
+        names.push(name);
+      }
+    }
+    if (names.length > 0) {
+      out[dir] = names;
+    }
+  }
+  return out;
+}
+
+export const AVATAR_SCALE_MIN = 0.6;
+export const AVATAR_SCALE_MAX = 1.6;
+
+function readAvatarScale(value: unknown, fallback: number): number {
+  const n = typeof value === "number" ? value : Number(value);
+  if (!Number.isFinite(n)) {
+    return fallback;
+  }
+  return Math.min(AVATAR_SCALE_MAX, Math.max(AVATAR_SCALE_MIN, Math.round(n * 100) / 100));
+}
+
+function readLive2dMode(value: unknown, fallback: Live2dModeSetting): Live2dModeSetting {
+  return value === "emotion" || value === "vts" || value === "auto" ? value : fallback;
 }
 
 function resolveQueryRewrite(value: unknown): "off" | "rewrite" | "multi" {

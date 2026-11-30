@@ -194,6 +194,18 @@ export type WorkbenchApi = {
     }
   ) => Promise<SkinForm>;
   getSettings: () => Promise<{ plugins: { enabled: string[]; configs: Record<string, Record<string, string>> } } & Record<string, unknown>>;
+  live2dManifest?: () => Promise<
+    | {
+        ok: true;
+        manifest: {
+          id: string;
+          modelUrl: string;
+          bindings: { idleGroup: string; tapGroup: string };
+          toggleIds?: string[];
+        };
+      }
+    | { ok: false; error: string }
+  >;
   saveSettings: (settings: unknown) => Promise<unknown>;
   getTheme: () => Promise<{ tokens: { bg: string; font: string; dialog: string; menu: string; sound: string } } | null>;
   getWallpaper: () => Promise<string>;

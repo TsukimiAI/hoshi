@@ -1,8 +1,5 @@
 export const PLAYBACK_EXTRA_MS = 3000;
 export const BARGE_RESUME_MS = 8000;
-export const BARGE_HOLD_MS = 500;
-export const BARGE_TAIL_MS = 250;
-export const BARGE_RMS = 0.06;
 
 export function playbackWatchdogMs(pcmBytes: number, sampleRate: number, extraMs = PLAYBACK_EXTRA_MS): number {
   const rate = Math.max(sampleRate, 1);
@@ -26,8 +23,13 @@ export function decideAsrFinal(input: {
   return "drop";
 }
 
-export function shouldAcceptTtsEnd(input: { awaitingDrain: boolean; epoch: number; msgEpoch: number }): boolean {
-  return input.awaitingDrain && input.msgEpoch === input.epoch;
+/** 只接受当前世代、且在等播放排空时上报的 playback_done。 */
+export function shouldAcceptPlaybackDone(input: {
+  awaitingDrain: boolean;
+  scopeGeneration: number;
+  msgGeneration: number;
+}): boolean {
+  return input.awaitingDrain && input.msgGeneration === input.scopeGeneration;
 }
 
 export function nextTurnFromFinally(input: {
@@ -47,34 +49,4 @@ export function nextTurnFromFinally(input: {
     return { start: null, clearBusy: false, enterListening: false };
   }
   return { start: null, clearBusy: true, enterListening: true };
-}
-
-export type BargeGate = {
-  loudMs: number;
-};
-
-export function createBargeGate(): BargeGate {
-  return { loudMs: 0 };
-}
-
-export function tickBargeGate(
-  gate: BargeGate,
-  rms: number,
-  frameMs: number,
-  holding: boolean
-): { send: boolean; barge: boolean } {
-  if (!holding) {
-    gate.loudMs = 0;
-    return { send: true, barge: false };
-  }
-  if (rms >= BARGE_RMS) {
-    gate.loudMs += frameMs;
-    if (gate.loudMs >= BARGE_HOLD_MS) {
-      gate.loudMs = 0;
-      return { send: false, barge: true };
-    }
-    return { send: false, barge: false };
-  }
-  gate.loudMs = 0;
-  return { send: false, barge: false };
 }
