@@ -1,4 +1,4 @@
-import type { VoiceSettings } from "@hoshi/shared";
+import type { Emotion, VoiceSettings } from "@hoshi/shared";
 import { resolveDashscopeCreds } from "./dashscopeCreds";
 import { applyGsvWeights, invalidateGsvWeights, normalizeGsvText } from "./gptSovits";
 import { createTtsEngine, type TtsEngine } from "./tts";
@@ -18,6 +18,7 @@ function engineKey(voice: VoiceSettings): string {
       "gsv",
       voice.gsvBaseUrl,
       voice.gsvRefAudioPath,
+      voice.gsvEmotionRefEnabled === false ? "" : voice.gsvEmotionRefAudio,
       voice.gsvGptWeights,
       voice.gsvSovitsWeights,
       voice.gsvPromptText,
@@ -168,6 +169,8 @@ function scheduleRewarm(getVoice: () => VoiceSettings): void {
 export class TtsSession {
   private engine: TtsEngine | null = null;
   private key = "";
+  /** 已成功写过权重的引擎 key，避免每次打断重建引擎都再等一次 /set_*_weights。 */
+  private weightsKey = "";
   private gen = 0;
   private needsStart = false;
   private index = 0;
@@ -191,13 +194,15 @@ export class TtsSession {
     if (this.engine && key !== this.key) {
       this.engine.cancel();
       this.engine = null;
+      this.weightsKey = "";
     }
     if (this.engine) {
       return this.engine;
     }
-    if (voice.ttsBackend === "gpt-sovits") {
+    if (voice.ttsBackend === "gpt-sovits" && this.weightsKey !== key) {
       try {
         await applyGsvWeights(voice);
+        this.weightsKey = key;
       } catch (error) {
         // 权重设置失败不该让整句没有声音：服务端可能已经加载过。
         console.warn(
@@ -236,10 +241,10 @@ export class TtsSession {
     this.needsStart = false;
     return created;
   }
-  async speak(index: number, text: string): Promise<void> {
+  async speak(index: number, text: string, emotion?: Emotion | null): Promise<void> {
     const voice = this.getVoice();
     const gsv = voice.ttsBackend === "gpt-sovits";
-    const sanitized = sanitizeTtsText(text);
+    const sanitized = sanitizeTtsText(text, voice.parenSpeech);
     const payload = gsv ? normalizeGsvText(sanitized) : sanitized;
     if (voice.ttsEnabled === false || !payload.trim()) {
       this.hooks.audioSkip(index);
@@ -265,13 +270,13 @@ export class TtsSession {
           if (myGen !== this.gen) {
             return;
           }
-          await engine.speak(part);
+          await engine.speak(part, { emotion });
         }
         if (myGen === this.gen && !this.began) {
           this.hooks.audioSkip(index);
         }
       } else {
-        await engine.speak(payload);
+        await engine.speak(payload, { emotion });
       }
     } catch (error) {
       if (myGen !== this.gen || this.closed) {
@@ -279,6 +284,7 @@ export class TtsSession {
       }
       this.engine?.cancel();
       this.engine = null;
+      this.weightsKey = "";
       this.needsStart = true;
       const message = error instanceof Error ? error.message : "tts failed";
       if (gsvWeightsLost(message)) {
@@ -314,7 +320,9 @@ export class TtsSession {
     this.gen += 1;
     this.began = false;
     this.needsStart = true;
+    // 置空引擎：迟到的 PCM 会被 pcm 钩子里的实例校验挡掉，不会串进下一句。
     this.engine?.cancel();
+    this.engine = null;
   }
 
   close(): void {

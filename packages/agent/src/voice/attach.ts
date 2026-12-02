@@ -1,10 +1,15 @@
 import type { Server as HttpServer } from "node:http";
-import type {
-  ChatSettings,
-  VoiceClientMessage,
-  VoiceScope,
-  VoiceServerMessage,
-  VoiceSettings
+import {
+  emotionFromEmotionLabel,
+  stripWakeKeyword,
+  WAKE_KEYWORD_PATTERN,
+  type ActiveCharacterInfo,
+  type ChatSettings,
+  type HoshiSettings,
+  type VoiceClientMessage,
+  type VoiceScope,
+  type VoiceServerMessage,
+  type VoiceSettings
 } from "@hoshi/shared";
 import type { SessionContext } from "../sessionContext";
 import { WebSocket, WebSocketServer } from "ws";
@@ -17,12 +22,17 @@ import { hasDashscopeVoiceKey } from "./dashscopeCreds";
 import { applyGsvWeights } from "./gptSovits";
 import { openAsrSession, type AsrSession } from "./asrSession";
 import { TtsSession } from "./ttsSession";
+import { pickTtsEmotion } from "./ttsEmotion";
+import { hasSpeechContent } from "../sentence";
 import { wsAuthorized } from "../agentAuth";
 import { decideAsrFinal, nextTurnFromFinally, playbackWatchdogMs, shouldAcceptPlaybackDone } from "./turn";
 
 const IDLE_MS = 120_000;
 const SCREEN_GRACE_MS = 400;
 const SCREEN_GRACE_STEP_MS = 50;
+/** 忙的时候听到的句子最多等这么久，太久就认为用户已经换话题。 */
+const PENDING_FINAL_TTL_MS = 15_000;
+const MAX_PENDING_FINALS = 3;
 
 let voiceSessions = 0;
 
@@ -37,6 +47,8 @@ export interface VoiceGatewayDeps {
   getRuntime: () => AgentRuntime;
   getChatSettings: () => ChatSettings;
   getVoiceSettings: () => VoiceSettings;
+  getSettings: () => HoshiSettings;
+  getActiveCharacter: () => ActiveCharacterInfo;
   repo: SessionRepo;
   memoryRepo: MemoryRepo;
   buildHistory: (sessionId: string) => Promise<SessionContext>;
@@ -65,7 +77,9 @@ class VoiceSession {
   private turnBusy = false;
   private ttsPlaying = false;
   private awaitingDrain = false;
-  private pendingFinal: string | null = null;
+  /** 忙的时候听到的整句；连说时按顺序留着，别只留最后一句。 */
+  private pendingFinals: { text: string; at: number }[] = [];
+  private pendingWakeKeyword = "";
   private barged = false;
   private chatAbort: AbortController | null = null;
   private playbackTimer: ReturnType<typeof setTimeout> | null = null;
@@ -199,6 +213,7 @@ class VoiceSession {
       return;
     }
     this.enterListening();
+    this.drainPendingFinal();
   }
 
   private awaitPlayback(scope: VoiceScope): void {
@@ -226,7 +241,8 @@ class VoiceSession {
     this.generation += 1;
     this.barged = true;
     this.asrFeed = true;
-    this.pendingFinal = null;
+    this.pendingFinals = [];
+    this.pendingWakeKeyword = "";
     this.clearPlaybackWait();
     this.ttsPlaying = false;
     this.awaitingDrain = false;
@@ -246,8 +262,13 @@ class VoiceSession {
       return;
     }
     this.bumpIdle();
-    const text = finalText.trim();
-    if (text.length < 2) {
+    const keyword = this.pendingWakeKeyword;
+    this.pendingWakeKeyword = "";
+    let text = finalText.trim();
+    if (keyword) {
+      text = stripWakeKeyword(text, keyword);
+    }
+    if (!hasSpeechContent(text)) {
       return;
     }
     const decision = decideAsrFinal({
@@ -260,17 +281,44 @@ class VoiceSession {
       return;
     }
     if (decision === "queue") {
-      this.pendingFinal = text;
-      if (!this.turnBusy) {
-        const next = this.pendingFinal;
-        this.pendingFinal = null;
-        if (next) {
-          this.startTurn(next);
-        }
-      }
+      this.queueFinal(text);
+      this.drainPendingFinal();
       return;
     }
     this.startTurn(text);
+  }
+
+  /** 忙时听到的整句排队：同一句重复上报只留一条，最多留三条。 */
+  private queueFinal(text: string): void {
+    const last = this.pendingFinals[this.pendingFinals.length - 1];
+    if (last?.text === text) {
+      return;
+    }
+    this.pendingFinals.push({ text, at: Date.now() });
+    while (this.pendingFinals.length > MAX_PENDING_FINALS) {
+      this.pendingFinals.shift();
+    }
+  }
+
+  private takePendingFinal(): string | null {
+    while (this.pendingFinals.length > 0) {
+      const head = this.pendingFinals.shift();
+      if (head && Date.now() - head.at <= PENDING_FINAL_TTL_MS) {
+        return head.text;
+      }
+    }
+    return null;
+  }
+
+  /** 不忙了就把排队的句子接着说完。 */
+  private drainPendingFinal(): void {
+    if (this.closed || this.turnBusy || this.ttsPlaying || this.awaitingDrain) {
+      return;
+    }
+    const text = this.takePendingFinal();
+    if (text) {
+      this.startTurn(text);
+    }
   }
 
   private startTurn(text: string): void {
@@ -279,7 +327,6 @@ class VoiceSession {
     this.turnBusy = true;
     this.barged = false;
     this.asrFeed = false;
-    this.pendingFinal = null;
     this.bumpIdle();
     void this.runTurn(text, scope)
       .catch((error: unknown) => {
@@ -295,7 +342,7 @@ class VoiceSession {
   }
 
   private async runTurn(text: string, scope: VoiceScope): Promise<void> {
-    if (text.length < 2) {
+    if (!hasSpeechContent(text)) {
       return;
     }
     this.chatAbort?.abort();
@@ -306,6 +353,13 @@ class VoiceSession {
     this.send({ type: "final", text, scope });
     this.send({ type: "status", phase: "thinking", scope });
     const llm = this.deps.getLlm();
+    const character = this.deps.getActiveCharacter();
+    const owner = await this.deps.repo.getSession(this.sessionId);
+    if (!owner || owner.characterId !== character.id) {
+      this.send({ type: "error", message: "当前角色已切换，语音会话结束", scope });
+      this.ws.close();
+      return;
+    }
     const ordinary = await this.deps.buildHistory(this.sessionId);
     const turned = this.deps.applyGlanceInterval
       ? await this.deps.applyGlanceInterval(this.sessionId, text, this.sessionKind, ordinary)
@@ -317,7 +371,14 @@ class VoiceSession {
     const voice = this.deps.getVoiceSettings();
     const speakOn = voice.ttsEnabled !== false;
     this.ttsPlaying = speakOn;
+    // 同伴情绪以落库的上一轮判断为准；读失败不影响播报。
+    const emotionState = await this.deps.repo.getEmotionState(this.sessionId).catch(() => null);
+    const companionEmotion = emotionFromEmotionLabel(emotionState?.companion?.label);
     let spoken = false;
+    const screen = this.sessionKind === "chat" ? await this.takeScreenWithGrace(scope) : null;
+    if (signal.aborted || !this.current(scope)) {
+      return;
+    }
     try {
       for await (const event of runSessionChat({
         repo: this.deps.repo,
@@ -330,7 +391,9 @@ class VoiceSession {
         history,
         compactUsage: ordinary.compactUsage,
         signal,
-        screen: this.sessionKind === "chat" ? await this.takeScreenWithGrace(scope) : null,
+        userTitle: character.userTitle,
+        charName: character.name,
+        screen: this.sessionKind === "chat" ? screen : null,
         intervalId
       })) {
         if (signal.aborted || !this.current(scope)) {
@@ -350,7 +413,11 @@ class VoiceSession {
               spoken = true;
               this.send({ type: "status", phase: "speaking", scope });
             }
-            await this.tts.speak(event.data.index, event.data.text);
+            await this.tts.speak(
+              event.data.index,
+              event.data.text,
+              pickTtsEmotion(companionEmotion, event.data.emotion ?? null)
+            );
           }
           continue;
         }
@@ -425,21 +492,17 @@ class VoiceSession {
     const next = nextTurnFromFinally({
       myEpoch: scope.generation,
       currentEpoch: this.scope?.generation ?? this.generation,
-      pendingFinal: this.pendingFinal,
+      pendingFinal: null,
       ttsPlaying: this.ttsPlaying,
       awaitingDrain: this.awaitingDrain
     });
-    this.pendingFinal = null;
-    if (next.start) {
-      this.startTurn(next.start);
-      return;
-    }
     if (next.clearBusy) {
       this.turnBusy = false;
     }
     if (next.enterListening) {
       this.enterListening();
     }
+    this.drainPendingFinal();
   }
 
   private onMessage(msg: VoiceClientMessage): void {
@@ -450,6 +513,11 @@ class VoiceSession {
     }
     if (msg.type === "barge") {
       this.bargeIn();
+      return;
+    }
+    if (msg.type === "wake_hint") {
+      const keyword = msg.keyword.trim();
+      this.pendingWakeKeyword = WAKE_KEYWORD_PATTERN.test(keyword) ? keyword : "";
       return;
     }
     if (msg.type === "playback_done") {
@@ -496,6 +564,11 @@ class VoiceSession {
         this.ws.close();
         return;
       }
+      if (session.characterId !== this.deps.getActiveCharacter().id) {
+        this.send({ type: "error", message: "这个会话属于其它角色，只读" });
+        this.ws.close();
+        return;
+      }
       this.sessionId = id;
       this.sessionKind = session.kind;
       this.bumpIdle();
@@ -520,7 +593,11 @@ class VoiceSession {
     }
     const voice = this.deps.getVoiceSettings();
     if (voice.asrBackend !== "whisper" && !hasDashscopeVoiceKey(voice)) {
-      this.send({ type: "error", message: "请填写百炼语音 Key，或在设置中改用本机 Whisper" });
+      this.send({
+        type: "error",
+        message: "请填写百炼语音 Key，或在设置中改用本机 Whisper",
+        fatal: "live"
+      });
       return;
     }
     this.live = true;
@@ -585,7 +662,8 @@ class VoiceSession {
       this.live = false;
       this.send({
         type: "error",
-        message: error instanceof Error ? error.message : "voice start failed"
+        message: error instanceof Error ? error.message : "voice start failed",
+        fatal: "live"
       });
     }
   }
@@ -606,6 +684,7 @@ class VoiceSession {
     this.asr = null;
     this.tts.close();
     this.scope = null;
+    this.pendingWakeKeyword = "";
     logVoice({ phase: "close", ms: Date.now() - this.startedAt });
   }
 }

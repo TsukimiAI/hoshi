@@ -52,7 +52,15 @@ class FunAsrSession implements AsrSession {
       }
     );
     this.client = client;
-    await client.start();
+    try {
+      await client.start();
+    } catch (error) {
+      client.close();
+      if (this.client === client) {
+        this.client = null;
+      }
+      throw error;
+    }
     if (this.closed) {
       client.close();
       return;

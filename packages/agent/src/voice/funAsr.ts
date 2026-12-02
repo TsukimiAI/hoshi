@@ -79,7 +79,13 @@ export class FunAsrClient {
       });
     });
     this.sendRunTask(vocab);
-    await started;
+    try {
+      await started;
+    } catch (error) {
+      // 建连/任务启动失败时远端任务还挂着，必须收掉，否则反复重试会累积连接。
+      this.close();
+      throw error;
+    }
   }
 
   private hotwordContext(): object {
