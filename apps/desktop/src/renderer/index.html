@@ -12,7 +12,19 @@
         <button id="pet-anchor" type="button" aria-label="星奈">
           <img id="pet" alt="pet" />
         </button>
-        <div id="screen-badge" class="screen-badge" hidden>正在看着桌面</div>
+        <div id="screen-badge" class="screen-badge" hidden>
+          <span class="screen-badge-dot" aria-hidden="true"></span>
+          <svg class="screen-badge-eye" viewBox="0 0 16 16" aria-hidden="true" fill="none">
+            <path
+              d="M8 3.2c3.1 0 5.2 2.1 6.2 3.6.3.5.3 1.1 0 1.6C13.2 9.9 11.1 12 8 12s-5.2-2.1-6.2-3.6a1.5 1.5 0 0 1 0-1.6C2.8 5.3 4.9 3.2 8 3.2Z"
+              stroke="currentColor"
+              stroke-width="1.3"
+              stroke-linejoin="round"
+            />
+            <circle cx="8" cy="7.6" r="1.9" fill="currentColor" />
+          </svg>
+          <span class="screen-badge-text">看着桌面</span>
+        </div>
         <nav id="fan-menu" class="fan-hidden" aria-hidden="true">
           <button id="fan-session-btn" class="fan-btn" type="button">会话</button>
           <button id="fan-apps-btn" class="fan-btn" type="button">应用</button>
