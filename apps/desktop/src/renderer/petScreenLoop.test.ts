@@ -1,7 +1,7 @@
 import { describe, expect, it } from "vitest";
 import "./petScreenLoop";
 
-const { planPetScreenTick, petScreenBadgeText, commitPetScreenUpload, notePetScreenSpoken, isPetScreenFailureText } = (
+const { planPetScreenTick, petScreenBadge, commitPetScreenUpload, notePetScreenSpoken, isPetScreenFailureText } = (
   globalThis as unknown as {
     hoshiPetScreen: {
       planPetScreenTick: (input: {
@@ -21,10 +21,10 @@ const { planPetScreenTick, petScreenBadgeText, commitPetScreenUpload, notePetScr
           glancing: boolean;
         };
       }) => { upload: boolean; glance: boolean; status: string | null };
-      petScreenBadgeText: (
+      petScreenBadge: (
         enabled: boolean,
         shot?: { ok: boolean; reason?: "denied" | "restricted" | "no-source" | "failed" }
-      ) => string | null;
+      ) => { text: string; title: string; tone: "watching" | "warning" } | null;
       commitPetScreenUpload: (
         prev: { sessionId: string; hash: string },
         uploaded: { ok: boolean; sessionId: string; hash: string }
@@ -67,20 +67,26 @@ function tick(
   });
 }
 
-describe("petScreenBadgeText", () => {
+describe("petScreenBadge", () => {
   it("关闭时不显示", () => {
-    expect(petScreenBadgeText(false)).toBeNull();
+    expect(petScreenBadge(false)).toBeNull();
   });
 
   it("开启后即使还没截到图也标明在查看", () => {
-    expect(petScreenBadgeText(true)).toBe("正在看着桌面");
-    expect(petScreenBadgeText(true, { ok: true, hash: "aaaaaaaaaaaaaaaa" })).toBe("正在看着桌面");
+    expect(petScreenBadge(true)).toEqual({ text: "看着桌面", title: "正在看着桌面", tone: "watching" });
+    expect(petScreenBadge(true, { ok: true, hash: "aaaaaaaaaaaaaaaa" })?.tone).toBe("watching");
   });
 
-  it("截图失败时显示原因，不假装在看", () => {
-    expect(petScreenBadgeText(true, { ok: false, reason: "denied" })).toBe("需要允许录屏，才能看着桌面");
-    expect(petScreenBadgeText(true, { ok: false, reason: "no-source" })).toBe("没有找到屏幕，若刚允许录屏请重启 Hoshi");
-    expect(petScreenBadgeText(true, { ok: false })).toBe("看桌面失败");
+  it("截图失败时标红并给出原因，不假装在看", () => {
+    expect(petScreenBadge(true, { ok: false, reason: "denied" })).toEqual({
+      text: "未在看桌面",
+      title: "需要允许录屏，才能看着桌面",
+      tone: "warning"
+    });
+    expect(petScreenBadge(true, { ok: false, reason: "no-source" })?.title).toBe(
+      "没有找到屏幕，若刚允许录屏请重启 Hoshi"
+    );
+    expect(petScreenBadge(true, { ok: false })?.title).toBe("看桌面失败");
   });
 });
 

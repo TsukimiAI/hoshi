@@ -54,6 +54,7 @@ async function bootstrap() {
   const status = document.getElementById("status") as HTMLSpanElement;
   const statusRow = document.getElementById("status-row") as HTMLDivElement;
   const screenBadge = document.getElementById("screen-badge") as HTMLDivElement;
+  const screenBadgeText = screenBadge.querySelector(".screen-badge-text") as HTMLSpanElement;
   const sendBtn = document.getElementById("send-btn") as HTMLButtonElement;
   const pttBtn = document.getElementById("ptt-btn") as HTMLButtonElement;
   const liveBtn = document.getElementById("live-btn") as HTMLButtonElement;
@@ -1726,11 +1727,7 @@ async function bootstrap() {
         }
       });
       setScreenBadge(shot);
-      if (shot.ok && screenMaySetStatus() && isPetScreenFailureText(status.textContent)) {
-        status.textContent = "就绪";
-      } else if (plan.status && screenMaySetStatus()) {
-        status.textContent = plan.status;
-      }
+      // 看桌面的状态只走左上角常驻标识，不再占用对话框底部的状态行。
       // 看桌面之前也上报一次：画面相同只是刷新帧的新鲜度，否则静态桌面会让画面过期。
       if (shot.ok && (plan.upload || plan.glance)) {
         try {
@@ -1780,12 +1777,14 @@ async function bootstrap() {
   }
 
   function setScreenBadge(shot?: { ok: boolean; reason?: "denied" | "restricted" | "no-source" | "failed" }): void {
-    const text = petScreenBadgeText(screenEnabled, shot);
-    if (!text) {
+    const badge = petScreenBadge(screenEnabled, shot);
+    if (!badge) {
       screenBadge.hidden = true;
       return;
     }
-    screenBadge.textContent = text;
+    screenBadgeText.textContent = badge.text;
+    screenBadge.title = badge.title;
+    screenBadge.classList.toggle("is-warning", badge.tone === "warning");
     screenBadge.hidden = false;
   }
 
@@ -1803,9 +1802,6 @@ async function bootstrap() {
     setScreenBadge();
     stopScreenLoop();
     dropPetGlance();
-    if (status.textContent === "正在看着桌面") {
-      status.textContent = "就绪";
-    }
   }
 
   try {
