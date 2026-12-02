@@ -937,6 +937,17 @@ const hoshiApi = {
     }
     return (await response.json()) as SessionItem;
   },
+  async compactSession(sessionId: string) {
+    const config = await hoshiApi.getConfig();
+    const response = await fetch(`${config.agentBaseUrl}/v1/sessions/${sessionId}/compact`, {
+      method: "POST",
+      headers: agentHeaders(config)
+    });
+    if (!response.ok) {
+      throw new Error(`compact session failed: ${response.status}`);
+    }
+    return (await response.json()) as CompactSessionResult;
+  },
   async deleteSession(sessionId: string) {
     const config = await hoshiApi.getConfig();
     const response = await fetch(`${config.agentBaseUrl}/v1/sessions/${sessionId}`, {

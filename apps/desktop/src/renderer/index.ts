@@ -45,6 +45,7 @@ async function bootstrap() {
   const sessionsList = document.getElementById("sessions-list") as HTMLDivElement;
   const sessionScopeRow = document.getElementById("session-scope-row") as HTMLDivElement;
   const newSessionBtn = document.getElementById("new-session-btn") as HTMLButtonElement;
+  const compactSessionBtn = document.getElementById("compact-session-btn") as HTMLButtonElement;
   const replies = document.getElementById("replies") as HTMLDivElement;
   const form = document.getElementById("chat-form") as HTMLFormElement;
   const input = document.getElementById("chat-input") as HTMLTextAreaElement;
@@ -759,6 +760,7 @@ async function bootstrap() {
     liveBtn.disabled = ro;
     petAttachBtn.disabled = ro;
     newSessionBtn.disabled = ro;
+    compactSessionBtn.disabled = ro;
     input.placeholder = ro ? "只读会话，切回当前角色才能发言" : `和${config.charName}说点什么…`;
   };
 
@@ -957,6 +959,33 @@ async function bootstrap() {
       resetPanelIdleCloseTimer();
     } catch {
       status.textContent = "错误: 新建会话失败";
+    }
+  });
+
+  compactSessionBtn.addEventListener("click", async () => {
+    if (sessionsState.readonly || sessionsState.scope !== "character") {
+      status.textContent = "只读模式，切回当前角色才能压缩";
+      return;
+    }
+    if (!sessionsState.activeId) {
+      status.textContent = "还没有会话可压缩";
+      return;
+    }
+    compactSessionBtn.disabled = true;
+    status.textContent = "正在压缩上下文…";
+    try {
+      const result = await hoshi.compactSession(sessionsState.activeId);
+      if (result.ok) {
+        status.textContent = `已压缩：${result.beforeCount} 条 → ${result.afterCount} 条`;
+      } else if (result.reason === "too_short") {
+        status.textContent = "消息太少，不需要压缩";
+      } else {
+        status.textContent = "压缩失败，请重试";
+      }
+    } catch {
+      status.textContent = "错误: 压缩上下文失败";
+    } finally {
+      compactSessionBtn.disabled = sessionsState.readonly;
     }
   });
 

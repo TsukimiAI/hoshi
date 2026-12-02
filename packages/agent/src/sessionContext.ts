@@ -1,4 +1,4 @@
-import type { ChatMessage, ChatSettings, LlmUsage } from "@hoshi/shared";
+import type { ChatMessage, ChatSettings, CompactSessionResult, LlmUsage, SessionMessage } from "@hoshi/shared";
 import type { OpenAiCompatClient } from "./llm/openai";
 import { findImageLookback, type ImageLookback } from "./chatImages";
 import { estimateTokenCount, SessionRepo } from "./storage/sessionRepo";
@@ -59,6 +59,79 @@ export interface SessionContext {
   messageIds: string[];
 }
 
+export type CompactNowResult = CompactSessionResult;
+
+async function compactOnce(
+  repo: SessionRepo,
+  llm: OpenAiCompatClient,
+  sessionId: string,
+  session: { summaryText: string; summaryVersion: number },
+  chatMessages: SessionMessage[],
+  chat: ChatSettings
+): Promise<{ compacted: boolean; usage?: LlmUsage }> {
+  const compactable = chatMessages.slice(0, chatMessages.length - chat.compactKeepRecent);
+  const keep = chatMessages.slice(chatMessages.length - chat.compactKeepRecent);
+  const compactLines = compactable.map((message) => {
+    const text = message.content.replace(/\s+/g, " ").trim().slice(0, 140);
+    const mark = message.imageCount > 0 ? "（附图片）" : "";
+    return `${message.role}: ${text}${mark}`;
+  });
+  const compactResult = await llmCompactSummary(llm, session.summaryText, compactLines, sessionId);
+  const compacted = await repo.compactSession({
+    sessionId,
+    summaryText: compactResult.text,
+    summaryVersion: session.summaryVersion + 1,
+    expectedVersion: session.summaryVersion,
+    deleteMessageIds: compactable.map((item) => item.id),
+    beforeMessageCount: chatMessages.length,
+    afterMessageCount: keep.length,
+    compressedTokenEstimate: compactable.reduce((sum, msg) => sum + msg.tokenEstimate, 0),
+    firstCompactedMessageId: compactable[0]?.id ?? null,
+    lastCompactedMessageId: compactable[compactable.length - 1]?.id ?? null
+  });
+  return compacted ? { compacted: true, usage: compactResult.usage } : { compacted: false };
+}
+
+/** 手动压缩：不看阈值，直接把早期消息压进摘要，至少保留 compactKeepRecent 条。 */
+export async function compactSessionNow(
+  repo: SessionRepo,
+  llm: OpenAiCompatClient,
+  sessionId: string,
+  chat: ChatSettings
+): Promise<CompactNowResult> {
+  const session = await repo.getSession(sessionId);
+  if (!session) {
+    return { ok: false, reason: "session_not_found", beforeCount: 0, afterCount: 0, summaryVersion: 0 };
+  }
+  const chatMessages = ordinaryMessages(await repo.listMessages(sessionId, 400));
+  if (chatMessages.length <= chat.compactKeepRecent) {
+    return {
+      ok: false,
+      reason: "too_short",
+      beforeCount: chatMessages.length,
+      afterCount: chatMessages.length,
+      summaryVersion: session.summaryVersion
+    };
+  }
+  const result = await compactOnce(repo, llm, sessionId, session, chatMessages, chat);
+  const afterCount = chatMessages.length - (chatMessages.length - chat.compactKeepRecent);
+  if (!result.compacted) {
+    return {
+      ok: false,
+      reason: "version_conflict",
+      beforeCount: chatMessages.length,
+      afterCount: chatMessages.length,
+      summaryVersion: session.summaryVersion
+    };
+  }
+  return {
+    ok: true,
+    beforeCount: chatMessages.length,
+    afterCount,
+    summaryVersion: session.summaryVersion + 1
+  };
+}
+
 export function ordinaryMessages<T extends { role: string; intervalId?: string | null }>(
   messages: T[]
 ): T[] {
@@ -105,32 +178,8 @@ export async function buildSessionContext(
   let triedCompact = false;
   if (shouldCompact && chatMessages.length > chat.compactKeepRecent) {
     triedCompact = true;
-    const compactable = chatMessages.slice(0, chatMessages.length - chat.compactKeepRecent);
-    const keep = chatMessages.slice(chatMessages.length - chat.compactKeepRecent);
-    const compactLines = compactable.map((message) => {
-      const text = message.content.replace(/\s+/g, " ").trim().slice(0, 140);
-      const mark = message.imageCount > 0 ? "（附图片）" : "";
-      return `${message.role}: ${text}${mark}`;
-    });
-    const compactResult = await llmCompactSummary(llm, session.summaryText, compactLines, sessionId);
-    const nextSummary = compactResult.text;
-    compactUsage = compactResult.usage;
-    const nextVersion = session.summaryVersion + 1;
-    const compacted = await repo.compactSession({
-      sessionId,
-      summaryText: nextSummary,
-      summaryVersion: nextVersion,
-      expectedVersion: session.summaryVersion,
-      deleteMessageIds: compactable.map((item) => item.id),
-      beforeMessageCount: chatMessages.length,
-      afterMessageCount: keep.length,
-      compressedTokenEstimate: compactable.reduce((sum, msg) => sum + msg.tokenEstimate, 0),
-      firstCompactedMessageId: compactable[0]?.id ?? null,
-      lastCompactedMessageId: compactable[compactable.length - 1]?.id ?? null
-    });
-    if (!compacted) {
-      compactUsage = undefined;
-    }
+    const result = await compactOnce(repo, llm, sessionId, session, chatMessages, chat);
+    compactUsage = result.compacted ? result.usage : undefined;
   }
 
   const freshSession = triedCompact ? await repo.getSession(sessionId) : session;

@@ -48,6 +48,14 @@ export interface SessionMessagesResponse {
   readonly: boolean;
 }
 
+export interface CompactSessionResult {
+  ok: boolean;
+  reason?: "session_not_found" | "too_short" | "version_conflict";
+  beforeCount: number;
+  afterCount: number;
+  summaryVersion: number;
+}
+
 export type UsagePurpose =
   | "chat"
   | "tool"

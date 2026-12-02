@@ -2,6 +2,7 @@ import type { IncomingMessage, ServerResponse } from "node:http";
 import type { SessionKind, SessionListResponse, SessionMessagesResponse, UsageSummaryResponse } from "@hoshi/shared";
 import type { AgentRouteCtx } from "./serverHttp";
 import { readBody, writeJson } from "./serverHttp";
+import { compactSessionNow } from "./sessionContext";
 
 export async function handleSessions(
   ctx: AgentRouteCtx,
@@ -38,6 +39,27 @@ export async function handleSessions(
       ctx.getActiveCharacter().id
     );
     writeJson(res, 200, session);
+    return true;
+  }
+
+  const compactMatch = url.pathname.match(/^\/v1\/sessions\/([0-9a-fA-F-]+)\/compact$/);
+  if (method === "POST" && compactMatch) {
+    const sessionId = compactMatch[1];
+    const session = await ctx.repo.getSession(sessionId);
+    if (!session) {
+      writeJson(res, 404, { error: "session_not_found" });
+      return true;
+    }
+    if (session.characterId !== ctx.getActiveCharacter().id) {
+      writeJson(res, 403, { error: "session_readonly" });
+      return true;
+    }
+    const result = await compactSessionNow(ctx.repo, ctx.llm, sessionId, ctx.getChatSettings());
+    if (!result.ok && result.reason === "session_not_found") {
+      writeJson(res, 404, { error: "session_not_found" });
+      return true;
+    }
+    writeJson(res, 200, result);
     return true;
   }
 

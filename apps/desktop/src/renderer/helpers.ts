@@ -94,6 +94,14 @@ interface SessionMessagesResponse {
   readonly: boolean;
 }
 
+interface CompactSessionResult {
+  ok: boolean;
+  reason?: "session_not_found" | "too_short" | "version_conflict";
+  beforeCount: number;
+  afterCount: number;
+  summaryVersion: number;
+}
+
 function applyHoshiTheme(tokens?: { bg?: string; font?: string; dialog?: string; menu?: string } | null): void {
   const root = document.documentElement;
   root.style.setProperty("--hoshi-bg", tokens?.bg || "#f4f6fb");
@@ -247,6 +255,7 @@ interface HoshiApi {
   petScreenLimits: () => Promise<{ intervalMs: number; cooldownMs: number }>;
   listSessions: (kind?: "chat" | "desk", scope?: "character" | "all") => Promise<SessionItem[]>;
   createSession: (title?: string, kind?: "chat" | "desk") => Promise<SessionItem>;
+  compactSession: (sessionId: string) => Promise<CompactSessionResult>;
   deleteSession: (sessionId: string) => Promise<void>;
   listSessionMessages: (sessionId: string) => Promise<SessionMessagesResponse>;
   transcribe: (audioWavBase64: string, sessionId?: string) => Promise<string>;
