@@ -95,6 +95,17 @@ function planPetScreenTick(input: PetScreenTickInput): PetScreenTickPlan {
   };
 }
 
+/** 常驻标识：只要开关开着就必须能看见，出错时显示原因而不是假装在看。 */
+function petScreenBadgeText(enabled: boolean, shot?: { ok: boolean; reason?: "denied" | "restricted" | "no-source" | "failed" }): string | null {
+  if (!enabled) {
+    return null;
+  }
+  if (shot && !shot.ok) {
+    return petScreenFailureText(shot.reason ?? "failed");
+  }
+  return PET_SCREEN_WATCHING;
+}
+
 function commitPetScreenUpload(
   prev: PetScreenMemory,
   uploaded: { ok: boolean; sessionId: string; hash: string }
@@ -112,12 +123,14 @@ function notePetScreenSpoken(prevAt: number, spoke: boolean, now: number): numbe
 (globalThis as unknown as {
   hoshiPetScreen: {
     planPetScreenTick: typeof planPetScreenTick;
+    petScreenBadgeText: typeof petScreenBadgeText;
     commitPetScreenUpload: typeof commitPetScreenUpload;
     notePetScreenSpoken: typeof notePetScreenSpoken;
     isPetScreenFailureText: typeof isPetScreenFailureText;
   };
 }).hoshiPetScreen = {
   planPetScreenTick,
+  petScreenBadgeText,
   commitPetScreenUpload,
   notePetScreenSpoken,
   isPetScreenFailureText

@@ -53,6 +53,7 @@ async function bootstrap() {
   const petAttachRow = document.getElementById("pet-attach-row") as HTMLDivElement;
   const status = document.getElementById("status") as HTMLSpanElement;
   const statusRow = document.getElementById("status-row") as HTMLDivElement;
+  const screenBadge = document.getElementById("screen-badge") as HTMLDivElement;
   const sendBtn = document.getElementById("send-btn") as HTMLButtonElement;
   const pttBtn = document.getElementById("ptt-btn") as HTMLButtonElement;
   const liveBtn = document.getElementById("live-btn") as HTMLButtonElement;
@@ -1724,6 +1725,7 @@ async function bootstrap() {
           glancing: glanceBusy
         }
       });
+      setScreenBadge(shot);
       if (shot.ok && screenMaySetStatus() && isPetScreenFailureText(status.textContent)) {
         status.textContent = "就绪";
       } else if (plan.status && screenMaySetStatus()) {
@@ -1777,16 +1779,28 @@ async function bootstrap() {
     }, 300);
   }
 
+  function setScreenBadge(shot?: { ok: boolean; reason?: "denied" | "restricted" | "no-source" | "failed" }): void {
+    const text = petScreenBadgeText(screenEnabled, shot);
+    if (!text) {
+      screenBadge.hidden = true;
+      return;
+    }
+    screenBadge.textContent = text;
+    screenBadge.hidden = false;
+  }
+
   function syncPetScreen(enabled: boolean): void {
     if (enabled) {
-      if (screenEnabled && (screenTimer !== null || screenArm !== null)) {
+      screenEnabled = true;
+      setScreenBadge();
+      if (screenTimer !== null || screenArm !== null) {
         return;
       }
-      screenEnabled = true;
       armScreenLoop();
       return;
     }
     screenEnabled = false;
+    setScreenBadge();
     stopScreenLoop();
     dropPetGlance();
     if (status.textContent === "正在看着桌面") {
