@@ -4,6 +4,22 @@ export interface ModelSettings {
   model: string;
 }
 
+/** 识图服务商；enabled 关闭或 model 留空表示不启用，baseUrl/apiKey 留空沿用对话模型配置。 */
+export interface VisionSettings {
+  enabled: boolean;
+  baseUrl: string;
+  apiKey: string;
+  model: string;
+}
+
+/** 人设输出层；只给桌宠用，enabled 关闭或 model 留空表示不启用，baseUrl/apiKey 留空沿用对话模型配置。 */
+export interface ExpressionSettings {
+  enabled: boolean;
+  baseUrl: string;
+  apiKey: string;
+  model: string;
+}
+
 export interface ChatSettings {
   contextBudget: number;
   compactTriggerToken: number;
@@ -44,6 +60,10 @@ export interface VoiceSettings {
   ttsVoice: string;
   gsvBaseUrl: string;
   gsvRefAudioPath: string;
+  /** 每行 `emotion=path` 或 `emotion=path|参考音频里说的字`；留空统一用 gsvRefAudioPath 与 gsvPromptText。 */
+  gsvEmotionRefAudio: string;
+  /** 关闭时无视 gsvEmotionRefAudio，所有句子都用 gsvRefAudioPath。 */
+  gsvEmotionRefEnabled: boolean;
   gsvPromptText: string;
   gsvPromptLang: string;
   gsvGptWeights: string;
@@ -51,6 +71,25 @@ export interface VoiceSettings {
   whisperBin: string;
   whisperModelPath: string;
   ttsEnabled: boolean;
+  /** 括号里的话怎么念：auto 自动跳过动作描写，always 全念，never 全不念。 */
+  parenSpeech: ParenSpeech;
+}
+
+export type ParenSpeech = "auto" | "always" | "never";
+
+export type WakeSensitivity = "sensitive" | "standard" | "strict";
+
+export const WAKE_KEYWORD_PATTERN = /^[\u4e00-\u9fa5]{2,12}$/;
+export const WAKE_SILENCE_MIN = 1000;
+export const WAKE_SILENCE_MAX = 3000;
+
+export interface WakeSettings {
+  enabled: boolean;
+  /** 全局默认唤醒词；当前角色自带的唤醒词由 resolveWakeKeyword 在运行期解析，不写进设置。 */
+  defaultKeyword: string;
+  sensitivity: WakeSensitivity;
+  /** 停顿多久算一句说完（毫秒）。 */
+  silenceMs: number;
 }
 
 export interface KnowledgeEmbeddingSettings {
@@ -127,10 +166,13 @@ export interface AppearanceSettings {
 
 export interface HoshiSettings {
   model: ModelSettings;
+  vision: VisionSettings;
+  expression: ExpressionSettings;
   chat: ChatSettings;
   presentation: PresentationSettings;
   plugins: PluginSettings;
   voice: VoiceSettings;
+  wake: WakeSettings;
   knowledge: KnowledgeSettings;
   screen: ScreenSettings;
   appearance: AppearanceSettings;
@@ -141,6 +183,18 @@ export const DEFAULT_HOSHI_SETTINGS: HoshiSettings = {
     apiKey: "",
     baseUrl: "https://api.openai.com/v1",
     model: "gpt-4o-mini"
+  },
+  vision: {
+    enabled: true,
+    baseUrl: "",
+    apiKey: "",
+    model: ""
+  },
+  expression: {
+    enabled: false,
+    baseUrl: "",
+    apiKey: "",
+    model: ""
   },
   chat: {
     contextBudget: 8000,
@@ -170,19 +224,28 @@ export const DEFAULT_HOSHI_SETTINGS: HoshiSettings = {
     asrBackend: "dashscope",
     dashscopeApiKey: "",
     dashscopeBaseUrl: "",
-    hotwords: "星奈,老师",
+    hotwords: "老师",
     hotwordVocabularyId: "",
     ttsModel: "cosyvoice-v2",
     ttsVoice: "longxiaochun_v2",
     gsvBaseUrl: "http://127.0.0.1:9880",
     gsvRefAudioPath: "",
+    gsvEmotionRefAudio: "",
+    gsvEmotionRefEnabled: false,
     gsvPromptText: "",
     gsvPromptLang: "zh",
     gsvGptWeights: "",
     gsvSovitsWeights: "",
     whisperBin: "",
     whisperModelPath: "",
-    ttsEnabled: true
+    ttsEnabled: true,
+    parenSpeech: "auto"
+  },
+  wake: {
+    enabled: false,
+    defaultKeyword: "星奈",
+    sensitivity: "standard",
+    silenceMs: 1200
   },
   knowledge: {
     enabled: true,
@@ -196,10 +259,10 @@ export const DEFAULT_HOSHI_SETTINGS: HoshiSettings = {
       topK: 5,
       minScore: 0,
       contextBudgetChars: 2400,
-      queryRewrite: "off"
+      queryRewrite: "rewrite"
     },
     rerank: {
-      enabled: false,
+      enabled: true,
       baseUrl: "",
       apiKey: "",
       model: "gte-rerank-v2"
@@ -229,8 +292,11 @@ function readString(value: unknown, fallback: string): string {
   return typeof value === "string" ? value : fallback;
 }
 
-function readBoolean(value: unknown, fallback: boolean): boolean {
-  if (typeof value === "boolean") {
+function readParenSpeech(value: unknown, fallback: ParenSpeech): ParenSpeech {
+  return value === "auto" || value === "always" || value === "never" ? value : fallback;
+}
+
+function readBoolean(value: unknown, fallback: boolean): boolean {  if (typeof value === "boolean") {
     return value;
   }
   if (value === "true" || value === 1) {
@@ -290,6 +356,8 @@ export function resolveCosyVoicePair(
 export function resolveHoshiSettings(stored: unknown): HoshiSettings {
   const seeded: HoshiSettings = {
     model: { ...DEFAULT_HOSHI_SETTINGS.model },
+    vision: { ...DEFAULT_HOSHI_SETTINGS.vision },
+    expression: { ...DEFAULT_HOSHI_SETTINGS.expression },
     chat: { ...DEFAULT_HOSHI_SETTINGS.chat },
     presentation: { ...DEFAULT_HOSHI_SETTINGS.presentation },
     plugins: {
@@ -297,6 +365,7 @@ export function resolveHoshiSettings(stored: unknown): HoshiSettings {
       configs: mergePluginConfigs({})
     },
     voice: { ...DEFAULT_HOSHI_SETTINGS.voice },
+    wake: { ...DEFAULT_HOSHI_SETTINGS.wake },
     knowledge: {
       enabled: DEFAULT_HOSHI_SETTINGS.knowledge.enabled,
       embedding: { ...DEFAULT_HOSHI_SETTINGS.knowledge.embedding },
@@ -312,10 +381,13 @@ export function resolveHoshiSettings(stored: unknown): HoshiSettings {
   }
 
   const model = isRecord(stored.model) ? stored.model : {};
+  const vision = isRecord(stored.vision) ? stored.vision : {};
+  const expression = isRecord(stored.expression) ? stored.expression : {};
   const chat = isRecord(stored.chat) ? stored.chat : {};
   const presentation = isRecord(stored.presentation) ? stored.presentation : {};
   const plugins = isRecord(stored.plugins) ? stored.plugins : {};
   const voice = isRecord(stored.voice) ? stored.voice : {};
+  const wake = isRecord(stored.wake) ? stored.wake : {};
   const knowledge = isRecord(stored.knowledge) ? stored.knowledge : {};
   const screen = isRecord(stored.screen) ? stored.screen : {};
   const appearance = isRecord(stored.appearance) ? stored.appearance : {};
@@ -330,6 +402,22 @@ export function resolveHoshiSettings(stored: unknown): HoshiSettings {
       apiKey: readString(model.apiKey, seeded.model.apiKey).trim() || seeded.model.apiKey,
       baseUrl: readString(model.baseUrl, seeded.model.baseUrl).trim() || seeded.model.baseUrl,
       model: readString(model.model, seeded.model.model).trim() || seeded.model.model
+    },
+    // 旧配置把识图模型名写在 model.visionModel 或 screen.visionModel；baseUrl/apiKey 留空时运行期沿用对话配置。
+    vision: {
+      enabled: readBoolean(vision.enabled, seeded.vision.enabled),
+      baseUrl: readString(vision.baseUrl, "").trim(),
+      apiKey: readString(vision.apiKey, "").trim(),
+      model:
+        readString(vision.model, "").trim() ||
+        readString(model.visionModel, "").trim() ||
+        readString(screen.visionModel, "").trim()
+    },
+    expression: {
+      enabled: readBoolean(expression.enabled, seeded.expression.enabled),
+      baseUrl: readString(expression.baseUrl, "").trim(),
+      apiKey: readString(expression.apiKey, "").trim(),
+      model: readString(expression.model, "").trim()
     },
     chat: {
       contextBudget: readPositiveInt(chat.contextBudget, seeded.chat.contextBudget),
@@ -383,19 +471,43 @@ export function resolveHoshiSettings(stored: unknown): HoshiSettings {
       })(),
       gsvBaseUrl: readString(voice.gsvBaseUrl, seeded.voice.gsvBaseUrl).trim() || seeded.voice.gsvBaseUrl,
       gsvRefAudioPath: readString(voice.gsvRefAudioPath, seeded.voice.gsvRefAudioPath),
+      gsvEmotionRefAudio: readString(voice.gsvEmotionRefAudio, ""),
+      gsvEmotionRefEnabled: readBoolean(voice.gsvEmotionRefEnabled, seeded.voice.gsvEmotionRefEnabled),
       gsvPromptText: readString(voice.gsvPromptText, seeded.voice.gsvPromptText),
       gsvPromptLang: readString(voice.gsvPromptLang, seeded.voice.gsvPromptLang).trim() || "zh",
       gsvGptWeights: readString(voice.gsvGptWeights, seeded.voice.gsvGptWeights),
       gsvSovitsWeights: readString(voice.gsvSovitsWeights, seeded.voice.gsvSovitsWeights),
       whisperBin: readString(voice.whisperBin, seeded.voice.whisperBin).trim(),
       whisperModelPath: readString(voice.whisperModelPath, seeded.voice.whisperModelPath).trim(),
-      ttsEnabled: readBoolean(voice.ttsEnabled, seeded.voice.ttsEnabled)
+      ttsEnabled: readBoolean(voice.ttsEnabled, seeded.voice.ttsEnabled),
+      parenSpeech: readParenSpeech(voice.parenSpeech, seeded.voice.parenSpeech)
     },
+    wake: resolveWake(wake, seeded.wake),
     knowledge: resolveKnowledge(knowledge, seeded.knowledge),
     screen: {
       enabled: readBoolean(screen.enabled, seeded.screen.enabled)
     },
     appearance: resolveAppearance(appearance, seeded.appearance)
+  };
+}
+
+function resolveWake(value: Record<string, unknown>, seeded: WakeSettings): WakeSettings {
+  const keyword = readString(
+    value.defaultKeyword,
+    readString(value.keyword, seeded.defaultKeyword)
+  ).trim();
+  const sensitivity = value.sensitivity;
+  const nextSensitivity: WakeSensitivity =
+    sensitivity === "sensitive" || sensitivity === "strict" || sensitivity === "standard"
+      ? sensitivity
+      : seeded.sensitivity;
+  const rawSilence = Number(value.silenceMs);
+  const silence = Number.isFinite(rawSilence) ? Math.round(rawSilence) : seeded.silenceMs;
+  return {
+    enabled: readBoolean(value.enabled, seeded.enabled),
+    defaultKeyword: WAKE_KEYWORD_PATTERN.test(keyword) ? keyword : seeded.defaultKeyword,
+    sensitivity: nextSensitivity,
+    silenceMs: Math.min(WAKE_SILENCE_MAX, Math.max(WAKE_SILENCE_MIN, silence))
   };
 }
 

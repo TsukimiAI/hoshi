@@ -9,8 +9,6 @@ import type {
   Rail,
   WorkbenchApi
 } from "./types.js";
-import { syncPetModelPreview } from "./live2dPreview.js";
-
 export const wb = (window as Window & { hoshi?: WorkbenchApi }).hoshi;
 
 export const s = {
@@ -34,6 +32,9 @@ export const s = {
   kbSourceName: "",
   deskSessions: [] as DeskSession[],
   deskSessionId: "",
+  deskReadonly: false,
+  deskScope: "character" as "character" | "all",
+  currentCharacterId: "",
   deskItems: [] as DeskCanvasItem[],
   deskLiveItems: [] as DeskCanvasItem[],
   deskViewingTurnId: null as string | null,
@@ -141,6 +142,7 @@ export const deskFile = document.getElementById("desk-file") as HTMLInputElement
 export const deskAttachRow = document.getElementById("desk-attach-row") as HTMLDivElement;
 export const deskStatus = document.getElementById("desk-status") as HTMLParagraphElement;
 export const deskNewBtn = document.getElementById("desk-new-btn") as HTMLButtonElement;
+export const deskScopeRow = document.getElementById("desk-scope-row") as HTMLDivElement;
 export const kbFileBtn = document.getElementById("kb-file-btn") as HTMLButtonElement;
 export const kbFile = document.getElementById("kb-file") as HTMLInputElement;
 export const kbUrl = document.getElementById("kb-url") as HTMLInputElement;
@@ -188,6 +190,7 @@ export function applyChrome(): void {
   newBtn.hidden = shop || kb || connect || desk;
   kbNewBtn.hidden = !kb;
   deskNewBtn.hidden = !desk;
+  deskScopeRow.hidden = !desk;
   kbNewRow.hidden = true;
   backBtn.hidden = !editingSkin;
   publishBtn.hidden = shop || kb || connect || desk || (skin && !s.currentId);
@@ -199,7 +202,6 @@ export function applyChrome(): void {
   galleryEl.hidden = !(shop || (skin && !s.currentId));
   themeEd.hidden = !(editingSkin && isTheme);
   canvasEd.hidden = !(editingSkin && isPanelLauncher);
-  syncPetModelPreview(skin);
 }
 
 export function noteEl(text: string): HTMLParagraphElement {

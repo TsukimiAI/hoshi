@@ -625,6 +625,18 @@ export class KnowledgeRepo {
     return rows.map((row) => row.text);
   }
 
+  /** 命中块所在小节的完整正文，用于小片段检索、较大片段阅读。 */
+  async getSectionText(documentId: string, headingPath: string[]): Promise<string | null> {
+    const rows = this.db
+      .prepare(`SELECT text, meta FROM kb_chunks WHERE document_id = ? ORDER BY seq`)
+      .all(documentId) as unknown as Array<{ text: string; meta: unknown }>;
+    const key = JSON.stringify(headingPath);
+    const parts = rows
+      .filter((row) => JSON.stringify(parseMeta(row.meta).headingPath ?? []) === key)
+      .map((row) => String(row.text));
+    return parts.length > 0 ? parts.join("\n\n") : null;
+  }
+
   async listReindexableChunks(documentId?: string): Promise<
     Array<{ chunkId: string; collectionId: string; title: string; text: string; headingPath: string[] }>
   > {

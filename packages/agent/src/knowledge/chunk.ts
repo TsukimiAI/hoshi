@@ -5,6 +5,9 @@ export interface ChunkSeg {
 
 export const CHUNK_MAX_CHARS = 720;
 
+// 长段按句开窗时保留上一窗口的尾部，避免语义在窗口边界断开。
+export const CHUNK_OVERLAP_CHARS = 80;
+
 const HEADING_RE = /^(#{1,3})\s+(.*)$/;
 
 interface Section {
@@ -65,6 +68,25 @@ function splitSentences(text: string): string[] {
   return out;
 }
 
+function splitSentenceWindows(text: string): string[] {
+  const sentences = splitSentences(text);
+  const out: string[] = [];
+  let current = "";
+  for (const sentence of sentences) {
+    if (current && current.length + sentence.length > CHUNK_MAX_CHARS) {
+      out.push(current);
+      const tail = current.slice(-CHUNK_OVERLAP_CHARS);
+      current = tail.length > 0 && tail.length + sentence.length <= CHUNK_MAX_CHARS ? `${tail}${sentence}` : sentence;
+    } else {
+      current += sentence;
+    }
+  }
+  if (current.trim()) {
+    out.push(current);
+  }
+  return out;
+}
+
 // 代码围栏 / markdown 表格：作为原子块，不硬切
 function isAtomicBlock(text: string): boolean {
   if (/```/.test(text)) {
@@ -86,8 +108,8 @@ export function chunkDocument(text: string): ChunkSeg[] {
       if (isAtomicBlock(paragraph)) {
         chunks.push({ text: paragraph, headingPath: section.heading });
       } else if (paragraph.length > CHUNK_MAX_CHARS) {
-        for (const sentence of splitSentences(paragraph)) {
-          chunks.push({ text: sentence, headingPath: section.heading });
+        for (const window of splitSentenceWindows(paragraph)) {
+          chunks.push({ text: window, headingPath: section.heading });
         }
       } else {
         chunks.push({ text: paragraph, headingPath: section.heading });

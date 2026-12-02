@@ -10,6 +10,10 @@ export interface PersonaConfig {
   thinkingEmotion: Emotion;
   emotions: Emotion[];
   sprites: Record<Emotion, string>;
+  /** 当前角色对用户的称呼；术语 note 用。 */
+  userTitle: string;
+  /** 当前角色名；术语 note 用。 */
+  charName: string;
 }
 
 export function loadPersona(personaPath: string): PersonaConfig {
@@ -63,6 +67,8 @@ export function loadPersona(personaPath: string): PersonaConfig {
     defaultEmotion: raw.defaultEmotion,
     thinkingEmotion: raw.thinkingEmotion,
     emotions,
-    sprites
+    sprites,
+    userTitle: "老师",
+    charName: "星奈"
   };
 }

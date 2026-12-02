@@ -12,10 +12,13 @@ import {
   upsertMcpServer,
   type McpServerConfig
 } from "@hoshi/agent";
-import { PET_SCREEN, petScreenIntervalMs, petScreenUnchanged, resolveHoshiSettings } from "@hoshi/shared";
+import { PET_SCREEN, petScreenIntervalMs, petScreenUnchanged, mergeVoice, resolveHoshiSettings, type CharacterProfile } from "@hoshi/shared";
+import { CharacterStore } from "./characters";
 import { downloadWhisperModel, resolveWhisperVoice } from "./whisperAssets";
+import { WakeService } from "./wake/service";
+import { VadService } from "./vad/vad";
 import { loadHoshiSettings, saveHoshiSettings } from "./settingsStore";
-import { PET_WINDOW_BASE, petWindowSize } from "./petWindow";
+import { petWindowSize, petWorkArea, scalePetWindow, setAvatarScale } from "./petWindow";
 import { bindLive2dMedia } from "./live2d/media";
 import {
   listWallpaperHistory,
@@ -89,14 +92,16 @@ app.commandLine.appendSwitch(
 let mainWindow: BrowserWindow | null = null;
 let settingsWindow: BrowserWindow | null = null;
 let workbenchWindow: BrowserWindow | null = null;
-const WINDOW_SIZE = PET_WINDOW_BASE;
+const WINDOW_SIZE = petWindowSize(1);
 const SETTINGS_WINDOW_SIZE = { width: 760, height: 520 };
 const WORKBENCH_WINDOW_SIZE = { width: 1100, height: 720 };
 
 async function bootstrap() {
   const repoRoot = resolve(__dirname, "../../../..");
 
-  const personaPath = resolve(repoRoot, "personas/default/persona.json");
+  const personaPath = app.isPackaged
+    ? join(__dirname, "../resources/personas/default/persona.json")
+    : resolve(repoRoot, "personas/default/persona.json");
 
   const userDataDir = app.getPath("userData");
   const databasePath = join(userDataDir, "hoshi.db");
@@ -177,8 +182,23 @@ async function bootstrap() {
     }
     notifyAppsChanged();
   };
-  const { server, persona, applySettings, authToken, mcpReady, close, executeByPluginId, listMcpServers, reloadMcp } =
-    createAgentServer({
+  const {
+    server,
+    persona,
+    applySettings,
+    setPersona,
+    setVoice,
+    setActiveCharacter,
+    getPersona,
+    characterDataStats,
+    deleteCharacterData,
+    authToken,
+    mcpReady,
+    close,
+    executeByPluginId,
+    listMcpServers,
+    reloadMcp
+  } = createAgentServer({
     personaPath,
     apiKey: settings.model.apiKey,
     baseUrl: settings.model.baseUrl,
@@ -206,14 +226,79 @@ async function bootstrap() {
     void executeByPluginId(pluginId, args);
   });
   applySettings({ ...settings, voice: resolveWhisperVoice(settings.voice) });
+
+  const characterStore = new CharacterStore({
+    userDataDir,
+    builtinPersonaPath: personaPath,
+    dataOps: {
+      stats: (id) => characterDataStats(id),
+      remove: (id) => deleteCharacterData(id)
+    }
+  });
+  characterStore.ensureInitial(settings.appearance, settings.voice);
+
+  const applyCharacter = (profile: CharacterProfile): void => {
+    const synced = characterStore.syncAppearance(profile);
+    const sortedDirs = Array.from(
+      new Set(
+        characterStore
+          .list()
+          .map((item) => item.assets.live2d?.dir ?? "")
+          .filter((dir) => dir.length > 0)
+      )
+    );
+    settings = {
+      ...settings,
+      appearance: {
+        ...settings.appearance,
+        ...synced,
+        live2dLibrary: sortedDirs,
+        live2dAppearance: { ...settings.appearance.live2dAppearance, ...synced.live2dAppearance },
+        // 全局是各角色开关的合并视图，且 set-live2d-auto 是直接写全局的：以全局为准。
+        live2dAuto: { ...synced.live2dAuto, ...settings.appearance.live2dAuto }
+      }
+    };
+    saveHoshiSettings(userDataDir, settings);
+    setPersona(characterStore.toPersona(profile));
+    setActiveCharacter(characterStore.toActive(profile));
+    // 这里必须再走一次 resolveWhisperVoice：未解析的 voice 会把内置 whisper 路径清空。
+    setVoice(resolveWhisperVoice(mergeVoice(settings.voice, profile.voice)));
+    if (mainWindow && !mainWindow.isDestroyed()) {
+      mainWindow.setTitle(profile.name);
+    }
+    if (settingsWindow && !settingsWindow.isDestroyed()) {
+      settingsWindow.setTitle(`${profile.name}设置`);
+    }
+    if (workbenchWindow && !workbenchWindow.isDestroyed()) {
+      workbenchWindow.setTitle(`${profile.name}工作台`);
+    }
+    pushSettings();
+  };
+
+  const activateCharacter = async (id: string): Promise<CharacterProfile> => {
+    const profile = characterStore.setActive(id);
+    applyCharacter(profile);
+    scalePetWindow(mainWindow, profile.avatarScale);
+    relayoutRemindToast();
+    return profile;
+  };
+
+  applyCharacter(characterStore.active());
+
   const publishWatch = watchPublishQueue(sandboxDir, async (dirName) => {
-    await publishSandboxPlugin({
+    const result = await publishSandboxPlugin({
       sandboxDir,
       pluginsDir,
       mcpPath,
       dirName,
       settings
     });
+    // 等待期间 applyCharacter 可能换掉了 settings：把启用状态合并进当前对象再保存。
+    const current = settings;
+    settings = {
+      ...current,
+      plugins: { ...current.plugins, enabled: result.enabled }
+    };
     saveHoshiSettings(userDataDir, settings);
     applySettings({ ...settings, voice: resolveWhisperVoice(settings.voice) });
     pushSettings();
@@ -254,7 +339,7 @@ async function bootstrap() {
       height: SETTINGS_WINDOW_SIZE.height,
       minWidth: 640,
       minHeight: 420,
-      title: "星奈设置",
+      title: `${characterStore.active().name}设置`,
       autoHideMenuBar: true,
       alwaysOnTop: true,
       webPreferences: {
@@ -324,7 +409,7 @@ async function bootstrap() {
       height: WORKBENCH_WINDOW_SIZE.height,
       minWidth: 800,
       minHeight: 520,
-      title: "星奈工作台",
+      title: `${characterStore.active().name}工作台`,
       autoHideMenuBar: true,
       alwaysOnTop: false,
       focusable: true,
@@ -350,6 +435,9 @@ async function bootstrap() {
     parkPet();
   };
 
+  const wake = new WakeService();
+  const vad = new VadService();
+
   registerMainIpc({
     getSettings: () => settings,
     setSettings: (next) => {
@@ -367,6 +455,11 @@ async function bootstrap() {
     agentBaseUrl,
     authToken,
     persona,
+    getPersona,
+    characters: characterStore,
+    getActiveCharacter: () => characterStore.active(),
+    applyCharacter,
+    activateCharacter,
     pushSettings,
     applySettings,
     openSettingsWindow,
@@ -377,14 +470,20 @@ async function bootstrap() {
     },
     pushThemePreview,
     listMcpServers,
-    reloadMcp
+    reloadMcp,
+    wake,
+    vad
   });
 
 
   const petSize = petWindowSize(settings.appearance.avatarScale);
+  setAvatarScale(settings.appearance.avatarScale);
+  const workArea = petWorkArea();
   mainWindow = new BrowserWindow({
     width: petSize.width,
     height: petSize.height,
+    x: workArea.x + workArea.width - petSize.width,
+    y: workArea.y + workArea.height - petSize.height,
     frame: false,
     transparent: true,
     hasShadow: false,
@@ -400,15 +499,21 @@ async function bootstrap() {
     }
   });
   mainWindow.setContentProtection(isPetScreenExcluded());
+  mainWindow.setTitle(characterStore.active().name);
   reviveTransparentPetWindow(mainWindow);
   mainWindow.webContents.setBackgroundThrottling(false);
   mainWindow.webContents.setAudioMuted(false);
   bindLive2dMedia(mainWindow.webContents.session, () => [
     settings.appearance.live2dDir,
-    ...settings.appearance.live2dLibrary
+    ...settings.appearance.live2dLibrary,
+    ...characterStore.list().map((item) => item.assets.live2d?.dir ?? "")
   ]);
 
   await mainWindow.loadFile(join(__dirname, "../renderer/index.html"));
+  // 拖文件到窗口外缘时 Chromium 默认会导航到该文件，桌宠页会被整个替换掉。
+  mainWindow.webContents.on("will-navigate", (event) => {
+    event.preventDefault();
+  });
   reviveTransparentPetWindow(mainWindow);
   mainWindow.setIgnoreMouseEvents(true, { forward: true });
   startScheduleReminders({
@@ -417,6 +522,8 @@ async function bootstrap() {
   mainWindow.on("closed", () => {
     mainWindow = null;
     stopScheduleReminders();
+    void wake.stop();
+    void vad.close();
     if (settingsWindow && !settingsWindow.isDestroyed()) {
       settingsWindow.close();
     }

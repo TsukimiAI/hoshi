@@ -75,6 +75,7 @@ export type DeskSession = {
   createdAt: string;
   updatedAt: string;
   lastMessageAt: string | null;
+  characterId?: string;
 };
 export type DeskMessage = {
   id: string;
@@ -103,7 +104,7 @@ export type DeskAgentEvent =
   | { event: "emotion"; data: Record<string, unknown> }
   | { event: "citation"; data: Record<string, unknown> };
 export type DeskStep = {
-  kind: "think" | "tool" | "reply";
+  kind: "think" | "tool" | "reply" | "cite";
   name?: string;
   detail?: string;
   elapsedMs?: number;
@@ -261,6 +262,7 @@ export type WorkbenchApi = {
   searchKb: (query: string, collectionIds?: string[], includeTrace?: boolean) => Promise<{ hits: KbSearchHit[]; trace?: KbSearchTrace }>;
   listKbChunks: (documentId: string) => Promise<{ chunks: Array<{ id: string; documentId: string; seq: number; text: string }>; total: number }>;
   updateKbChunk: (chunkId: string, text: string) => Promise<{ ok: true }>;
+  rememberKbChunk: (chunkId: string) => Promise<{ id: string }>;
   reindexKb: () => Promise<{ chunks: number }>;
   fetchUrl: (url: string) => Promise<{ text: string; contentType: string }>;
   fetchImage: (url: string) => Promise<{ mime: string; data: string }>;
@@ -276,10 +278,11 @@ export type WorkbenchApi = {
     onEvent: (event: DeskAgentEvent) => void
   ) => Promise<void>;
   abortChat: () => void;
-  listSessions: (kind?: "chat" | "desk") => Promise<DeskSession[]>;
+  listSessions: (kind?: "chat" | "desk", scope?: "character" | "all") => Promise<DeskSession[]>;
   createSession: (title?: string, kind?: "chat" | "desk") => Promise<DeskSession>;
   deleteSession: (sessionId: string) => Promise<void>;
-  listSessionMessages: (sessionId: string) => Promise<{ session: DeskSession; messages: DeskMessage[] }>;
+  listSessionMessages: (sessionId: string) => Promise<{ session: DeskSession; messages: DeskMessage[]; readonly?: boolean }>;
+  getConfig?: () => Promise<{ characterId?: string; charName?: string; userTitle?: string }>;
   listMessageImages: (
     sessionId: string,
     messageId: string

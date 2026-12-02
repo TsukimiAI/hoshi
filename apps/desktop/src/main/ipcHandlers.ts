@@ -1,6 +1,6 @@
 import { BrowserWindow, dialog, ipcMain, screen, shell, type WebContents } from "electron";
 import { copyFileSync, existsSync, mkdirSync, readFileSync, writeFileSync } from "node:fs";
-import { extname, join } from "node:path";
+import { extname, join, resolve } from "node:path";
 import {
   parseMcpServer,
   probeMcpServer,
@@ -10,16 +10,45 @@ import {
   type McpServerConfig,
   type PersonaConfig
 } from "@hoshi/agent";
-import { AVATAR_SCALE_MAX, AVATAR_SCALE_MIN, DEFAULT_LIVE2D_AUTO, PET_SCREEN, petScreenIntervalMs, petScreenUnchanged, resolveHoshiSettings, type HoshiSettings, type Live2dAutoToggles, type Live2dManifestResult } from "@hoshi/shared";
+import {
+  AVATAR_SCALE_MAX,
+  AVATAR_SCALE_MIN,
+  DEFAULT_LIVE2D_AUTO,
+  PET_SCREEN,
+  petScreenIntervalMs,
+  mergeVoice,
+  resolveCharacterAvatar,
+  resolveHoshiSettings,
+  resolveWakeKeyword,
+  type CharacterProfile,
+  type HoshiSettings,
+  type Live2dAutoToggles,
+  type Live2dManifestResult
+} from "@hoshi/shared";
 import { buildLive2dManifest } from "./live2d/manifest";
+import type { CharacterStore } from "./characters";
 import {
   deleteWhisperModelFiles,
   downloadWhisperModel,
   resolveWhisperVoice,
   whisperCacheState
 } from "./whisperAssets";
+import {
+  deleteWakeModels,
+  downloadWakeModels,
+  isDownloadingWakeModels,
+  wakeModelsState
+} from "./wakeModels";
+import type { WakeService } from "./wake/service";
+import type { VadService } from "./vad/vad";
 import { saveHoshiSettings } from "./settingsStore";
-import { scalePetWindow } from "./petWindow";
+import {
+  clampPetFrame,
+  clampPetWindowSize,
+  petWorkArea,
+  scalePetWindow,
+  setPetClamp
+} from "./petWindow";
 import {
   listWallpaperHistory,
   readWallpaperDataUrl,
@@ -64,6 +93,38 @@ function parseSandboxKind(value: unknown): SandboxPluginKind {
   return value === "mcp" || value === "panel" || value === "launcher" || value === "theme" ? value : "theme";
 }
 
+/** GPT-SoVITS 的 api_v2 没有根路由，探测 /docs 与 /tts 才知道服务是否真的在。 */
+async function probeGsv(baseUrl: unknown): Promise<{ ok: true } | { ok: false; error: string }> {
+  let parsed: URL;
+  try {
+    parsed = new URL(String(baseUrl ?? "").trim());
+  } catch {
+    return { ok: false, error: "地址无效" };
+  }
+  if (parsed.protocol !== "http:" && parsed.protocol !== "https:") {
+    return { ok: false, error: "地址无效" };
+  }
+  if (parsed.hostname !== "127.0.0.1" && parsed.hostname !== "localhost") {
+    return { ok: false, error: "仅允许本机地址" };
+  }
+  const base = parsed.toString().replace(/\/$/, "");
+  let status = 0;
+  for (const path of ["/docs", "/tts"]) {
+    const res = await fetch(`${base}${path}`, {
+      method: "GET",
+      signal: AbortSignal.timeout(4000)
+    }).catch(() => null);
+    if (!res) {
+      continue;
+    }
+    status = res.status;
+    if (res.status !== 404) {
+      return { ok: true };
+    }
+  }
+  return { ok: false, error: `HTTP ${status || 0}` };
+}
+
 export interface IpcDeps {
   getSettings: () => HoshiSettings;
   setSettings: (next: HoshiSettings) => void;
@@ -78,7 +139,12 @@ export interface IpcDeps {
   databasePath: string;
   agentBaseUrl: string;
   authToken: string;
-  persona: PersonaConfig;
+  persona?: PersonaConfig;
+  getPersona: () => PersonaConfig;
+  characters: CharacterStore;
+  getActiveCharacter: () => CharacterProfile;
+  applyCharacter: (profile: CharacterProfile) => void;
+  activateCharacter: (id: string) => Promise<CharacterProfile>;
   pushSettings: () => void;
   applySettings: (settings: HoshiSettings) => void;
   openSettingsWindow: () => Promise<void>;
@@ -88,6 +154,8 @@ export interface IpcDeps {
   pushThemePreview: () => void;
   listMcpServers: () => Array<{ name: string; enabled?: boolean; connected?: boolean }>;
   reloadMcp: () => Promise<unknown>;
+  wake: WakeService;
+  vad: VadService;
 }
 
 export function registerMainIpc(deps: IpcDeps): void {
@@ -111,21 +179,174 @@ export function registerMainIpc(deps: IpcDeps): void {
     cooldownMs: PET_SCREEN.cooldownMs
   }));
 
-  ipcMain.handle("hoshi:pet-screen-unchanged", (_event, prev: unknown, next: unknown) =>
-    petScreenUnchanged(String(prev ?? ""), String(next ?? ""))
-  );
+  ipcMain.handle("hoshi:get-config", () => {
+    const character = deps.getActiveCharacter();
+    const persona = deps.getPersona();
+    return {
+      agentBaseUrl: deps.agentBaseUrl,
+      agentToken: deps.authToken,
+      defaultEmotion: persona.defaultEmotion,
+      thinkingEmotion: persona.thinkingEmotion,
+      characterId: character.id,
+      charName: character.name,
+      userTitle: character.userTitle,
+      avatar: character.avatar,
+      wakeKeyword: resolveWakeKeyword(character.wakeKeyword, deps.getSettings().wake.defaultKeyword),
+      presentation: deps.getSettings().presentation
+    };
+  });
 
-  ipcMain.handle("hoshi:get-config", () => ({
-    agentBaseUrl: deps.agentBaseUrl,
-    agentToken: deps.authToken,
-    defaultEmotion: deps.persona.defaultEmotion,
-    thinkingEmotion: deps.persona.thinkingEmotion,
-    presentation: deps.getSettings().presentation
-  }));
+  ipcMain.handle("hoshi:characters", () => deps.characters.summaries());
+
+  ipcMain.handle("hoshi:character-get", (_event, id: unknown) => {
+    const profile = deps.characters.read(String(id ?? ""));
+    return profile ? { ok: true as const, character: profile } : { ok: false as const, error: "角色不存在" };
+  });
+
+  ipcMain.handle("hoshi:character-update", (_event, id: unknown, patch: unknown) => {
+    try {
+      const targetId = String(id ?? "");
+      const current = deps.characters.read(targetId);
+      if (!current) {
+        return { ok: false as const, error: "角色不存在" };
+      }
+      const input = patch && typeof patch === "object" ? (patch as Partial<CharacterProfile>) : {};
+      const next = deps.characters.update(targetId, input);
+      if (next.id === deps.getActiveCharacter().id) {
+        deps.applyCharacter(next);
+      }
+      return { ok: true as const, character: next };
+    } catch (error) {
+      return { ok: false as const, error: error instanceof Error ? error.message : "保存失败" };
+    }
+  });
+
+  ipcMain.handle("hoshi:character-activate", async (_event, id: unknown) => {
+    try {
+      const profile = await deps.activateCharacter(String(id ?? ""));
+      return { ok: true as const, character: profile };
+    } catch (error) {
+      return { ok: false as const, error: error instanceof Error ? error.message : "切换失败" };
+    }
+  });
+
+  ipcMain.handle("hoshi:character-emotions", (_event, id: unknown) => {
+    const profile = deps.characters.read(String(id ?? ""));
+    return profile ? deps.characters.availableEmotions(profile) : [];
+  });
+
+  ipcMain.handle("hoshi:character-create", (_event, name: unknown) => {
+    try {
+      return { ok: true as const, character: deps.characters.create(String(name ?? "")) };
+    } catch (error) {
+      return { ok: false as const, error: error instanceof Error ? error.message : "新建失败" };
+    }
+  });
+
+  ipcMain.handle("hoshi:character-duplicate", (_event, id: unknown) => {
+    try {
+      return { ok: true as const, character: deps.characters.duplicate(String(id ?? "")) };
+    } catch (error) {
+      return { ok: false as const, error: error instanceof Error ? error.message : "复制失败" };
+    }
+  });
+
+  ipcMain.handle("hoshi:character-stats", async (_event, id: unknown) => deps.characters.stats(String(id ?? "")));
+
+  ipcMain.handle("hoshi:character-remove", async (_event, id: unknown) => {
+    try {
+      const removing = String(id ?? "");
+      const wasActive = deps.getActiveCharacter().id === removing;
+      const stats = await deps.characters.remove(removing);
+      // remove() 会把 active.json 写回内置角色，读 active 永远是存在的，
+      // 所以只能靠删除前的判断决定要不要让运行期也切走。
+      if (wasActive) {
+        await deps.activateCharacter(deps.characters.activeId());
+      }
+      return { ok: true as const, stats };
+    } catch (error) {
+      return { ok: false as const, error: error instanceof Error ? error.message : "删除失败" };
+    }
+  });
+
+  ipcMain.handle("hoshi:character-import-sprite", async () => {
+    const parent = deps.getSettingsWindow() ?? deps.getMainWindow();
+    const picked =
+      parent && !parent.isDestroyed()
+        ? await dialog.showOpenDialog(parent, { properties: ["openDirectory"] })
+        : await dialog.showOpenDialog({ properties: ["openDirectory"] });
+    const dir = picked.canceled ? "" : picked.filePaths[0] ?? "";
+    if (!dir) {
+      return { ok: false as const };
+    }
+    try {
+      const result = deps.characters.importSpritePack(dir);
+      return { ok: true as const, ...result };
+    } catch (error) {
+      return { ok: false as const, error: error instanceof Error ? error.message : "导入失败" };
+    }
+  });
+
+  ipcMain.handle("hoshi:character-import-live2d", async () => {
+    const parent = deps.getSettingsWindow() ?? deps.getMainWindow();
+    const picked =
+      parent && !parent.isDestroyed()
+        ? await dialog.showOpenDialog(parent, { properties: ["openDirectory"] })
+        : await dialog.showOpenDialog({ properties: ["openDirectory"] });
+    const dir = picked.canceled ? "" : picked.filePaths[0] ?? "";
+    if (!dir) {
+      return { ok: false as const };
+    }
+    try {
+      return { ok: true as const, pending: deps.characters.ensureLive2d(dir) };
+    } catch (error) {
+      return { ok: false as const, error: error instanceof Error ? error.message : "模型读取失败" };
+    }
+  });
+
+  ipcMain.handle("hoshi:character-export-file", async (_event, id: unknown) => {
+    const profile = deps.characters.read(String(id ?? ""));
+    if (!profile) {
+      return { ok: false as const, error: "角色不存在" };
+    }
+    const parent = deps.getSettingsWindow() ?? deps.getMainWindow();
+    const picked =
+      parent && !parent.isDestroyed()
+        ? await dialog.showSaveDialog(parent, { defaultPath: `${profile.id}.hoshi-character.json`, filters: [{ name: "角色配置", extensions: ["json"] }] })
+        : await dialog.showSaveDialog({ defaultPath: `${profile.id}.hoshi-character.json` });
+    if (picked.canceled || !picked.filePath) {
+      return { ok: false as const };
+    }
+    deps.characters.exportTo(profile.id, picked.filePath);
+    return { ok: true as const };
+  });
+
+  ipcMain.handle("hoshi:character-import-file", async () => {
+    const parent = deps.getSettingsWindow() ?? deps.getMainWindow();
+    const picked =
+      parent && !parent.isDestroyed()
+        ? await dialog.showOpenDialog(parent, { properties: ["openFile"], filters: [{ name: "角色配置", extensions: ["json"] }] })
+        : await dialog.showOpenDialog({ properties: ["openFile"], filters: [{ name: "角色配置", extensions: ["json"] }] });
+    const file = picked.canceled ? "" : picked.filePaths[0] ?? "";
+    if (!file) {
+      return { ok: false as const };
+    }
+    try {
+      return { ok: true as const, character: deps.characters.importFrom(file) };
+    } catch (error) {
+      return { ok: false as const, error: error instanceof Error ? error.message : "导入失败" };
+    }
+  });
 
   ipcMain.handle("hoshi:get-settings", () => deps.getSettings());
 
   ipcMain.handle("hoshi:get-wallpaper", () => readWallpaperDataUrl(deps.userDataDir));
+
+  const updateActiveCharacter = (patch: Partial<CharacterProfile>): CharacterProfile => {
+    const next = deps.characters.update(deps.getActiveCharacter().id, patch);
+    deps.applyCharacter(next);
+    return next;
+  };
 
   const setWallpaperEnabled = (wallpaper: boolean): void => {
     deps.setSettings({
@@ -155,13 +376,7 @@ export function registerMainIpc(deps: IpcDeps): void {
 
   ipcMain.handle("hoshi:set-avatar", (_event, mode: unknown) => {
     const avatar = mode === "live2d" ? "live2d" : "sprite";
-    const settings = deps.getSettings();
-    deps.setSettings({
-      ...settings,
-      appearance: { ...settings.appearance, avatar }
-    });
-    saveHoshiSettings(deps.userDataDir, deps.getSettings());
-    deps.pushSettings();
+    updateActiveCharacter({ avatar });
     return deps.getSettings().appearance;
   });
 
@@ -175,20 +390,15 @@ export function registerMainIpc(deps: IpcDeps): void {
     if (!dir) {
       return { ok: false as const };
     }
-    const settings = deps.getSettings();
-    deps.setSettings({
-      ...settings,
-      appearance: {
-        ...settings.appearance,
-        live2dDir: dir,
-        live2dLibrary: settings.appearance.live2dLibrary.includes(dir)
-          ? settings.appearance.live2dLibrary
-          : [...settings.appearance.live2dLibrary, dir]
-      }
+    const pending = deps.characters.ensureLive2d(dir);
+    if (pending.ownerId && pending.ownerId !== deps.getActiveCharacter().id) {
+      return { ok: false as const, error: "该模型已属于其它角色" };
+    }
+    updateActiveCharacter({
+      assets: { ...deps.getActiveCharacter().assets, live2d: pending },
+      avatar: "live2d"
     });
-    saveHoshiSettings(deps.userDataDir, deps.getSettings());
-    deps.pushSettings();
-    return { ok: true as const, dir };
+    return { ok: true as const, dir: pending.dir };
   });
 
   ipcMain.handle("hoshi:use-live2d-dir", (_event, dir: unknown) => {
@@ -196,19 +406,18 @@ export function registerMainIpc(deps: IpcDeps): void {
       return { ok: false as const };
     }
     const next = dir.trim();
-    const settings = deps.getSettings();
-    const stored = settings.appearance.live2dLibrary.find((item) => item.trim() === next);
-    if (!next || !stored) {
+    if (!next || !existsSync(next)) {
       return { ok: false as const };
     }
-    if (settings.appearance.live2dDir !== stored) {
-      deps.setSettings({
-        ...settings,
-        appearance: { ...settings.appearance, live2dDir: stored }
-      });
-      saveHoshiSettings(deps.userDataDir, deps.getSettings());
-      deps.pushSettings();
+    const owner = deps.characters.findByLive2d(next);
+    if (owner && owner.id !== deps.getActiveCharacter().id) {
+      return { ok: false as const, error: "该模型已属于其它角色" };
     }
+    const live2d = deps.characters.ensureLive2d(next);
+    updateActiveCharacter({
+      assets: { ...deps.getActiveCharacter().assets, live2d },
+      avatar: "live2d"
+    });
     return { ok: true as const };
   });
 
@@ -216,32 +425,20 @@ export function registerMainIpc(deps: IpcDeps): void {
     if (typeof dir !== "string") {
       return { ok: false as const };
     }
-    const next = dir.trim();
-    const settings = deps.getSettings();
-    const live2dLibrary = settings.appearance.live2dLibrary.filter((item) => item.trim() !== next);
-    const live2dDir = settings.appearance.live2dDir.trim() === next ? "" : settings.appearance.live2dDir;
-    deps.setSettings({
-      ...settings,
-      appearance: { ...settings.appearance, live2dDir, live2dLibrary }
-    });
-    saveHoshiSettings(deps.userDataDir, deps.getSettings());
-    deps.pushSettings();
+    const active = deps.getActiveCharacter();
+    if (active.assets.live2d?.dir === resolve(dir.trim())) {
+      updateActiveCharacter({ assets: { ...active.assets, live2d: null } });
+    }
     return { ok: true as const };
   });
 
   ipcMain.handle("hoshi:set-avatar-scale", (_event, value: unknown) => {
-    const settings = deps.getSettings();
     const n = typeof value === "number" ? value : Number(value);
     const avatarScale = Number.isFinite(n)
       ? Math.min(AVATAR_SCALE_MAX, Math.max(AVATAR_SCALE_MIN, Math.round(n * 100) / 100))
-      : settings.appearance.avatarScale;
-    deps.setSettings({
-      ...settings,
-      appearance: { ...settings.appearance, avatarScale }
-    });
-    saveHoshiSettings(deps.userDataDir, deps.getSettings());
+      : deps.getActiveCharacter().avatarScale;
+    updateActiveCharacter({ avatarScale });
     scalePetWindow(deps.getMainWindow(), avatarScale);
-    deps.pushSettings();
     return deps.getSettings().appearance;
   });
 
@@ -272,19 +469,11 @@ export function registerMainIpc(deps: IpcDeps): void {
         list.push(item.trim());
       }
     }
-    const settings = deps.getSettings();
-    const live2dAppearance = { ...settings.appearance.live2dAppearance };
-    if (list.length > 0) {
-      live2dAppearance[key] = list;
-    } else {
-      delete live2dAppearance[key];
+    const active = deps.getActiveCharacter();
+    if (active.assets.live2d?.dir !== resolve(key)) {
+      return { ok: false as const };
     }
-    deps.setSettings({
-      ...settings,
-      appearance: { ...settings.appearance, live2dAppearance }
-    });
-    saveHoshiSettings(deps.userDataDir, deps.getSettings());
-    deps.pushSettings();
+    updateActiveCharacter({ live2dAppearance: list });
     return { ok: true as const, appearance: deps.getSettings().appearance };
   });
 
@@ -292,13 +481,7 @@ export function registerMainIpc(deps: IpcDeps): void {
     if (value !== "auto" && value !== "full" && value !== "half") {
       return { ok: false as const };
     }
-    const settings = deps.getSettings();
-    deps.setSettings({
-      ...settings,
-      appearance: { ...settings.appearance, live2dFraming: value }
-    });
-    saveHoshiSettings(deps.userDataDir, deps.getSettings());
-    deps.pushSettings();
+    updateActiveCharacter({ live2dFraming: value });
     return { ok: true as const, appearance: deps.getSettings().appearance };
   });
 
@@ -315,6 +498,11 @@ export function registerMainIpc(deps: IpcDeps): void {
     }
     const settings = deps.getSettings();
     const live2dAuto = { ...settings.appearance.live2dAuto, [dir.trim()]: next };
+    // 同时写回角色档案：否则下一次 applyCharacter 会拿旧快照把开关回滚。
+    const active = deps.getActiveCharacter();
+    if (active.assets.live2d?.dir === resolve(dir.trim())) {
+      deps.applyCharacter(deps.characters.update(active.id, { live2dAuto: next }));
+    }
     deps.setSettings({
       ...settings,
       appearance: { ...settings.appearance, live2dAuto }
@@ -332,36 +520,26 @@ export function registerMainIpc(deps: IpcDeps): void {
   });
 
   ipcMain.handle("hoshi:clear-live2d-dir", () => {
-    const settings = deps.getSettings();
-    deps.setSettings({
-      ...settings,
-      appearance: { ...settings.appearance, live2dDir: "" }
-    });
-    saveHoshiSettings(deps.userDataDir, deps.getSettings());
-    deps.pushSettings();
+    const active = deps.getActiveCharacter();
+    updateActiveCharacter({ assets: { ...active.assets, live2d: null } });
     return { ok: true as const };
   });
 
   ipcMain.handle("hoshi:set-live2d-mode", (_event, mode: unknown) => {
     const live2dMode = mode === "emotion" || mode === "vts" ? mode : "auto";
-    const settings = deps.getSettings();
-    deps.setSettings({
-      ...settings,
-      appearance: { ...settings.appearance, live2dMode }
-    });
-    saveHoshiSettings(deps.userDataDir, deps.getSettings());
-    deps.pushSettings();
+    updateActiveCharacter({ live2dMode });
     return deps.getSettings().appearance;
   });
 
   ipcMain.handle("hoshi:live2d-manifest", (_event, requestedDir?: unknown): Live2dManifestResult => {
     const settings = deps.getSettings();
-    const stored =
-      typeof requestedDir === "string"
-        ? settings.appearance.live2dLibrary.find((item) => item.trim() === requestedDir.trim())
-        : undefined;
-    const dir = (stored ?? settings.appearance.live2dDir).trim();
-    if (!dir) {
+    const activeDir = deps.getActiveCharacter().assets.live2d?.dir ?? "";
+    const requested = typeof requestedDir === "string" ? resolve(requestedDir.trim()) : "";
+    const dir =
+      requested && requested === activeDir
+        ? requested
+        : settings.appearance.live2dLibrary.find((item) => item.trim() === activeDir) ?? activeDir;
+    if (!dir.trim()) {
       return { ok: false, error: "未选择模型目录" };
     }
     try {
@@ -384,8 +562,12 @@ export function registerMainIpc(deps: IpcDeps): void {
 
   ipcMain.handle("hoshi:save-settings", (_event, next: unknown) => {
     const appearance = deps.getSettings().appearance;
+    const screenEnabled = deps.getSettings().screen.enabled;
     const wasEnabled = new Set(deps.getSettings().plugins.enabled);
-    deps.setSettings(resolveHoshiSettings(next));
+    // 旧版设置页可能不带新加的分段；缺的段沿用当前值，别把开关悄悄重置回默认。
+    const base = deps.getSettings() as unknown as Record<string, unknown>;
+    const patch = next && typeof next === "object" ? (next as Record<string, unknown>) : {};
+    deps.setSettings(resolveHoshiSettings({ ...base, ...patch }));
     deps.getSettings().appearance = appearance;
     deps.getSettings().plugins.enabled = exclusiveThemeEnabled(deps.pluginsDir, deps.getSettings().plugins.enabled);
     for (const id of wasEnabled) {
@@ -393,43 +575,62 @@ export function registerMainIpc(deps: IpcDeps): void {
         closePluginRuntime(id);
       }
     }
+    if (deps.getSettings().screen.enabled !== screenEnabled) {
+      console.info(
+        JSON.stringify({ src: "hoshi.screen", phase: "settings", enabled: deps.getSettings().screen.enabled })
+      );
+    }
     saveHoshiSettings(deps.userDataDir, deps.getSettings());
     applyPetScreenExclusion(deps.getSettings().screen.enabled);
     deps.applySettings({ ...deps.getSettings(), voice: resolveWhisperVoice(deps.getSettings().voice) });
+    deps.applyCharacter(deps.getActiveCharacter());
     deps.pushSettings();
     return deps.getSettings();
   });
 
   ipcMain.handle("hoshi:test-gsv", async (_event, baseUrl: unknown) => {
-    let parsed: URL;
-    try {
-      parsed = new URL(String(baseUrl ?? "").trim());
-    } catch {
-      throw new Error("地址无效");
+    const result = await probeGsv(baseUrl);
+    if (!result.ok) {
+      throw new Error(result.error);
     }
-    if (parsed.protocol !== "http:" && parsed.protocol !== "https:") {
-      throw new Error("地址无效");
+    return { ok: true as const };
+  });
+
+  /** 角色页的「测试本地语音」：先确认本角色合出来的声线是不是本地，再校验文件与 GSV 服务。 */
+  ipcMain.handle("hoshi:test-character-voice", async (_event, id: unknown) => {
+    const profile = deps.characters.read(String(id ?? ""));
+    if (!profile) {
+      throw new Error("角色不存在");
     }
-    if (parsed.hostname !== "127.0.0.1" && parsed.hostname !== "localhost") {
-      throw new Error("仅允许本机地址");
+    const global = deps.getSettings().voice;
+    const merged = mergeVoice(global, profile.voice);
+    if (merged.ttsBackend !== "gpt-sovits") {
+      throw new Error("这个角色继承的是百炼 CosyVoice，本地声线不会启用");
     }
-    const base = parsed.toString().replace(/\/$/, "");
-    // GPT-SoVITS 的 api_v2 没有根路由，探测 /docs 与 /tts 才知道服务是否真的在。
-    let status = 0;
-    for (const path of ["/docs", "/tts"]) {
-      const res = await fetch(`${base}${path}`, {
-        method: "GET",
-        signal: AbortSignal.timeout(4000)
-      }).catch(() => null);
-      if (!res) {
-        continue;
+    const ref = merged.gsvRefAudioPath.trim();
+    if (!ref) {
+      throw new Error("还没填参考音频");
+    }
+    if (!existsSync(ref)) {
+      throw new Error("参考音频文件不存在");
+    }
+    if (!merged.gsvPromptText.trim()) {
+      throw new Error("还没填参考文本");
+    }
+    for (const [label, file] of [
+      ["GPT 权重", merged.gsvGptWeights],
+      ["SoVITS 权重", merged.gsvSovitsWeights]
+    ] as const) {
+      const target = file.trim();
+      if (target && !existsSync(target)) {
+        throw new Error(`${label}文件不存在`);
       }
-      status = res.status;
-      if (res.status !== 404) {
-        return { ok: true as const };
-      }
     }
-    throw new Error(`HTTP ${status || 0}`);
+    const check = await probeGsv(global.gsvBaseUrl);
+    if (!check.ok) {
+      throw new Error(`GPT-SoVITS 服务不可用：${check.error}`);
+    }
+    return { ok: true as const };
   });
 
   let whisperAbort: AbortController | null = null;
@@ -505,6 +706,127 @@ export function registerMainIpc(deps: IpcDeps): void {
     const removed = deleteWhisperModelFiles();
     return { ok: true as const, removed };
   });
+
+  let wakeAbort: AbortController | null = null;
+  let wakeSender: WebContents | null = null;
+  let wakeSettle = Promise.resolve();
+  let settleWake = (): void => undefined;
+
+  const publishWakeProgress = (loaded: number, total: number): void => {
+    if (wakeSender && !wakeSender.isDestroyed()) {
+      wakeSender.send("hoshi:wake-download-progress", { loaded, total });
+    }
+  };
+
+  ipcMain.handle("hoshi:wake-model-status", async (event) => {
+    wakeSender = event.sender;
+    return wakeModelsState();
+  });
+
+  ipcMain.handle("hoshi:download-wake-models", async (event) => {
+    if (wakeAbort || isDownloadingWakeModels()) {
+      wakeSender = event.sender;
+      return { ok: true as const, skipped: false, stopped: false, busy: true };
+    }
+    const controller = new AbortController();
+    wakeAbort = controller;
+    wakeSender = event.sender;
+    wakeSettle = new Promise((resolve) => {
+      settleWake = resolve;
+    });
+    try {
+      const result = await downloadWakeModels((loaded, total) => {
+        publishWakeProgress(loaded, total);
+      }, controller.signal);
+      return { ok: true as const, skipped: result.skipped, stopped: false, busy: false };
+    } catch (error) {
+      if (controller.signal.aborted) {
+        return { ok: true as const, skipped: false, stopped: true, busy: false };
+      }
+      throw error;
+    } finally {
+      if (wakeAbort === controller) {
+        wakeAbort = null;
+      }
+      settleWake();
+    }
+  });
+
+  ipcMain.handle("hoshi:stop-wake-download", async () => {
+    const pending = wakeSettle;
+    wakeAbort?.abort();
+    await pending;
+    return { ok: true as const };
+  });
+
+  ipcMain.handle("hoshi:delete-wake-models", async () => {
+    if (wakeAbort) {
+      return { ok: false as const, removed: 0 };
+    }
+    await deps.wake.stop();
+    return { ok: true as const, removed: deleteWakeModels() };
+  });
+
+  let wakeEventSender: WebContents | null = null;
+
+  ipcMain.handle("hoshi:wake-start", async (event, payload: unknown) => {
+    wakeEventSender = event.sender;
+    const settings = deps.getSettings().wake;
+    const rec = payload && typeof payload === "object" ? (payload as Record<string, unknown>) : {};
+    const result = await deps.wake.start(
+      {
+        ...settings,
+        keyword: resolveWakeKeyword(deps.getActiveCharacter().wakeKeyword, settings.defaultKeyword),
+        sensitivity:
+          rec.sensitivity === "sensitive" || rec.sensitivity === "strict" || rec.sensitivity === "standard"
+            ? rec.sensitivity
+            : settings.sensitivity
+      },
+      (wakeEvent) => {
+        if (wakeEventSender && !wakeEventSender.isDestroyed()) {
+          wakeEventSender.send("hoshi:wake-event", wakeEvent);
+        }
+      }
+    );
+    if (!result.ready) {
+      wakeEventSender = null;
+    }
+    return result;
+  });
+
+  ipcMain.handle("hoshi:wake-stop", async () => {
+    wakeEventSender = null;
+    await deps.wake.stop();
+    return { ok: true as const };
+  });
+
+  ipcMain.handle("hoshi:wake-feed", (_event, payload: unknown) => {
+    if (payload instanceof Float32Array) {
+      deps.wake.feed(payload);
+    } else if (ArrayBuffer.isView(payload)) {
+      deps.wake.feed(new Float32Array(payload.buffer, payload.byteOffset, payload.byteLength / 4));
+    }
+    return { ok: true as const };
+  });
+
+  ipcMain.handle("hoshi:vad-feed", async (_event, payload: unknown) => {
+    let samples: Float32Array | null = null;
+    if (payload instanceof Float32Array) {
+      samples = payload;
+    } else if (ArrayBuffer.isView(payload)) {
+      samples = new Float32Array(payload.buffer, payload.byteOffset, payload.byteLength / 4);
+    }
+    if (!samples || samples.length === 0) {
+      return { speech: false };
+    }
+    return deps.vad.accept(samples);
+  });
+
+  ipcMain.handle("hoshi:vad-reset", () => {
+    deps.vad.reset();
+    return { ok: true as const };
+  });
+
 
   ipcMain.handle("hoshi:fetch-url", async (_event, url: unknown) => {
     const raw = String(url ?? "").trim();
@@ -869,6 +1191,12 @@ export function registerMainIpc(deps: IpcDeps): void {
         dirName: String(dirName ?? ""),
         settings: deps.getSettings()
       });
+      // 等待期间 settings 可能已被 applyCharacter 换掉：启用列表要合并进当前对象。
+      const current = deps.getSettings();
+      deps.setSettings({
+        ...current,
+        plugins: { ...current.plugins, enabled: result.enabled }
+      });
       saveHoshiSettings(deps.userDataDir, deps.getSettings());
       deps.applySettings({ ...deps.getSettings(), voice: resolveWhisperVoice(deps.getSettings().voice) });
       deps.pushSettings();
@@ -889,7 +1217,10 @@ export function registerMainIpc(deps: IpcDeps): void {
 
   ipcMain.handle("hoshi:get-sprite-data", (_event, emotion: string) => {
     const overlay = pluginSpriteFile(deps.pluginsDir, deps.getSettings().plugins.enabled, emotion);
-    const spritePath = overlay ?? deps.persona.sprites[emotion as keyof typeof deps.persona.sprites];
+    const own = deps.getPersona().sprites[emotion as keyof ReturnType<typeof deps.getPersona>["sprites"]];
+    const builtin = deps.characters.builtinSpritePaths()[emotion as keyof ReturnType<typeof deps.characters.builtinSpritePaths>];
+    const candidates = [overlay, own, builtin];
+    const spritePath = candidates.find((item): item is string => Boolean(item && existsSync(item)));
     if (!spritePath) {
       throw new Error(`unknown emotion: ${emotion}`);
     }
@@ -947,6 +1278,11 @@ export function registerMainIpc(deps: IpcDeps): void {
     }
     const shot = await capturePetScreen(mainWindow);
     reviveTransparentPetWindow(mainWindow);
+    if (!shot.ok) {
+      console.error(
+        JSON.stringify({ src: "hoshi.screen", phase: "capture", reason: shot.reason })
+      );
+    }
     return shot;
   });
 
@@ -967,18 +1303,53 @@ export function registerMainIpc(deps: IpcDeps): void {
 
   ipcMain.handle("hoshi:move-window-by", (_event, dx: number, dy: number) => {
     const mainWindow = deps.getMainWindow();
-    if (!mainWindow) {
-      return;
+    if (!mainWindow || mainWindow.isDestroyed()) {
+      return { dx: 0, dy: 0 };
     }
     const bounds = mainWindow.getBounds();
-    mainWindow.setBounds(
+    const next = clampPetFrame(
       {
-        x: Math.round(bounds.x + dx),
-        y: Math.round(bounds.y + dy),
+        x: Math.round(bounds.x + (Number(dx) || 0)),
+        y: Math.round(bounds.y + (Number(dy) || 0)),
         width: bounds.width,
         height: bounds.height
       },
-      false
+      petWorkArea()
     );
+    if (next.x !== bounds.x || next.y !== bounds.y) {
+      mainWindow.setBounds(next, false);
+    }
+    return { dx: next.x - bounds.x, dy: next.y - bounds.y };
   });
+
+  ipcMain.handle(
+    "hoshi:fit-pet-window",
+    (event, width: unknown, height: unknown, visibleHeight: unknown) => {
+      if (!petSender(event.sender)) {
+        return null;
+      }
+      const mainWindow = deps.getMainWindow();
+      if (!mainWindow || mainWindow.isDestroyed()) {
+        return null;
+      }
+      setPetClamp(Number(visibleHeight));
+      const size = clampPetWindowSize(Number(width), Number(height));
+      const bounds = mainWindow.getBounds();
+      if (bounds.width === size.width && bounds.height === size.height) {
+        return bounds;
+      }
+      // 左下角不动：内容变高时窗口向上长，再按可见立绘夹在工作区内。
+      const next = clampPetFrame(
+        {
+          x: bounds.x,
+          y: bounds.y + bounds.height - size.height,
+          width: size.width,
+          height: size.height
+        },
+        petWorkArea()
+      );
+      mainWindow.setBounds(next, false);
+      return next;
+    }
+  );
 }

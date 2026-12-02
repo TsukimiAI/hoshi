@@ -32,12 +32,27 @@ export interface LlmMessage {
   tool_call_id?: string;
 }
 
+const QWEN_ONLY = /qwen/i;
+
+function isQwenModel(model: string): boolean {
+  return QWEN_ONLY.test(model);
+}
+
 export function buildChatCompletionBody(
   model: string,
   messages: LlmMessage[],
-  options: { stream: boolean; tools?: LlmTool[]; enableSearch?: boolean; temperature?: number }
+  options: {
+    stream: boolean;
+    tools?: LlmTool[];
+    enableSearch?: boolean;
+    temperature?: number;
+    jsonObject?: boolean;
+    /** 千问 VL 默认把图压到 2621440 像素；角色细节要开高分辨率档。 */
+    highResolution?: boolean;
+  }
 ): Record<string, unknown> {
   const enableSearch = options.enableSearch !== false;
+  const qwen = isQwenModel(model);
   const body: Record<string, unknown> = {
     model,
     stream: options.stream,
@@ -45,6 +60,12 @@ export function buildChatCompletionBody(
   };
   if (typeof options.temperature === "number") {
     body.temperature = options.temperature;
+  }
+  if (options.jsonObject && qwen) {
+    body.response_format = { type: "json_object" };
+  }
+  if (options.highResolution && !options.stream && qwen && /vl/i.test(model)) {
+    body.vl_high_resolution_images = true;
   }
   if (enableSearch) {
     body.enable_search = true;
@@ -55,6 +76,9 @@ export function buildChatCompletionBody(
   }
   if (options.stream) {
     body.stream_options = { include_usage: true };
+  } else if (qwen) {
+    // 千问专用：qwen3 非流式默认思考会拖到超时。别的供应商不认这个字段。
+    body.enable_thinking = false;
   }
   if (options.tools && options.tools.length > 0) {
     body.tools = options.tools;
@@ -73,7 +97,15 @@ export type LlmCallOptions = {
   purpose?: UsagePurpose;
   sessionId?: string;
   model?: string;
+  /** 识图等独立 provider：留空沿用当前对话配置。 */
+  apiKey?: string;
+  baseUrl?: string;
+  signal?: AbortSignal;
   temperature?: number;
+  /** 要求模型只输出一个 JSON 对象（千问走 response_format=json_object）。 */
+  jsonObject?: boolean;
+  /** 视觉调用开高分辨率档，认角色、读小字都要。 */
+  highResolution?: boolean;
 };
 
 export type UsageRecorder = (input: {
@@ -205,6 +237,16 @@ export class OpenAiCompatClient {
     }
   }
 
+  private resolveRequest(options?: { apiKey?: string; baseUrl?: string }): {
+    apiKey: string;
+    baseUrl: string;
+  } {
+    return {
+      apiKey: options?.apiKey?.trim() || this.config.apiKey,
+      baseUrl: (options?.baseUrl?.trim() || this.config.baseUrl).replace(/\/$/, "")
+    };
+  }
+
   private capture(usage: LlmUsage | undefined, options?: LlmCallOptions, model?: string): void {
     if (!usage || !options?.purpose) {
       return;
@@ -217,28 +259,26 @@ export class OpenAiCompatClient {
     tools: LlmTool[] = [],
     options?: LlmCallOptions
   ): Promise<CompleteChatResult> {
+    const { apiKey, baseUrl } = this.resolveRequest(options);
     const init: RequestInit = {
       method: "POST",
       headers: {
-        Authorization: `Bearer ${this.config.apiKey}`,
+        Authorization: `Bearer ${apiKey}`,
         "Content-Type": "application/json"
       },
       body: JSON.stringify(
-        buildChatCompletionBody(this.config.model, messages, {
+        buildChatCompletionBody(options?.model?.trim() || this.config.model, messages, {
           stream: false,
           tools,
           enableSearch: options?.enableSearch,
-          temperature: options?.temperature
+          temperature: options?.temperature,
+          jsonObject: options?.jsonObject,
+          highResolution: options?.highResolution
         })
       )
     };
-    if (options?.timeoutMs && options.timeoutMs > 0) {
-      init.signal = AbortSignal.timeout(options.timeoutMs);
-    }
-    const response = await fetchLlm(
-      `${this.config.baseUrl.replace(/\/$/, "")}/chat/completions`,
-      init
-    );
+    init.signal = mergeTimeoutSignal(options?.timeoutMs ?? 0, options?.signal);
+    const response = await fetchLlm(`${baseUrl}/chat/completions`, init);
     if (!response.ok) {
       const text = await response.text();
       throw new Error(`LLM request failed: ${response.status} ${text.slice(0, 200)}`);
@@ -355,25 +395,23 @@ export class OpenAiCompatClient {
   async *streamChat(
     messages: LlmMessage[],
     signal?: AbortSignal,
-    options?: Pick<LlmCallOptions, "purpose" | "sessionId" | "enableSearch">
+    options?: Pick<LlmCallOptions, "purpose" | "sessionId" | "enableSearch" | "model" | "apiKey" | "baseUrl">
   ): AsyncGenerator<StreamChatPart> {
-    const response = await fetchLlm(
-      `${this.config.baseUrl.replace(/\/$/, "")}/chat/completions`,
-      {
-        method: "POST",
-        headers: {
-          Authorization: `Bearer ${this.config.apiKey}`,
-          "Content-Type": "application/json"
-        },
-        body: JSON.stringify(
-          buildChatCompletionBody(this.config.model, messages, {
-            stream: true,
-            enableSearch: options?.enableSearch
-          })
-        ),
-        signal
-      }
-    );
+    const { apiKey, baseUrl } = this.resolveRequest(options);
+    const response = await fetchLlm(`${baseUrl}/chat/completions`, {
+      method: "POST",
+      headers: {
+        Authorization: `Bearer ${apiKey}`,
+        "Content-Type": "application/json"
+      },
+      body: JSON.stringify(
+        buildChatCompletionBody(options?.model?.trim() || this.config.model, messages, {
+          stream: true,
+          enableSearch: options?.enableSearch
+        })
+      ),
+      signal
+    });
 
     if (!response.ok || !response.body) {
       throw new Error(`LLM request failed: ${response.status}`);

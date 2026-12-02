@@ -115,8 +115,33 @@ export function resolveDeepseekSearchKey(input: { deepseekApiKey: string }): str
   return input.deepseekApiKey.trim();
 }
 
+/** 检索模型的「我会先…再…」过程叙述对验收无用，还会盖住真正的摘录。 */
+const META_SUMMARY_RE = /我会|我将|我先|接下来|下面|检索摘要|不再继续调用|已经返回|调用工具/;
+
+/** 完整摘录，不截断：识图反查要靠摘录里的瞳色、发色这类词验收。 */
+export function formatHitsForEvidence(hits: WebHit[]): string {
+  return hits
+    .map((hit) => {
+      const parts = [hit.title, hit.url, hit.date ?? "", (hit.snippet ?? "").replace(/\s+/g, " ")];
+      return parts.filter((part) => part.length > 0).join(" | ");
+    })
+    .join("\n");
+}
+
+/** 摘录在前，检索模型自己整理的摘要只在不含过程叙述时才附在后面。 */
+export function formatSearchEvidence(result: {
+  hits: WebHit[];
+  optionalAnswer: string;
+}): string {
+  const summary = result.optionalAnswer.replace(/\s+/g, " ").trim();
+  const usable = summary && !META_SUMMARY_RE.test(summary.slice(0, 200)) ? `检索摘要：${summary}` : "";
+  const hits = formatHitsForEvidence(result.hits);
+  return [hits, usable].filter((part) => part.length > 0).join("\n");
+}
+
 export class WebToolHost implements PluginHost {
-  private enabled = false;
+  /** 引用计数：桌宠与工作台两个回合并发时，先结束的那个不能把搜索关掉。 */
+  private refs = 0;
 
   private readonly search: WebSearchFn;
 
@@ -135,12 +160,54 @@ export class WebToolHost implements PluginHost {
         searchDeepSeekOfficial(query, apiKey, fetch, signal, this.getEndpoint()));
   }
 
+  acquire(): void {
+    this.refs += 1;
+  }
+
+  release(): void {
+    this.refs = Math.max(0, this.refs - 1);
+  }
+
+  /** 兜底：外部仍按布尔开关调用时，true 至少占一个引用，false 全清。 */
   setEnabled(enabled: boolean): void {
-    this.enabled = enabled;
+    this.refs = enabled ? Math.max(1, this.refs) : 0;
+  }
+
+  get enabled(): boolean {
+    return this.refs > 0;
   }
 
   tools(): LlmTool[] {
     return this.enabled ? [SEARCH_TOOL, FETCH_TOOL] : [];
+  }
+
+  /** 识图反查：不看 enabled（并发热态会误判），超时更短，返回完整摘录与检索模型给出的摘要。 */
+  async searchRaw(
+    query: string,
+    timeoutMs = SEARCH_TIMEOUT_MS
+  ): Promise<{ hits: WebHit[]; optionalAnswer: string }> {
+    const apiKey = this.getApiKey().trim();
+    if (!apiKey) {
+      throw new Error("缺少联网 API Key");
+    }
+    const endpoint = this.getEndpoint();
+    if (!endpoint.baseUrl.trim()) {
+      throw new Error("缺少联网模型地址");
+    }
+    if (!endpoint.model.trim()) {
+      throw new Error("缺少联网模型名");
+    }
+    const controller = new AbortController();
+    const timer = setTimeout(() => controller.abort(), timeoutMs);
+    try {
+      const group = await searchOnce(this.search, query, apiKey, controller.signal);
+      if (group.hits.length === 0 && !group.optionalAnswer.trim()) {
+        throw new Error(group.error ?? "没有可用来源");
+      }
+      return { hits: group.hits, optionalAnswer: group.optionalAnswer };
+    } finally {
+      clearTimeout(timer);
+    }
   }
 
   async execute(name: string, args: Record<string, unknown>): Promise<string> {
@@ -198,4 +265,17 @@ export class WebToolHost implements PluginHost {
       clearTimeout(timer);
     }
   }
+}
+
+/** 识图反查用：返回带摘录的检索证据，失败也返回可展示的文本，不抛给上层。 */
+export function createVisionSearch(host: WebToolHost): (query: string) => Promise<string> {
+  return async (query: string) => {
+    try {
+      // 反查要完整摘录，不能走 280 字截断的 web_search 文本；也不看共享的 enabled 开关。
+      const result = await host.searchRaw(query, 9000);
+      return formatSearchEvidence(result);
+    } catch (error) {
+      return `联网失败：${error instanceof Error ? error.message : "检索失败"}`;
+    }
+  };
 }

@@ -3,6 +3,7 @@ export * from "./emotion";
 export * from "./sse";
 export * from "./session";
 export * from "./settings";
+export * from "./character";
 export * from "./live2d";
 export * from "./plugin";
 export * from "./memory";

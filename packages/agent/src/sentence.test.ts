@@ -22,6 +22,11 @@ describe("SentenceSplitter", () => {
     expect(splitter.flush()).toEqual(["下一句。"]);
   });
 
+  it("情绪状态 marker 当句界，不拖慢正文", () => {
+    const splitter = new SentenceSplitter();
+    expect(splitter.push('好呀。#emotion_state#{"user":{"label":"happy"}}')).toEqual(["好呀。"]);
+  });
+
   it("丢弃 tool_call 块且不把残段当句子", () => {
     const splitter = new SentenceSplitter();
     expect(splitter.push("前面。")).toEqual([]);

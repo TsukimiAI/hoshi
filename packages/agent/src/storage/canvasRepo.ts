@@ -325,6 +325,16 @@ export class CanvasRepo {
     return this.db.prepare(`DELETE FROM canvas_items WHERE id = ?`).run(id).changes > 0;
   }
 
+  /** canvas_items.session_id 无外键，删会话时必须显式清，否则留下孤儿卡片。 */
+  deleteBySession(sessionId: string): number {
+    const sid = sessionId.trim();
+    if (!sid) {
+      return 0;
+    }
+    const result = this.db.prepare(`DELETE FROM canvas_items WHERE session_id = ?`).run(sid);
+    return Number(result.changes ?? 0);
+  }
+
   saveSnapshot(input: {
     turnId: string;
     sessionId: string;

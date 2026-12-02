@@ -46,6 +46,7 @@ describe("runPetGlance", () => {
       sessionKind: "desk",
       enabled: true,
       stillEnabled: () => true,
+      canSeeImages: true,
       personaPrompt: "人设",
       now: 10_000,
       slot: slotWithFrame(),
@@ -58,6 +59,7 @@ describe("runPetGlance", () => {
       sessionKind: "chat",
       enabled: false,
       stillEnabled: () => false,
+      canSeeImages: true,
       personaPrompt: "人设",
       now: 10_000,
       slot: slotWithFrame(),
@@ -78,6 +80,7 @@ describe("runPetGlance", () => {
       sessionKind: "chat",
       enabled: true,
       stillEnabled: () => true,
+      canSeeImages: true,
       personaPrompt: "人设",
       now: 10_000,
       slot,
@@ -92,6 +95,7 @@ describe("runPetGlance", () => {
       sessionKind: "chat",
       enabled: true,
       stillEnabled: () => true,
+      canSeeImages: true,
       personaPrompt: "人设",
       now: 11_000,
       slot,
@@ -110,6 +114,7 @@ describe("runPetGlance", () => {
       sessionKind: "chat",
       enabled: true,
       stillEnabled: () => true,
+      canSeeImages: true,
       personaPrompt: "人设",
       now: 10_000,
       slot,
@@ -150,6 +155,7 @@ describe("runPetGlance", () => {
         sessionKind: "chat",
         enabled: true,
         stillEnabled: () => true,
+        canSeeImages: true,
         personaPrompt: "人设",
         now: 10_000,
         slot,
@@ -177,6 +183,7 @@ describe("runPetGlance", () => {
       sessionKind: "chat",
       enabled: true,
       stillEnabled: () => enabled,
+      canSeeImages: true,
       personaPrompt: "人设",
       now: 10_000,
       slot,
@@ -201,6 +208,7 @@ describe("runPetGlance", () => {
       sessionKind: "chat",
       enabled: true,
       stillEnabled: () => true,
+      canSeeImages: true,
       personaPrompt: "人设",
       now: 10_000,
       slot,
@@ -212,6 +220,7 @@ describe("runPetGlance", () => {
       sessionKind: "chat",
       enabled: true,
       stillEnabled: () => true,
+      canSeeImages: true,
       personaPrompt: "人设",
       now: 11_000,
       slot,
@@ -220,5 +229,57 @@ describe("runPetGlance", () => {
     });
     expect(again.map((event) => event.event)).toEqual(["done"]);
     expect(completeChat).toHaveBeenCalledTimes(1);
+  });
+
+  it("纯文本主模型先让识图看一帧，再把结论交给它", async () => {
+    const slot = slotWithFrame();
+    const describe = vi.fn(async () => ({
+      note: "识图结果：终端里在跑测试。",
+      confidence: 0.5,
+      keepImage: true,
+      verified: false,
+      hasIdentity: false
+    }));
+    let seen: LlmMessage[] = [];
+    const events = await runPetGlance({
+      sessionId: "s",
+      sessionKind: "chat",
+      enabled: true,
+      stillEnabled: () => true,
+      canSeeImages: false,
+      vision: { available: () => true, look: vi.fn(), describe } as never,
+      personaPrompt: "人设",
+      now: 10_000,
+      slot,
+      completeChat: async (messages) => {
+        seen = messages;
+        return { content: "{\"speak\":true,\"text\":\"在跑测试呀\",\"emotion\":\"normal\"}" };
+      },
+      appendMessage: async () => "id"
+    });
+    expect(describe).toHaveBeenCalledTimes(1);
+    expect(messagesHaveImage(seen)).toBe(false);
+    expect(JSON.stringify(seen)).toContain("终端里在跑测试");
+    expect(events.some((event) => event.event === "sentence")).toBe(true);
+  });
+
+  it("纯文本主模型没有识图模型时跳过这一帧", async () => {
+    const slot = slotWithFrame();
+    const completeChat = vi.fn(async () => ({ content: "{\"speak\":false}" }));
+    const events = await runPetGlance({
+      sessionId: "s",
+      sessionKind: "chat",
+      enabled: true,
+      stillEnabled: () => true,
+      canSeeImages: false,
+      personaPrompt: "人设",
+      now: 10_000,
+      slot,
+      completeChat,
+      appendMessage: async () => "id"
+    });
+    expect(completeChat).not.toHaveBeenCalled();
+    expect(events.map((event) => event.event)).toEqual(["done"]);
+    expect(slot.commented().hash).toBe(HASH);
   });
 });

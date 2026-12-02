@@ -197,6 +197,11 @@ h1 {
   display: none;
 }
 
+button:disabled {
+  opacity: 0.45;
+  cursor: not-allowed;
+}
+
 .section-card {
   background: rgba(255, 255, 255, 0.42);
   backdrop-filter: blur(16px) saturate(1.3);
@@ -578,6 +583,10 @@ textarea.short {
   margin: 0 0 12px;
 }
 
+.whisper-progress.hidden {
+  display: none;
+}
+
 .plugin-actions {
   display: flex;
   gap: 8px;
@@ -657,6 +666,21 @@ details summary {
   background: #eef1fb;
   color: #8a5a2b;
   font-size: 11px;
+}
+
+.memory-scope {
+  margin-left: 8px;
+  padding: 1px 6px;
+  border-radius: 999px;
+  background: #eef7f0;
+  color: #2f7a4a;
+  font-size: 11px;
+}
+
+.memory-preview {
+  margin: 4px 0 0;
+  color: var(--muted);
+  font-size: 12px;
 }
 
 .memory-kind,

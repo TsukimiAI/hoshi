@@ -43,6 +43,7 @@ async function bootstrap() {
   const dock = document.getElementById("dock") as HTMLDivElement;
   const sessionPanel = document.getElementById("session-panel") as HTMLDivElement;
   const sessionsList = document.getElementById("sessions-list") as HTMLDivElement;
+  const sessionScopeRow = document.getElementById("session-scope-row") as HTMLDivElement;
   const newSessionBtn = document.getElementById("new-session-btn") as HTMLButtonElement;
   const replies = document.getElementById("replies") as HTMLDivElement;
   const form = document.getElementById("chat-form") as HTMLFormElement;
@@ -152,7 +153,8 @@ async function bootstrap() {
     syncLook();
   };
 
-  const config = await hoshi.getConfig();
+  let config = await hoshi.getConfig();
+  let characterId = config.characterId;
   if (config.presentation) {
     applyPresentation(config.presentation);
   }
@@ -255,16 +257,18 @@ async function bootstrap() {
     }
   });
   let ttsEnabled = true;
+  let initialSettings: HoshiSettings | null = null;
   try {
-    ttsEnabled =
-      ((await hoshi.getSettings()) as { voice?: { ttsEnabled?: boolean } }).voice?.ttsEnabled !==
-      false;
+    initialSettings = await hoshi.getSettings();
+    ttsEnabled = initialSettings?.voice?.ttsEnabled !== false;
   } catch {
     ttsEnabled = true;
   }
   const sessionsState = {
     items: [] as SessionItem[],
-    activeId: "" as string
+    activeId: "" as string,
+    scope: "character" as "character" | "all",
+    readonly: false
   };
   const spriteCache = new Map<Emotion, string>();
   const FADE_ANIMATION_MS = 1800;
@@ -278,9 +282,6 @@ async function bootstrap() {
   let startPointerY = 0;
   let lastPointerX = 0;
   let lastPointerY = 0;
-  let topHideOffset = 0;
-  const TOP_HIDE_TRIGGER_Y = 120;
-  const TOP_HIDE_MAX = 300;
   const state: RendererState = {
     fadeTimerId: null,
     panelIdleCloseTimerId: null,
@@ -357,6 +358,11 @@ async function bootstrap() {
     },
     state: (next) => {
       petAvatarState(next);
+      if (next === "idle") {
+        maybeStartWake();
+      } else {
+        void wake.stop();
+      }
     },
     speechIdle: () => {
       if (liveActive) {
@@ -368,6 +374,7 @@ async function bootstrap() {
         void setPetEmotion(hoshi, pet, config.defaultEmotion, spriteCache);
       });
       void refreshSessions();
+      maybeStartWake();
     },
     status: (text) => {
       status.textContent = text;
@@ -384,6 +391,9 @@ async function bootstrap() {
     live: (active) => {
       liveActive = active;
       liveBtn.classList.toggle("is-live", active);
+      if (!active) {
+        maybeStartWake();
+      }
     },
     pttBusy: (busy) => {
       sendBtn.disabled = busy;
@@ -391,6 +401,9 @@ async function bootstrap() {
     },
     finalText: (text) => {
       appendStaticBubble(replies, text);
+    },
+    pttAutoStop: () => {
+      void finishPtt();
     },
     refreshScreen: (text) => {
       void (async () => {
@@ -403,6 +416,30 @@ async function bootstrap() {
     }
   });
   voice.configure(config.agentBaseUrl, config.agentToken);
+  voice.setSilenceMs(initialSettings?.wake?.silenceMs ?? 1200);
+
+  const wake = new hoshiWake.WakeRunner({
+    onStatus: (text) => {
+      status.textContent = text;
+    },
+    onWake: (keyword, preRoll) => {
+      if (voice.isLive()) {
+        return;
+      }
+      dropPetGlance();
+      showChatPanel();
+      clearPanelIdleCloseTimer();
+      void startLive({ keyword, preRoll });
+    }
+  });
+  wake.configure(initialSettings?.wake ?? { enabled: false, defaultKeyword: "星奈", sensitivity: "standard", silenceMs: 1200 });
+
+  const maybeStartWake = (): void => {
+    if (pttPointerId !== null || voice.isLive() || !voice.idle()) {
+      return;
+    }
+    void wake.start();
+  };
 
   hoshi.onSettingsUpdated((next) => {
     applyPresentation(next.presentation);
@@ -417,6 +454,59 @@ async function bootstrap() {
       ttsEnabled = enabled;
     }
     syncPetScreen(next.screen?.enabled === true);
+    const wakeSettings = (next as { wake?: WakeSettingsLite }).wake;
+    if (wakeSettings) {
+      voice.setSilenceMs(wakeSettings.silenceMs);
+      void (async () => {
+        try {
+          config = await hoshi.getConfig();
+        } catch {
+          // 配置取不到就沿用旧值
+        }
+        const effective = (config as { wakeKeyword?: string }).wakeKeyword || wakeSettings.defaultKeyword;
+        wake.configure({ ...wakeSettings, defaultKeyword: effective });
+        if (!wakeSettings.enabled) {
+          await wake.stop();
+          return;
+        }
+        if (wake.isRunning()) {
+          await wake.stop();
+        }
+        maybeStartWake();
+      })();
+    }
+    void (async () => {
+      try {
+        config = await hoshi.getConfig();
+      } catch {
+        return;
+      }
+      input.placeholder = `和${config.charName}说点什么…`;
+      if (config.characterId && config.characterId !== characterId) {
+        await voice.stopLive();
+        characterId = config.characterId;
+        sessionsState.scope = "character";
+        sessionsState.activeId = "";
+        sessionsState.readonly = false;
+        sessionScopeRow.querySelectorAll("button").forEach((button) => {
+          button.classList.toggle(
+            "active",
+            (button as HTMLElement).dataset.sessionScope === "character"
+          );
+        });
+        applyReadonlyState();
+        void setPetEmotion(hoshi, pet, config.defaultEmotion, spriteCache);
+        try {
+          await refreshSessions();
+          const first = sessionsState.items[0];
+          if (first) {
+            await openSession(first.id);
+          }
+        } catch {
+          status.textContent = "错误: 会话列表读取失败";
+        }
+      }
+    })();
   });
 
   const setIgnoreMouse = (ignore: boolean): void => {
@@ -489,6 +579,8 @@ async function bootstrap() {
     sessionPanel.classList.add("hidden");
     setChatAreaVisible(false);
     resetPanelIdleCloseTimer();
+    syncMouseIgnore();
+    fitPetWindow();
   };
   const closePanel = (): void => {
     if (!state.panelOpen) {
@@ -499,7 +591,9 @@ async function bootstrap() {
     fanMenu.classList.add("fan-hidden");
     fanMenu.setAttribute("aria-hidden", "true");
     sessionPanel.classList.add("hidden");
-    closeDock(dock, state);
+    closeDock(dock, state, fitPetWindow);
+    // closeDock 会延迟隐藏，等消失后再按鼠标位置恢复穿透。
+    window.setTimeout(() => syncMouseIgnore(), 260);
   };
   const retractFanMenu = (): void => {
     fanMenu.classList.remove("fan-open");
@@ -517,6 +611,8 @@ async function bootstrap() {
     openDock(dock);
     setChatAreaVisible(false);
     sessionPanel.classList.remove("hidden");
+    syncMouseIgnore();
+    fitPetWindow();
   };
   const showChatPanel = (): void => {
     state.panelOpen = true;
@@ -524,6 +620,8 @@ async function bootstrap() {
     openDock(dock);
     sessionPanel.classList.add("hidden");
     setChatAreaVisible(true);
+    syncMouseIgnore();
+    fitPetWindow();
     window.setTimeout(() => input.focus(), 80);
   };
   const isDockHidden = (): boolean => dock.classList.contains("dock-hidden");
@@ -541,9 +639,42 @@ async function bootstrap() {
     }
     closePanel();
   };
-  const applyTopHideOffset = (): void => {
-    scene.style.transform = `translateY(${-topHideOffset}px)`;
+  // 窗口只包住立绘：高度始终等于立绘可见高度，聊天框打开时只加宽，不加高。
+  let lastFit = { width: 0, height: 0 };
+  let fitFrame = 0;
+  let petCropTop = 0;
+  const fitPetWindow = (): void => {
+    if (fitFrame) {
+      return;
+    }
+    fitFrame = window.requestAnimationFrame(() => {
+      fitFrame = 0;
+      const gap = parseFloat(window.getComputedStyle(scene).columnGap) || 0;
+      const dockShown = !dock.classList.contains("dock-hidden");
+      const width = Math.ceil(
+        dockShown ? petAnchor.offsetWidth + gap + dock.offsetWidth : petAnchor.offsetWidth
+      );
+      // 画布顶部留白由窗口裁掉，立绘可见高度 = 画布高度 - 顶部空白。
+      const petVisibleHeight = Math.max(48, petAnchor.offsetHeight - petCropTop);
+      const height = Math.ceil(petVisibleHeight);
+      if (width === lastFit.width && height === lastFit.height) {
+        return;
+      }
+      lastFit = { width, height };
+      void hoshi.fitPetWindow(width, height, petVisibleHeight);
+    });
   };
+  const fitObserver = new ResizeObserver(() => fitPetWindow());
+  fitObserver.observe(petAnchor);
+  fitObserver.observe(dock);
+  window.addEventListener("hoshi:pet-crop-top", (event) => {
+    const next = (event as CustomEvent<number>).detail;
+    if (typeof next !== "number" || next === petCropTop) {
+      return;
+    }
+    petCropTop = next;
+    fitPetWindow();
+  });
   const scheduleFadeAll = (onFadeStart?: () => void): void => {
     clearFadeTimer();
     const currentGeneration = fadeGeneration;
@@ -580,10 +711,19 @@ async function bootstrap() {
     return petAvatarRegionHit(clientX - rect.left, clientY - rect.top);
   };
 
+  const panelNeedsPointer = (): boolean =>
+    !dock.classList.contains("dock-hidden") || !fanMenu.classList.contains("fan-hidden");
+
   const updateMouseIgnoreByTarget = (
     target: EventTarget | null,
     point?: { x: number; y: number }
   ): void => {
+    // 面板打开期间窗口必须一直接收鼠标事件：从 Finder 拖入文件时，dragenter 只在
+    // 窗口已经接收事件时才会派发，而拖拽过程中不会产生可用来解锁的 mousemove。
+    if (panelNeedsPointer()) {
+      setIgnoreMouse(false);
+      return;
+    }
     if (activePointerId !== null) {
       setIgnoreMouse(false);
       return;
@@ -610,6 +750,17 @@ async function bootstrap() {
     }
     setIgnoreMouse(true);
   };
+  const applyReadonlyState = (): void => {
+    const ro = sessionsState.readonly;
+    input.disabled = ro;
+    sendBtn.disabled = ro;
+    pttBtn.disabled = ro;
+    liveBtn.disabled = ro;
+    petAttachBtn.disabled = ro;
+    newSessionBtn.disabled = ro;
+    input.placeholder = ro ? "只读会话，切回当前角色才能发言" : `和${config.charName}说点什么…`;
+  };
+
   const openSession = async (sessionId: string): Promise<void> => {
     dropPetGlance();
     await voice.stopLive();
@@ -621,13 +772,15 @@ async function bootstrap() {
     paintPetAttach();
     try {
       const detail = await hoshi.listSessionMessages(sessionId);
+      sessionsState.readonly = sessionsState.scope === "all" || detail.readonly === true;
+      applyReadonlyState();
       const lastAssistant = detail.messages
         .filter((msg) => msg.role === "assistant")
         .slice(-3);
       for (const message of lastAssistant) {
         appendStaticBubble(replies, stripVisibleEmotionMarks(message.content));
       }
-      status.textContent = "就绪";
+      status.textContent = sessionsState.readonly ? "只读会话" : "就绪";
       showChatPanel();
     } catch {
       status.textContent = "错误: 会话读取失败";
@@ -645,6 +798,10 @@ async function bootstrap() {
           },
           onDelete: () => {
             void (async () => {
+              if (sessionsState.readonly) {
+                status.textContent = "只读会话不能删除";
+                return;
+              }
               if (!confirmDeleteSession()) {
                 return;
               }
@@ -677,13 +834,21 @@ async function bootstrap() {
     }
   };
   const refreshSessions = async (): Promise<void> => {
-    sessionsState.items = await hoshi.listSessions();
+    sessionsState.items = await hoshi.listSessions("chat", sessionsState.scope);
     if (!sessionsState.activeId && sessionsState.items.length > 0) {
       sessionsState.activeId = sessionsState.items[0].id;
+    }
+    if (sessionsState.activeId && !sessionsState.items.some((item) => item.id === sessionsState.activeId)) {
+      sessionsState.activeId = sessionsState.items[0]?.id ?? "";
+      sessionsState.readonly = false;
+      applyReadonlyState();
     }
     renderSessions();
   };
   const ensureSession = async (): Promise<string> => {
+    if (sessionsState.readonly) {
+      return "";
+    }
     if (sessionsState.activeId) {
       return sessionsState.activeId;
     }
@@ -692,6 +857,25 @@ async function bootstrap() {
     await refreshSessions();
     return created.id;
   };
+
+  sessionScopeRow.addEventListener("click", (event) => {
+    const target = event.target as HTMLElement;
+    const scope = target.dataset.sessionScope;
+    if (scope !== "character" && scope !== "all") {
+      return;
+    }
+    sessionsState.scope = scope;
+    sessionsState.activeId = "";
+    sessionsState.readonly = scope === "all";
+    applyReadonlyState();
+    sessionScopeRow.querySelectorAll("button").forEach((button) => {
+      button.classList.toggle("active", (button as HTMLElement).dataset.sessionScope === scope);
+    });
+    // 切换范围只刷新列表，不替用户点开会话。
+    void refreshSessions().catch(() => {
+      status.textContent = "错误: 会话列表读取失败";
+    });
+  });
 
   document.addEventListener("pointerdown", (event) => {
     if (!state.panelOpen) {
@@ -738,7 +922,16 @@ async function bootstrap() {
   hoshi.onSettingsUpdated(() => {
     spriteCache.clear();
     stageReloadAppearance();
-    void refreshAvatar().then(() => setPetEmotion(hoshi, pet, config.defaultEmotion, spriteCache));
+    void (async () => {
+      try {
+        config = await hoshi.getConfig();
+        input.placeholder = `和${config.charName}说点什么…`;
+      } catch {
+        // 配置取不到就沿用旧值
+      }
+      await refreshAvatar();
+      await setPetEmotion(hoshi, pet, config.defaultEmotion, spriteCache);
+    })();
   });
 
   hoshi.onLive2dPreset?.((kind, name) => {
@@ -746,12 +939,18 @@ async function bootstrap() {
   });
 
   newSessionBtn.addEventListener("click", async () => {
+    if (sessionsState.readonly || sessionsState.scope !== "character") {
+      status.textContent = "只读模式，切回当前角色才能新建";
+      return;
+    }
     try {
       await voice.stopLive();
       const created = await hoshi.createSession("新会话");
       dropPetGlance();
       sessionsState.activeId = created.id;
       await refreshSessions();
+      sessionsState.readonly = false;
+      applyReadonlyState();
       replies.innerHTML = "";
       status.textContent = "就绪";
       resetPanelIdleCloseTimer();
@@ -763,6 +962,12 @@ async function bootstrap() {
   document.addEventListener("mousemove", (event) => {
     lastMouseX = event.clientX;
     lastMouseY = event.clientY;
+    // 按住左键拖东西经过窗口时先解锁：文件拖拽没有单独的 dragenter 通知，
+    // 窗口此时若还在穿透就永远进不来。
+    if ((event.buttons & 1) !== 0) {
+      setIgnoreMouse(false);
+      return;
+    }
     updateMouseIgnoreByTarget(event.target, { x: event.clientX, y: event.clientY });
   });
   document.addEventListener("mouseout", (event) => {
@@ -771,7 +976,7 @@ async function bootstrap() {
     }
     lastMouseX = -1;
     lastMouseY = -1;
-    setIgnoreMouse(true);
+    setIgnoreMouse(!panelNeedsPointer());
   });
   hoshi.onPetMouseReset(() => {
     syncMouseIgnore();
@@ -846,6 +1051,34 @@ async function bootstrap() {
     dragMoved = false;
   };
 
+  // 一次只发一个移动请求，被边界挡住的增量直接丢弃，贴边后反向拖动才不粘滞。
+  let movePendingX = 0;
+  let movePendingY = 0;
+  let moveSending = false;
+  const flushWindowMove = async (): Promise<void> => {
+    if (moveSending) {
+      return;
+    }
+    moveSending = true;
+    while (movePendingX !== 0 || movePendingY !== 0) {
+      const dx = movePendingX;
+      const dy = movePendingY;
+      movePendingX = 0;
+      movePendingY = 0;
+      try {
+        await hoshi.moveWindowBy(dx, dy);
+      } catch {
+        // 窗口已关闭
+      }
+    }
+    moveSending = false;
+  };
+  const queueWindowMove = (dx: number, dy: number): void => {
+    movePendingX += dx;
+    movePendingY += dy;
+    void flushWindowMove();
+  };
+
   petAnchor.addEventListener("pointermove", (event) => {
     if (activePointerId !== event.pointerId) {
       return;
@@ -858,25 +1091,7 @@ async function bootstrap() {
     const dx = event.screenX - lastPointerX;
     const dy = event.screenY - lastPointerY;
     if (Math.abs(dx) > 0 || Math.abs(dy) > 0) {
-      let effectiveDy = dy;
-
-      if (dy < 0 && event.screenY <= TOP_HIDE_TRIGGER_Y) {
-        const grow = Math.min(TOP_HIDE_MAX - topHideOffset, -dy);
-        if (grow > 0) {
-          topHideOffset += grow;
-          applyTopHideOffset();
-          effectiveDy += grow;
-        }
-      } else if (dy > 0 && topHideOffset > 0) {
-        const shrink = Math.min(topHideOffset, dy);
-        topHideOffset -= shrink;
-        applyTopHideOffset();
-        effectiveDy -= shrink;
-      }
-
-      if (dx !== 0 || effectiveDy !== 0) {
-        void hoshi.moveWindowBy(dx, effectiveDy);
-      }
+      queueWindowMove(dx, dy);
       if (
         Math.abs(event.screenX - startPointerX) > 4 ||
         Math.abs(event.screenY - startPointerY) > 4
@@ -936,6 +1151,7 @@ async function bootstrap() {
     if (voice.isLive()) {
       await voice.stopLive();
     }
+    await wake.stop();
     dropPetGlance();
     pttPointerId = pointerId;
     pttBtn.setPointerCapture(pointerId);
@@ -970,7 +1186,7 @@ async function bootstrap() {
   };
 
   const finishPtt = async (): Promise<void> => {
-    if (pttPointerId === null && !pttBtn.classList.contains("is-recording")) {
+    if (pttPointerId === null && !pttBtn.classList.contains("is-recording") && !voice.pttActive()) {
       return;
     }
     clearPttTimer();
@@ -987,9 +1203,14 @@ async function bootstrap() {
       }
     }
     await voice.finishPtt();
+    maybeStartWake();
   };
 
-  const startLive = async (): Promise<void> => {
+  const startLive = async (hint?: { keyword: string; preRoll: Float32Array[] }): Promise<void> => {
+    if (sessionsState.readonly) {
+      status.textContent = "只读会话，切回当前角色才能语音";
+      return;
+    }
     if (voice.isLive()) {
       await voice.stopLive();
       return;
@@ -999,10 +1220,11 @@ async function bootstrap() {
     if (pttPointerId !== null) {
       await finishPtt();
     }
+    await wake.stop();
     dropPetGlance();
     showChatPanel();
     clearPanelIdleCloseTimer();
-    await voice.startLive();
+    await voice.startLive(hint);
   };
 
   pttBtn.addEventListener("pointerdown", (event) => {
@@ -1063,7 +1285,7 @@ async function bootstrap() {
   fanMenu.setAttribute("aria-hidden", "true");
   sessionPanel.classList.add("hidden");
   setChatAreaVisible(true);
-  applyTopHideOffset();
+  fitPetWindow();
   setIgnoreMouse(true);
   try {
     await refreshSessions();
@@ -1097,21 +1319,28 @@ async function bootstrap() {
   };
 
   const addPetFiles = async (files: FileList | File[]): Promise<void> => {
+    if (sessionsState.readonly) {
+      status.textContent = "只读会话，切回当前角色才能添加图片";
+      return;
+    }
     let rejected = "";
+    const note = (message: string): void => {
+      rejected = rejected && rejected !== message ? `${rejected}；${message}` : message;
+    };
     for (const file of Array.from(files)) {
       if (pendingImages.length >= 4) {
-        rejected = "最多 4 张图片";
+        note("最多 4 张图片");
         break;
       }
       let read: { mime: string; data: string; preview: string } | { error: string };
       try {
         read = await readPetImage(file);
       } catch {
-        rejected = "读图失败";
+        note("读图失败");
         continue;
       }
       if ("error" in read) {
-        rejected = read.error;
+        note(read.error);
         continue;
       }
       pendingImages.push(read);
@@ -1129,6 +1358,10 @@ async function bootstrap() {
     focusInput: boolean
   ): Promise<void> => {
     const trimmed = message.trim();
+    if (sessionsState.readonly) {
+      status.textContent = "只读会话，切回当前角色才能发言";
+      return;
+    }
     if (!trimmed && images.length === 0) {
       return;
     }
@@ -1146,6 +1379,7 @@ async function bootstrap() {
       openDock(dock);
       sessionPanel.classList.add("hidden");
       setChatAreaVisible(true);
+      fitPetWindow();
     }
     clearFadeTimer();
     clearPanelIdleCloseTimer();
@@ -1158,6 +1392,7 @@ async function bootstrap() {
     try {
       const sessionId = await ensureSession();
       await captureScreenForTurn(sessionId, trimmed);
+      let sourcesShown = false;
       await hoshi.chat({ message: trimmed, sessionId, images }, (event: AgentEvent) => {
         consumeEvent(event, {
           onSentence: ({ text, emotion }) => {
@@ -1166,7 +1401,15 @@ async function bootstrap() {
           onEmotion: (emotion) => {
             void setPetEmotion(hoshi, pet, emotion, spriteCache);
           },
-          onDone: () => {
+          onCitation: (citations) => {
+            const sources = formatCitationSources(citations);
+            if (sources && !sourcesShown) {
+              sourcesShown = true;
+              appendStaticBubble(replies, sources);
+            }
+          },
+          onDone: (data) => {
+            voice.setCompanionEmotion(emotionFromEmotionLabel(data.emotionAssessment?.companion?.label));
             voice.endTurn();
             void refreshSessions();
           },
@@ -1182,8 +1425,8 @@ async function bootstrap() {
       status.textContent = `错误: ${msg}`;
       voice.failTurn();
     } finally {
-      sendBtn.disabled = false;
-      pttBtn.disabled = false;
+      sendBtn.disabled = sessionsState.readonly;
+      pttBtn.disabled = sessionsState.readonly;
     }
   };
 
@@ -1232,12 +1475,44 @@ async function bootstrap() {
     }
   });
   let fileDragDepth = 0;
-  const draggingFiles = (event: DragEvent): boolean =>
-    Boolean(event.dataTransfer?.types.includes("Files"));
+  // macOS 从 Finder 拖文件时 types 稳定含 Files，但从部分应用/截图工具拖来的可能只有
+  // uri-list，drop 时要能用 files 兜底。
+  const draggingFiles = (event: DragEvent): boolean => {
+    const data = event.dataTransfer;
+    if (!data) {
+      return false;
+    }
+    return data.types.includes("Files") || (data.files?.length ?? 0) > 0;
+  };
   const clearFileDrag = (): void => {
     fileDragDepth = 0;
     dock.classList.remove("is-file-drop");
+    syncMouseIgnore();
   };
+  // 拖进透明区域时窗口默认不收鼠标事件，这里兜住默认行为，别让文件替换掉整个桌宠页。
+  window.addEventListener("dragover", (event) => {
+    if (draggingFiles(event)) {
+      event.preventDefault();
+    }
+  });
+  window.addEventListener("drop", (event) => {
+    if (!draggingFiles(event)) {
+      return;
+    }
+    event.preventDefault();
+    const files = event.dataTransfer?.files;
+    const inDock = dock.contains(event.target as Node);
+    clearFileDrag();
+    if (inDock || !files || files.length === 0) {
+      return;
+    }
+    // 面板打开时窗口整体都能接收拖放，落在面板外的透明区也按上传处理。
+    if (!isChatVisible()) {
+      status.textContent = "打开对话再拖入图片";
+      return;
+    }
+    void addPetFiles(files);
+  });
   dock.addEventListener("dragenter", (event) => {
     if (!isChatVisible() || !draggingFiles(event)) {
       return;
@@ -1257,25 +1532,31 @@ async function bootstrap() {
     }
     dock.classList.add("is-file-drop");
   });
-  dock.addEventListener("dragleave", (event) => {
-    if (!draggingFiles(event)) {
-      return;
-    }
+  dock.addEventListener("dragleave", () => {
+    // macOS 的 dragleave 里 dataTransfer.types 常为空，不能用来判断，只按进出层数收尾。
     fileDragDepth = Math.max(0, fileDragDepth - 1);
     if (fileDragDepth === 0) {
       dock.classList.remove("is-file-drop");
+      syncMouseIgnore();
     }
   });
   dock.addEventListener("drop", (event) => {
     const files = event.dataTransfer?.files;
     clearFileDrag();
-    if (!isChatVisible() || !files || files.length === 0) {
+    if (!files || files.length === 0) {
       return;
     }
     event.preventDefault();
+    if (!isChatVisible()) {
+      status.textContent = "打开对话再拖入图片";
+      return;
+    }
     void addPetFiles(files);
   });
   window.addEventListener("dragend", () => {
+    clearFileDrag();
+  });
+  window.addEventListener("blur", () => {
     clearFileDrag();
   });
 
@@ -1336,6 +1617,7 @@ async function bootstrap() {
     openDock(dock);
     sessionPanel.classList.add("hidden");
     setChatAreaVisible(true);
+    fitPetWindow();
     clearFadeTimer();
     clearPanelIdleCloseTimer();
   }
@@ -1371,10 +1653,11 @@ async function bootstrap() {
           onEmotion: (emotion) => {
             void setPetEmotion(hoshi, pet, emotion, spriteCache);
           },
-          onDone: () => {
+          onDone: (data) => {
             if (!began) {
               return;
             }
+            voice.setCompanionEmotion(emotionFromEmotionLabel(data.emotionAssessment?.companion?.label));
             voice.endTurn();
             void refreshSessions();
           },
@@ -1424,17 +1707,10 @@ async function bootstrap() {
       const sessionId = await ensureSession();
       const limits = await hoshi.petScreenLimits();
       petLimits = limits;
-      const pictureSame =
-        shot.ok && screenMemory.hash !== ""
-          ? await hoshi.petScreenUnchanged(screenMemory.hash, shot.hash)
-          : false;
       const plan = planPetScreenTick({
         enabled: screenEnabled,
         shot,
         sessionId,
-        lastSessionId: screenMemory.sessionId,
-        lastHash: screenMemory.hash,
-        unchanged: () => pictureSame,
         now: Date.now(),
         lastSpokenAt: screenSpokenAt,
         cooldownMs: limits.cooldownMs,
@@ -1513,6 +1789,9 @@ async function bootstrap() {
     screenEnabled = false;
     stopScreenLoop();
     dropPetGlance();
+    if (status.textContent === "正在看着桌面") {
+      status.textContent = "就绪";
+    }
   }
 
   try {
@@ -1520,6 +1799,8 @@ async function bootstrap() {
   } catch {
     syncPetScreen(false);
   }
+
+  maybeStartWake();
 
   input.addEventListener("input", () => {
     resetPanelIdleCloseTimer();

@@ -10,6 +10,7 @@ export type ScheduleEvent = {
   time?: string;
   note?: string;
   remind?: string;
+  done?: boolean;
 };
 
 export type DueReminder = {
@@ -50,6 +51,7 @@ export function parseTime(raw: string | undefined): { h: number; min: number } |
 }
 
 export function nextFireAt(event: ScheduleEvent): number | null {
+  if (event.done === true) return null;
   if (event.remind !== "0" && event.remind !== "15") return null;
   const day = parseYmd(event.date);
   if (!day) return null;
@@ -81,7 +83,7 @@ export function parseScheduleEvents(raw: string | null): ScheduleEvent[] {
           ? String(rec.time)
           : "";
         const note = rec.note ? String(rec.note).trim().slice(0, 400) : "";
-        return { id, title, date, time, remind, note };
+        return { id, title, date, time, remind, note, ...(rec.done === true ? { done: true } : {}) };
       })
       .filter((item): item is ScheduleEvent => Boolean(item));
   } catch {

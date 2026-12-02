@@ -1,5 +1,13 @@
 import type { IncomingMessage, ServerResponse } from "node:http";
-import type { AgentEvent, ChatRequestBody, ChatSettings, HoshiSettings, SessionKind } from "@hoshi/shared";
+import type {
+  ActiveCharacterInfo,
+  AgentEvent,
+  ChatRequestBody,
+  ChatSettings,
+  HoshiSettings,
+  SessionKind,
+  VoiceSettings
+} from "@hoshi/shared";
 import type { AgentRuntime } from "./runtime";
 import type { OpenAiCompatClient } from "./llm/openai";
 import type { PersonaConfig } from "./persona";
@@ -12,6 +20,7 @@ import type { CanvasToolHost } from "./canvas/tool";
 import type { WebToolHost } from "./web/tool";
 import type { PetScreenSlot } from "./petScreen/slot";
 import type { PluginRegistry } from "./plugins/registry";
+import type { VisionPort } from "./vision/types";
 import type { SessionContext } from "./sessionContext";
 import { BodyTooLargeError, readJson } from "./httpJson";
 
@@ -25,11 +34,15 @@ export interface AgentRouteCtx {
   webHost: WebToolHost;
   runtime: AgentRuntime;
   llm: OpenAiCompatClient;
-  persona: PersonaConfig;
+  vision: VisionPort;
+  /** 必须取当前角色，不能存启动时的快照。 */
+  getPersona: () => PersonaConfig;
+  getActiveCharacter: () => ActiveCharacterInfo;
   petSlot: PetScreenSlot;
   plugins: PluginRegistry;
   getSettings: () => HoshiSettings;
   getChatSettings: () => ChatSettings;
+  getVoiceSettings: () => VoiceSettings;
   turnWithInterval: (
     sessionId: string,
     message: string,

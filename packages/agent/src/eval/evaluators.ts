@@ -3,6 +3,7 @@ import type { MemoryItem } from "@hoshi/shared";
 import type { EmbeddingProvider } from "../knowledge/embedding";
 import { loadVecExtension } from "../knowledge/schema";
 import { selectMemoriesForInject } from "../memory/inject";
+import { defaultImportance } from "../memory/score";
 import { resetMemoryVectorTable, searchMemoryVectors, upsertMemoryVector } from "../memory/vec";
 import { classifyDeskTurn, knowledgeRoute } from "../retrieval/plan";
 import { migrateDb } from "../storage/db";
@@ -61,7 +62,9 @@ function toItems(seeds: InjectCase["memories"]): MemoryItem[] {
     sourceSessionId: null,
     createdAt: "2026-01-01T00:00:00.000Z",
     updatedAt: "2026-01-01T00:00:00.000Z",
-    ackedAt: null
+    ackedAt: null,
+    importance: defaultImportance(seed.kind),
+    scope: "character" as const
   }));
 }
 

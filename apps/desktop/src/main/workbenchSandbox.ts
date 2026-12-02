@@ -902,7 +902,7 @@ export async function publishSandboxPlugin(input: {
   mcpPath: string;
   dirName: string;
   settings: HoshiSettings;
-}): Promise<{ id: string; kind: "native" | "mcp"; howToUse?: string }> {
+}): Promise<{ id: string; kind: "native" | "mcp"; enabled: string[]; howToUse?: string }> {
   if (!/^[A-Za-z0-9_-]+$/.test(input.dirName) || isReservedPluginId(input.dirName)) {
     throw new Error("插件 id 无效");
   }
@@ -999,13 +999,19 @@ export async function publishSandboxPlugin(input: {
   const enabled = input.settings.plugins.enabled.includes(manifest.id)
     ? input.settings.plugins.enabled
     : [...input.settings.plugins.enabled, manifest.id];
-  input.settings.plugins.enabled =
+  const finalEnabled =
     frozen === "theme" ? exclusiveThemeEnabled(input.pluginsDir, [...enabled, manifest.id]) : enabled;
+  input.settings.plugins.enabled = finalEnabled;
   const toolDesc =
     isRecord(rawManifest) && isRecord(rawManifest.tool) && typeof rawManifest.tool.description === "string"
       ? rawManifest.tool.description.trim()
       : "";
-  return { id: manifest.id, kind: "native" as const, ...(toolDesc ? { howToUse: toolDesc } : {}) };
+  return {
+    id: manifest.id,
+    kind: "native" as const,
+    enabled: finalEnabled,
+    ...(toolDesc ? { howToUse: toolDesc } : {})
+  };
 }
 
 function removeMcpServer(mcpPath: string, name: string): void {

@@ -32,7 +32,7 @@ export async function handleChat(
     }
     const started = Date.now();
     try {
-      const voice = ctx.getSettings().voice;
+      const voice = ctx.getVoiceSettings();
       const text = await transcribeOnce({
         llm: ctx.llm,
         voice,
@@ -96,6 +96,7 @@ export async function handleChat(
       abortTurn();
     }
   });
+  let webAcquired = false;
   try {
     const sessionId = body.sessionId?.trim();
     if (!sessionId) {
@@ -105,6 +106,11 @@ export async function handleChat(
     const session = await ctx.repo.getSession(sessionId);
     if (!session) {
       writeSse(res, { event: "error", data: { message: "session not found" } });
+      return;
+    }
+    const character = ctx.getActiveCharacter();
+    if (session.characterId !== character.id) {
+      writeSse(res, { event: "error", data: { message: "这个会话属于其它角色，只读" } });
       return;
     }
 
@@ -123,12 +129,14 @@ export async function handleChat(
     }
     const hint = desk ? String(body.message ?? "") : "";
     ctx.canvasHost.setEnabled(desk, sessionId);
-    ctx.webHost.setEnabled(true);
+    // 引用计数：并发的另一个回合结束时不能把搜索一起关掉。
+    ctx.webHost.acquire();
+    webAcquired = true;
     ctx.canvasHost.setTurnHint(hint);
     const runTurn = async (): Promise<void> => {
       const images = sanitizeChatImages(body.images);
       const chatSettings = ctx.getChatSettings();
-      const { history, compactUsage, lookback } = await buildSessionContext(
+      const { history, compactUsage, lookback, messageIds } = await buildSessionContext(
         ctx.repo,
         sessionId,
         chatSettings,
@@ -136,7 +144,8 @@ export async function handleChat(
       );
       const turned = await ctx.turnWithInterval(sessionId, body.message ?? "", session.kind, {
         history,
-        lookback
+        lookback,
+        messageIds
       });
       let lookbackImages: Awaited<ReturnType<SessionRepo["readMessageImages"]>> = [];
       if (images.length === 0 && lookback) {
@@ -153,6 +162,17 @@ export async function handleChat(
         updateCanvasTurn({ hint: composed });
       }
       const settings = ctx.getSettings();
+      const screenNow = Date.now();
+      const turnScreen = desk
+        ? null
+        : freshPetScreen({
+            enabled: settings.screen.enabled,
+            kind: session.kind,
+            sessionId,
+            now: screenNow,
+            slot: ctx.petSlot,
+            ignoreTtl: Boolean(turned.intervalId)
+          });
       for await (const event of runSessionChat({
         repo: ctx.repo,
         memoryRepo: ctx.memoryRepo,
@@ -164,18 +184,11 @@ export async function handleChat(
         history: turned.history,
         compactUsage,
         signal: turnAbort.signal,
+        userTitle: character.userTitle,
+        charName: character.name,
         canvasPrompt: desk ? `${CANVAS_USAGE_PROMPT}\n${ctx.canvasHost.inventoryPrompt() ?? ""}` : undefined,
         images,
-        screen: desk
-          ? null
-          : freshPetScreen({
-              enabled: settings.screen.enabled,
-              kind: session.kind,
-              sessionId,
-              now: Date.now(),
-              slot: ctx.petSlot,
-              ignoreTtl: Boolean(turned.intervalId)
-            }),
+        screen: turnScreen,
         intervalId: turned.intervalId,
         lookback:
           images.length === 0 && !turned.intervalId && lookback && lookbackImages.length > 0
@@ -232,7 +245,9 @@ export async function handleChat(
     writeSse(res, { event: "error", data: { message } });
   } finally {
     ctx.canvasHost.setEnabled(false);
-    ctx.webHost.setEnabled(false);
+    if (webAcquired) {
+      ctx.webHost.release();
+    }
     res.end();
   }
 }

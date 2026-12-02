@@ -2,7 +2,7 @@ import { mkdirSync } from "node:fs";
 import { dirname } from "node:path";
 import { DatabaseSync } from "node:sqlite";
 
-export const DB_SCHEMA_VERSION = 8;
+export const DB_SCHEMA_VERSION = 11;
 
 let lastIsoMs = 0;
 
@@ -178,6 +178,31 @@ const SCHEMA_V8 = `
 ALTER TABLE messages ADD COLUMN interval_id TEXT;
 `;
 
+const SCHEMA_V9 = `
+ALTER TABLE memories ADD COLUMN importance REAL NOT NULL DEFAULT 0;
+`;
+
+const SCHEMA_V10 = `
+CREATE TABLE IF NOT EXISTS emotion_state (
+  session_id TEXT NOT NULL REFERENCES sessions(id) ON DELETE CASCADE,
+  subject TEXT NOT NULL CHECK (subject IN ('user','companion')),
+  label TEXT NOT NULL,
+  intensity REAL,
+  confidence REAL,
+  provenance TEXT,
+  observed_at TEXT NOT NULL,
+  PRIMARY KEY (session_id, subject)
+);
+`;
+
+const SCHEMA_V11 = `
+ALTER TABLE sessions ADD COLUMN character_id TEXT NOT NULL DEFAULT 'hoshina';
+ALTER TABLE memories ADD COLUMN scope TEXT NOT NULL DEFAULT 'character';
+ALTER TABLE memories ADD COLUMN character_id TEXT NOT NULL DEFAULT 'hoshina';
+CREATE INDEX IF NOT EXISTS idx_sessions_character ON sessions(character_id, kind, updated_at DESC);
+CREATE INDEX IF NOT EXISTS idx_memories_scope ON memories(scope, character_id, status);
+`;
+
 const MIGRATIONS: Array<string | ((db: DatabaseSync) => void)> = [
   SCHEMA_V1,
   SCHEMA_V2,
@@ -186,7 +211,10 @@ const MIGRATIONS: Array<string | ((db: DatabaseSync) => void)> = [
   migrateCanvasV5,
   SCHEMA_V6,
   SCHEMA_V7,
-  SCHEMA_V8
+  SCHEMA_V8,
+  SCHEMA_V9,
+  SCHEMA_V10,
+  SCHEMA_V11
 ];
 
 export function openDatabase(dbPath: string, opts?: { allowExtension?: boolean }): DatabaseSync {

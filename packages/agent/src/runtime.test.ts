@@ -85,7 +85,9 @@ function createPersona(): PersonaConfig {
     defaultEmotion: "normal",
     thinkingEmotion: "expect",
     emotions: [...EMOTIONS],
-    sprites
+    sprites,
+    userTitle: "老师",
+    charName: "星奈"
   };
 }
 
@@ -2135,5 +2137,116 @@ describe("AgentRuntime", () => {
     expect(events.some((item) => item.event === "sentence" && String((item.data as { text?: string }).text).includes("已经写好"))).toBe(
       true
     );
+  });
+
+  it("末尾情绪判断被剥离并带进 done", async () => {
+    const llm = new FakeLlm([
+      "我今天有点难过。⟦sad⟧\n#emotion_state#{\"user\":{\"label\":\"sad\",\"intensity\":0.7,\"provenance\":\"user_explicit\"},\"companion\":{\"label\":\"neutral\"}}"
+    ]);
+    const runtime = new AgentRuntime({ persona: createPersona(), llm: llm as never });
+    const events = [];
+    for await (const event of runtime.chat({ message: "我今天有点难过", history: [] })) {
+      events.push(event);
+    }
+    const sentences = events.filter((item) => item.event === "sentence");
+    expect(sentences).toHaveLength(1);
+    expect((sentences[0].data as { text: string }).text).toBe("我今天有点难过。");
+    const done = events[events.length - 1];
+    expect(done.event).toBe("done");
+    expect((done.data as { emotionAssessment?: { user?: { label?: string } } }).emotionAssessment?.user?.label).toBe(
+      "sad"
+    );
+    expect(JSON.stringify(events)).not.toContain("#emotion_state#");
+  });
+
+  it("上一轮情绪作为 system 背景注入", async () => {
+    const llm = new FakeLlm(["我在。⟦normal⟧"]);
+    const runtime = new AgentRuntime({ persona: createPersona(), llm: llm as never });
+    for await (const _event of runtime.chat(
+      { message: "在吗", history: [] },
+      {
+        emotionState: {
+          user: { subject: "user", label: "sad", intensity: 0.7, confidence: null, provenance: "user_explicit" },
+          companion: null
+        }
+      }
+    )) {
+      // drain
+    }
+    const systems = (llm.lastStreamMessages as Array<{ role: string; content: string }>).filter(
+      (item) => item.role === "system"
+    );
+    expect(systems.some((item) => item.content.includes("上一轮情绪背景") && item.content.includes("老师 难过"))).toBe(
+      true
+    );
+    expect(systems.some((item) => item.content.includes("#emotion_state#"))).toBe(true);
+  });
+
+  it("识图关闭且对话模型不吃图时只回 error，不发请求", async () => {
+    const llm = new FakeLlm(["不该被用到。"]);
+    const runtime = new AgentRuntime({
+      persona: createPersona(),
+      llm: { ...llm, snapshot: () => ({ model: "deepseek-chat" }) } as never,
+      vision: { available: () => false } as never
+    });
+    const events = [];
+    for await (const event of runtime.chat({
+      message: "",
+      history: [],
+      images: [{ mime: "image/png", data: "AAAA" }]
+    })) {
+      events.push(event);
+    }
+    expect(events).toEqual([
+      { event: "error", data: { message: expect.stringContaining("识图") } }
+    ]);
+    expect(llm.completeChatCalls).toBe(0);
+    expect(llm.lastStreamMessages).toBeNull();
+  });
+
+  it("工作台不使用人设输出层", async () => {
+    const rewrites: string[] = [];
+    const runtime = new AgentRuntime({
+      persona: createPersona(),
+      llm: new FakeLlm(["已经写好了。"]) as never,
+      expression: {
+        available: () => true,
+        rewrite: async (text: string) => {
+          rewrites.push(text);
+          return text;
+        }
+      }
+    });
+    for await (const _event of runtime.chat({
+      message: "记一下这句话",
+      history: [],
+      workspace: "desk"
+    })) {
+      // drain
+    }
+    expect(rewrites).toEqual([]);
+  });
+
+  it("桌宠开启人设输出层时用改写结果出句", async () => {
+    const rewrites: string[] = [];
+    const runtime = new AgentRuntime({
+      persona: createPersona(),
+      llm: new FakeLlm(["今天有点冷。"]) as never,
+      expression: {
+        available: () => true,
+        rewrite: async (text: string) => {
+          rewrites.push(text);
+          return text.replace("有点", "有些");
+        }
+      }
+    });
+    const sentences: string[] = [];
+    for await (const event of runtime.chat({ message: "冷吗", history: [] })) {
+      if (event.event === "sentence") {
+        sentences.push((event.data as { text: string }).text);
+      }
+    }
+    expect(rewrites).toEqual(["今天有点冷。"]);
+    expect(sentences).toEqual(["今天有些冷。"]);
   });
 });

@@ -10,6 +10,10 @@ export async function handleCanvas(
   method: string,
   url: URL
 ): Promise<boolean> {
+  const ownsWritableSession = async (sessionId: string): Promise<boolean> => {
+    const session = await ctx.repo.getSession(sessionId);
+    return Boolean(session && session.characterId === ctx.getActiveCharacter().id);
+  };
   const snapshotMatch = url.pathname.match(/^\/v1\/sessions\/([0-9a-fA-F-]+)\/canvas-snapshots$/);
   if (method === "GET" && snapshotMatch) {
     const sessionId = snapshotMatch[1];
@@ -54,6 +58,10 @@ export async function handleCanvas(
       writeJson(res, 404, { error: "session_not_found" });
       return true;
     }
+    if (!(await ownsWritableSession(sessionId))) {
+      writeJson(res, 403, { error: "session_readonly" });
+      return true;
+    }
     const items = ctx.canvasRepo.restoreFromSnapshot(sessionId, turnId);
     if (!items) {
       writeJson(res, 404, { error: "snapshot_not_found" });
@@ -78,6 +86,10 @@ export async function handleCanvas(
       writeJson(res, 404, { error: "session_not_found" });
       return true;
     }
+    if (!(await ownsWritableSession(sessionId))) {
+      writeJson(res, 403, { error: "session_readonly" });
+      return true;
+    }
     writeJson(res, 200, { items: ctx.canvasRepo.reorder(sessionId, ids) });
     return true;
   }
@@ -89,6 +101,14 @@ export async function handleCanvas(
       return true;
     }
     const sessionId = url.searchParams.get("sessionId")?.trim() || undefined;
+    if (!sessionId) {
+      writeJson(res, 400, { error: "session_id_required" });
+      return true;
+    }
+    if (!(await ownsWritableSession(sessionId))) {
+      writeJson(res, 403, { error: "session_readonly" });
+      return true;
+    }
     const item = ctx.canvasRepo.patchLayout(canvasItemId, patchBody, sessionId);
     if (!item) {
       writeJson(res, 404, { error: "canvas_not_found" });
@@ -99,6 +119,14 @@ export async function handleCanvas(
   }
   if (canvasItemId && method === "DELETE") {
     const sessionId = url.searchParams.get("sessionId")?.trim() || undefined;
+    if (!sessionId) {
+      writeJson(res, 400, { error: "session_id_required" });
+      return true;
+    }
+    if (!(await ownsWritableSession(sessionId))) {
+      writeJson(res, 403, { error: "session_readonly" });
+      return true;
+    }
     const ok = ctx.canvasRepo.remove(canvasItemId, sessionId);
     if (!ok) {
       writeJson(res, 404, { error: "canvas_not_found" });

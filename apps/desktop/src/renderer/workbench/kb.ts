@@ -273,7 +273,22 @@ async function viewKbChunks(doc: KbDocument): Promise<void> {
     edit.type = "button";
     edit.className = "kb-ghost";
     edit.textContent = "编辑";
-    sub.appendChild(edit);
+    const remember = document.createElement("button");
+    remember.type = "button";
+    remember.className = "kb-ghost";
+    remember.textContent = "摘录到记忆";
+    remember.title = "把这段写入长期记忆";
+    remember.addEventListener("click", () => {
+      void (async () => {
+        try {
+          await wb.rememberKbChunk(chunk.id);
+          showNote("已摘录到长期记忆");
+        } catch (error) {
+          showNote(error instanceof Error ? error.message : "摘录失败");
+        }
+      })();
+    });
+    sub.append(edit, remember);
     const text = document.createElement("div");
     text.className = "kb-hit-text";
     text.textContent = chunk.text;
@@ -480,6 +495,22 @@ export async function runKbSearch(): Promise<void> {
       const head = document.createElement("div");
       head.className = "kb-hit-head";
       head.textContent = `《${hit.documentTitle}》 相似度 ${hit.score.toFixed(3)}`;
+      const remember = document.createElement("button");
+      remember.type = "button";
+      remember.className = "kb-ghost";
+      remember.textContent = "摘录到记忆";
+      remember.title = "把这段写入长期记忆";
+      remember.addEventListener("click", () => {
+        void (async () => {
+          try {
+            await wb.rememberKbChunk(hit.chunkId);
+            showNote("已摘录到长期记忆");
+          } catch (error) {
+            showNote(error instanceof Error ? error.message : "摘录失败");
+          }
+        })();
+      });
+      head.appendChild(remember);
       const text = document.createElement("div");
       text.className = "kb-hit-text";
       text.textContent = hit.text;

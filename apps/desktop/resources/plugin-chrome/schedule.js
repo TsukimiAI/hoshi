@@ -253,13 +253,27 @@ function mountHoshiSchedule(root) {
     dayItems.forEach(function (item) {
       var row = document.createElement("button");
       row.type = "button";
-      row.className = "schedule-agenda-row";
+      row.className = "schedule-agenda-row" + (item.done ? " is-done" : "");
+      var check = document.createElement("span");
+      check.className = "schedule-agenda-check";
+      check.setAttribute("role", "checkbox");
+      check.setAttribute("aria-checked", item.done ? "true" : "false");
+      check.textContent = item.done ? "✓" : "○";
+      check.title = item.done ? "标记为未完成" : "标记为已完成";
+      check.addEventListener("click", function (ev) {
+        ev.preventDefault();
+        ev.stopPropagation();
+        item.done = !item.done;
+        persist();
+        paintAgenda();
+      });
       var when = document.createElement("span");
       when.className = "schedule-agenda-time";
       when.textContent = item.time || "全天";
       var title = document.createElement("span");
       title.className = "schedule-agenda-title";
       title.textContent = item.title || "未命名";
+      row.appendChild(check);
       row.appendChild(when);
       row.appendChild(title);
       row.addEventListener("click", function () {
@@ -302,7 +316,20 @@ function mountHoshiSchedule(root) {
     var remind = normalizeRemind(remindInput.value);
     var note = String(noteInput.value || "").trim();
     if (!title || !date || !parseYmd(date)) return;
-    var rec = { id: editingId || nid(), title: title, date: date, time: time, remind: remind, note: note };
+    var existing = editingId
+      ? events.filter(function (it) {
+          return it.id === editingId;
+        })[0]
+      : null;
+    var rec = {
+      id: editingId || nid(),
+      title: title,
+      date: date,
+      time: time,
+      remind: remind,
+      note: note,
+      done: Boolean(existing && existing.done)
+    };
     if (editingId) {
       events = events.map(function (item) {
         return item.id === editingId ? rec : item;
@@ -340,7 +367,15 @@ function mountHoshiSchedule(root) {
           var time = normalizeTime(item.time);
           var remind = normalizeRemind(item.remind);
           if (!title || !parseYmd(date)) return null;
-          return { id: id, title: title, date: date, time: time, remind: remind, note: note };
+          return {
+            id: id,
+            title: title,
+            date: date,
+            time: time,
+            remind: remind,
+            note: note,
+            done: item.done === true
+          };
         })
         .filter(Boolean);
       sortEvents();

@@ -1,8 +1,9 @@
-import type { MemoryItem, MemoryKind } from "@hoshi/shared";
-import { isDuplicateFact, sharesFactEntity, type MemoryOp } from "./extract";
+import type { MemoryItem, MemoryKind, MemoryScope } from "@hoshi/shared";
+import { isDuplicateFact, defaultScopeForKind, sharesFactEntity, type MemoryOp } from "./extract";
+import { defaultImportance } from "./score";
 
 export type MemoryWrite =
-  | { type: "insert"; text: string; kind: MemoryKind; topic: string }
+  | { type: "insert"; text: string; kind: MemoryKind; topic: string; scope: MemoryScope }
   | { type: "update"; id: string; text: string; topic: string }
   | { type: "supersede"; id: string };
 
@@ -113,15 +114,31 @@ export function planMemoryWrites(
   similar?: Map<string, MemorySimilarHit[]>
 ): MemoryWrite[] {
   const current = active.filter((item) => item.status === "active").map((item) => ({ ...item }));
-  const writes: MemoryWrite[] = [];
+  // null 表示这一条已被同批 retract 撤销，返回前过滤掉。
+  const writes: Array<MemoryWrite | null> = [];
 
   for (const op of ops) {
     const topic = resolvedTopic(op);
+    const scope = op.scope ?? defaultScopeForKind(op.kind);
     const neighbors = similar?.get(op.text);
+    const sameScope = (item: MemoryItem): boolean => (item.scope ?? "character") === scope;
     if (op.action === "retract") {
+      const scoped = current.filter(sameScope);
       const hit =
-        findById(current, op.id) ?? findNearDup(current, neighbors, op.kind) ?? findOverlap(current, op.text);
+        findById(scoped, op.id) ?? findNearDup(scoped, neighbors, op.kind) ?? findOverlap(scoped, op.text, op.kind);
       if (!hit) {
+        continue;
+      }
+      if (hit.id.startsWith("pending:")) {
+        // 同批新增还没落库：直接取消那条 insert。
+        const idx = Number(hit.id.slice("pending:".length));
+        if (Number.isInteger(idx) && idx >= 0) {
+          writes[idx] = null;
+        }
+        const pendingIdx = current.findIndex((item) => item.id === hit.id);
+        if (pendingIdx >= 0) {
+          current.splice(pendingIdx, 1);
+        }
         continue;
       }
       writes.push({ type: "supersede", id: hit.id });
@@ -137,9 +154,20 @@ export function planMemoryWrites(
       findNearDup(current, neighbors, op.kind) ??
       findOverlap(current, op.text, op.kind) ??
       findEntityTwin(current, op.text, op.kind, topic);
-    if (same) {
+    if (same && (same.scope ?? "character") === scope) {
       const nextTopic = topic || same.topic || inferTopic(same.text);
       if (same.text === op.text && (same.topic || inferTopic(same.text)) === nextTopic) {
+        continue;
+      }
+      if (same.id.startsWith("pending:")) {
+        // 同批新增的改口：改写那条 insert，别产出 pending 伪 id 让上层空转。
+        const idx = Number(same.id.slice("pending:".length));
+        const write = writes[idx];
+        if (Number.isInteger(idx) && write && write.type === "insert") {
+          writes[idx] = { ...write, text: op.text, topic: nextTopic };
+          same.text = op.text;
+          same.topic = nextTopic;
+        }
         continue;
       }
       writes.push({ type: "update", id: same.id, text: op.text, topic: nextTopic });
@@ -147,9 +175,11 @@ export function planMemoryWrites(
       same.topic = nextTopic;
       continue;
     }
-    writes.push({ type: "insert", text: op.text, kind: op.kind, topic });
+    // 跨层命中不 update：防止共享事实被锁进单角色，也防止角色约定泄漏到共享层。
+    const idx = writes.length;
+    writes.push({ type: "insert", text: op.text, kind: op.kind, topic, scope });
     current.push({
-      id: `pending:${writes.length}`,
+      id: `pending:${idx}`,
       text: op.text,
       kind: op.kind,
       topic,
@@ -157,8 +187,10 @@ export function planMemoryWrites(
       sourceSessionId: null,
       createdAt: "",
       updatedAt: "",
-      ackedAt: null
+      ackedAt: null,
+      importance: defaultImportance(op.kind),
+      scope
     });
   }
-  return writes;
+  return writes.filter((write): write is MemoryWrite => write !== null);
 }

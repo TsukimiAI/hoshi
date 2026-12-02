@@ -67,7 +67,7 @@ describe("resolveHoshiSettings", () => {
   });
 
   it("解析语音后端与热词", () => {
-    expect(resolveHoshiSettings(null).voice.hotwords).toBe("星奈,老师");
+    expect(resolveHoshiSettings(null).voice.hotwords).toBe("老师");
     expect(resolveHoshiSettings({ voice: { ttsBackend: "gpt-sovits" } }).voice.ttsBackend).toBe(
       "gpt-sovits"
     );
@@ -92,10 +92,96 @@ describe("resolveHoshiSettings", () => {
     ).toMatchObject({ ttsModel: "cosyvoice-v2", ttsVoice: "longxiaochun_v2" });
   });
 
+  it("唤醒设置兼容旧配置并夹非法值", () => {
+    expect(resolveHoshiSettings(null).wake).toEqual({
+      enabled: false,
+      defaultKeyword: "星奈",
+      sensitivity: "standard",
+      silenceMs: 1200
+    });
+    expect(resolveHoshiSettings({ model: { model: "x" } }).wake.defaultKeyword).toBe("星奈");
+    expect(resolveHoshiSettings({ wake: { enabled: true } }).wake.enabled).toBe(true);
+    expect(resolveHoshiSettings({ wake: { defaultKeyword: "hi" } }).wake.defaultKeyword).toBe("星奈");
+    expect(resolveHoshiSettings({ wake: { defaultKeyword: " 小星 " } }).wake.defaultKeyword).toBe("小星");
+    expect(resolveHoshiSettings({ wake: { keyword: " 小星 " } }).wake.defaultKeyword).toBe("小星");
+    expect(resolveHoshiSettings({ wake: { sensitivity: "loud" as never } }).wake.sensitivity).toBe(
+      "standard"
+    );
+    expect(resolveHoshiSettings({ wake: { sensitivity: "strict" } }).wake.sensitivity).toBe("strict");
+    expect(resolveHoshiSettings({ wake: { silenceMs: 10 } }).wake.silenceMs).toBe(1000);
+    expect(resolveHoshiSettings({ wake: { silenceMs: 99999 } }).wake.silenceMs).toBe(3000);
+    expect(resolveHoshiSettings({ wake: { silenceMs: 1700 } }).wake.silenceMs).toBe(1700);
+  });
+
   it("旧配置没有看着桌面时为关", () => {
     expect(resolveHoshiSettings(null).screen.enabled).toBe(false);
     expect(resolveHoshiSettings({ model: { model: "x" } }).screen.enabled).toBe(false);
     expect(resolveHoshiSettings({ screen: { enabled: true } }).screen.enabled).toBe(true);
+  });
+
+  it("识图配置独立保存，旧识图模型名迁移到新字段", () => {
+    expect(resolveHoshiSettings(null).vision).toEqual({
+      enabled: true,
+      baseUrl: "",
+      apiKey: "",
+      model: ""
+    });
+    expect(
+      resolveHoshiSettings({
+        vision: { baseUrl: " https://dashscope.aliyuncs.com/compatible-mode/v1 ", apiKey: " sk-vl ", model: " qwen3-vl-plus " }
+      }).vision
+    ).toEqual({
+      enabled: true,
+      baseUrl: "https://dashscope.aliyuncs.com/compatible-mode/v1",
+      apiKey: "sk-vl",
+      model: "qwen3-vl-plus"
+    });
+    expect(resolveHoshiSettings({ model: { visionModel: "qwen3-vl-plus" } }).vision.model).toBe(
+      "qwen3-vl-plus"
+    );
+    expect(resolveHoshiSettings({ screen: { visionModel: "qwen-vl-max" } }).vision.model).toBe(
+      "qwen-vl-max"
+    );
+    expect(
+      resolveHoshiSettings({
+        vision: { model: "new-vl" },
+        model: { visionModel: "old-vl" },
+        screen: { visionModel: "screen-vl" }
+      }).vision.model
+    ).toBe("new-vl");
+    expect(
+      resolveHoshiSettings({ model: { visionModel: "old-vl" }, screen: { visionModel: "screen-vl" } })
+        .vision.model
+    ).toBe("old-vl");
+    expect(resolveHoshiSettings(null).vision.baseUrl).toBe("");
+    expect(resolveHoshiSettings({ vision: {} }).vision.baseUrl).toBe("");
+  });
+
+  it("识图开关默认开，人设输出层默认关且字段为空", () => {
+    expect(resolveHoshiSettings(null).vision.enabled).toBe(true);
+    expect(resolveHoshiSettings({ vision: { enabled: false } }).vision.enabled).toBe(false);
+    expect(resolveHoshiSettings({ vision: { model: "qwen3-vl-plus" } }).vision.enabled).toBe(true);
+    expect(resolveHoshiSettings(null).expression).toEqual({
+      enabled: false,
+      baseUrl: "",
+      apiKey: "",
+      model: ""
+    });
+    expect(
+      resolveHoshiSettings({
+        expression: {
+          enabled: true,
+          baseUrl: " https://api.example.com/v1 ",
+          apiKey: " sk-rp ",
+          model: " my-rp-model "
+        }
+      }).expression
+    ).toEqual({
+      enabled: true,
+      baseUrl: "https://api.example.com/v1",
+      apiKey: "sk-rp",
+      model: "my-rp-model"
+    });
   });
 
   it("壁纸只保留开关", () => {

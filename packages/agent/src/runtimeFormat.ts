@@ -1,4 +1,4 @@
-import type { AgentEvent, ChatMessage, LlmUsage } from "@hoshi/shared";
+import type { AgentEvent, ChatMessage, EmotionAssessment, LlmUsage } from "@hoshi/shared";
 import type { LlmMessage } from "./llm/openai";
 import { humanizeSearchNotes } from "./web/notes";
 import { glossaryExpansions, isKnowledgeHitOnTopic, TERM_ALIASES } from "./knowledge/relevance";
@@ -90,7 +90,12 @@ export function timeoutSpeakFallback(webBody: string | null): string {
   return "回答超时，请再试一次。";
 }
 
-export function deskContextText(history: ChatMessage[] | undefined, message: string): string {
+export function deskContextText(
+  history: ChatMessage[] | undefined,
+  message: string,
+  userTitle = "老师",
+  charName = "星奈"
+): string {
   const lines: string[] = [];
   for (const item of history ?? []) {
     const text = item.content.replace(/\s+/g, " ").trim().slice(0, 1500);
@@ -104,9 +109,9 @@ export function deskContextText(history: ChatMessage[] | undefined, message: str
     if (item.role !== "user" && item.role !== "assistant") {
       continue;
     }
-    lines.push(`${item.role === "user" ? "老师" : "星奈"}：${text}`);
+    lines.push(`${item.role === "user" ? userTitle : charName}：${text}`);
   }
-  const current = `老师：${message.replace(/\s+/g, " ").trim()}`;
+  const current = `${userTitle}：${message.replace(/\s+/g, " ").trim()}`;
   if (lines.at(-1) !== current) {
     lines.push(current);
   }
@@ -138,10 +143,15 @@ export function knowledgeExcerptFits(context: string, excerpt: string): boolean 
   return TERM_ALIASES.some((item) => expansions.has(item.en) && excerpt.includes(item.zh));
 }
 
-export function doneEvent(usage?: LlmUsage): AgentEvent {
-  return usage
-    ? { event: "done", data: { ok: true, usage } }
-    : { event: "done", data: { ok: true } };
+export function doneEvent(usage?: LlmUsage, emotionAssessment?: EmotionAssessment): AgentEvent {
+  return {
+    event: "done",
+    data: {
+      ok: true,
+      ...(usage ? { usage } : {}),
+      ...(emotionAssessment ? { emotionAssessment } : {})
+    }
+  };
 }
 
 export async function withTimeout<T>(promise: Promise<T>, ms: number, label: string): Promise<T> {

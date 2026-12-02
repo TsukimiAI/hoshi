@@ -28,6 +28,10 @@
               <span>会话</span>
               <button id="new-session-btn" type="button">新建</button>
             </div>
+            <div id="session-scope-row">
+              <button type="button" data-session-scope="character" class="active">当前角色</button>
+              <button type="button" data-session-scope="all">全部（只读）</button>
+            </div>
             <div id="sessions-list"></div>
           </section>
           <div id="replies" aria-live="polite"></div>
@@ -61,9 +65,11 @@
     <script src="./voice/microphone.js"></script>
     <script src="./voice/audioOutput.js"></script>
     <script src="./voice/speech.js"></script>
+    <script src="./voice/vadGate.js"></script>
     <script src="./voice/client.js"></script>
     <script src="./panelAction.js"></script>
     <script src="./petScreenLoop.js"></script>
+    <script src="./wake.js"></script>
     <script src="./index.js"></script>
   </body>
 </html>

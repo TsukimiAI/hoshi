@@ -6,12 +6,13 @@ function createVtsDriver(): Live2dDriver {
         createBlink: typeof createBlink;
         resolveFocusIds: typeof resolveFocusIds;
       };
-      hoshiLive2dDriver: { framingTransform: typeof framingTransform };
+      hoshiLive2dDriver: { framingTransform: typeof framingTransform; pickDriverEmotion: typeof pickDriverEmotion };
     }
   );
   const motion = lib.hoshiLive2dMotion.createLive2dMotion();
   const blink = lib.hoshiLive2dMotion.createBlink();
   const framingOf = lib.hoshiLive2dDriver.framingTransform;
+  const pickEmotion = lib.hoshiLive2dDriver.pickDriverEmotion;
   let ctx: Live2dDriverContext | null = null;
   let state: Live2dDriverState = "idle";
   let elapsed = 0;
@@ -87,7 +88,12 @@ function createVtsDriver(): Live2dDriver {
       if (!ctx) {
         return;
       }
-      const expression = ctx.manifest.bindings.emotions[next] ?? "";
+      const available = new Set<string>([
+        ...Object.keys(ctx.manifest.bindings.emotions ?? {}),
+        ...Object.keys(ctx.manifest.bindings.motions ?? {}),
+        "normal"
+      ]);
+      const expression = ctx.manifest.bindings.emotions[pickEmotion(next, [...available])] ?? "";
       if (!expression) {
         return;
       }

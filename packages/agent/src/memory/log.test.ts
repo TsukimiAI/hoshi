@@ -7,10 +7,12 @@ describe("summarizeWrites", () => {
   });
 
   it("同类与 mixed", () => {
-    expect(summarizeWrites([{ type: "insert", text: "a", kind: "habit", topic: "x" }])).toBe("insert");
+    expect(
+      summarizeWrites([{ type: "insert", text: "a", kind: "habit", topic: "x", scope: "character" }])
+    ).toBe("insert");
     expect(
       summarizeWrites([
-        { type: "insert", text: "a", kind: "habit", topic: "x" },
+        { type: "insert", text: "a", kind: "habit", topic: "x", scope: "character" },
         { type: "update", id: "1", text: "b", topic: "x" }
       ])
     ).toBe("mixed");

@@ -214,6 +214,42 @@ describe("WebToolHost", () => {
     expect(host.tools().map((tool) => tool.function.name)).toEqual(["web_search", "web_fetch"]);
     expect(await host.execute("web_search", { query: "天气" })).toContain("缺少联网 API Key");
   });
+
+  it("并发回合按引用计数开关，先结束的回合不关别人的搜索", () => {
+    const host = new WebToolHost(() => "key");
+    host.acquire();
+    host.acquire();
+    expect(host.tools()).toHaveLength(2);
+    host.release();
+    expect(host.tools()).toHaveLength(2);
+    host.release();
+    expect(host.tools()).toHaveLength(0);
+    host.release();
+    expect(host.tools()).toHaveLength(0);
+  });
+
+  it("searchRaw 不看 enabled，返回完整摘录与检索摘要", async () => {
+    const snippet = "菲比".repeat(200);
+    const host = new WebToolHost(
+      () => "key",
+      async () => ({
+        hits: [{ url: "https://x.com/p", title: "菲比", snippet }],
+        optionalAnswer: "这个角色是《鸣潮》的菲比"
+      }),
+      undefined,
+      () => ({ baseUrl: "https://search.example.com", model: "search" })
+    );
+    const result = await host.searchRaw("金色长发 紫色 白色宽檐帽");
+    expect(result.hits).toHaveLength(1);
+    expect(result.hits[0]?.snippet).toHaveLength(snippet.length);
+    expect(result.optionalAnswer).toContain("菲比");
+    expect(host.tools()).toHaveLength(0);
+  });
+
+  it("searchRaw 缺联网配置时报明确原因", async () => {
+    const host = new WebToolHost(() => "key", async () => ({ hits: [], optionalAnswer: "" }));
+    await expect(host.searchRaw("菲比")).rejects.toThrow("缺少联网模型地址");
+  });
 });
 
 describe("resolveDeepseekSearchKey", () => {

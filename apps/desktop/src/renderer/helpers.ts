@@ -28,10 +28,39 @@ interface CitationItem {
   score: number;
 }
 
+type EmotionLabel = "neutral" | "happy" | "sad" | "angry" | "fear" | "disgust" | "surprise" | "unknown";
+
+interface EmotionAssessment {
+  user: { label: EmotionLabel } | null;
+  companion: { label: EmotionLabel } | null;
+}
+
+/** 与 packages/shared/src/emotion.ts 的 emotionFromEmotionLabel 保持一致。 */
+function emotionFromEmotionLabel(label: EmotionLabel | null | undefined): Emotion | null {
+  switch (label) {
+    case "neutral":
+      return "normal";
+    case "happy":
+      return "happy";
+    case "sad":
+      return "sad";
+    case "angry":
+      return "angry";
+    case "fear":
+      return "confused";
+    case "disgust":
+      return "disdain";
+    case "surprise":
+      return "shock";
+    default:
+      return null;
+  }
+}
+
 type AgentEvent =
   | { event: "emotion"; data: { emotion: Emotion } }
   | { event: "sentence"; data: { text: string; emotion: Emotion; index: number } }
-  | { event: "done"; data: { ok: true } }
+  | { event: "done"; data: { ok: true; emotionAssessment?: EmotionAssessment } }
   | { event: "error"; data: { message: string } }
   | { event: "citation"; data: { callId: string; citations: CitationItem[] } }
   | { event: "canvas"; data: { items: unknown[] } }
@@ -42,6 +71,7 @@ interface SessionItem {
   id: string;
   title: string;
   kind?: "chat" | "desk";
+  characterId?: string;
   createdAt: string;
   updatedAt: string;
   lastMessageAt: string | null;
@@ -61,6 +91,7 @@ interface SessionMessage {
 interface SessionMessagesResponse {
   session: SessionItem;
   messages: SessionMessage[];
+  readonly: boolean;
 }
 
 function applyHoshiTheme(tokens?: { bg?: string; font?: string; dialog?: string; menu?: string } | null): void {
@@ -76,6 +107,11 @@ interface RendererConfig {
   agentToken: string;
   defaultEmotion: Emotion;
   thinkingEmotion: Emotion;
+  characterId: string;
+  charName: string;
+  userTitle: string;
+  avatar: "sprite" | "live2d";
+  wakeKeyword: string;
   presentation: PresentationConfig;
 }
 
@@ -97,6 +133,7 @@ interface HoshiSettings {
     live2dAppearance?: Record<string, string[]>;
   };
   model: { apiKey: string; baseUrl: string; model: string };
+  vision?: { baseUrl: string; apiKey: string; model: string };
   chat: {
     contextBudget: number;
     compactTriggerToken: number;
@@ -105,6 +142,13 @@ interface HoshiSettings {
   };
   presentation: PresentationConfig;
   screen: { enabled: boolean };
+  voice?: { ttsEnabled?: boolean };
+  wake?: {
+    enabled: boolean;
+    defaultKeyword: string;
+    sensitivity: "sensitive" | "standard" | "strict";
+    silenceMs: number;
+  };
 }
 
 interface HoshiApi {
@@ -127,7 +171,17 @@ interface HoshiApi {
   onPluginPanel: (handler: (open: boolean, width: number) => void) => void;
   setIgnoreMouseEvents: (ignore: boolean) => Promise<void>;
   onPetMouseReset: (handler: () => void) => void;
-  moveWindowBy: (dx: number, dy: number) => Promise<void>;
+  moveWindowBy: (dx: number, dy: number) => Promise<{ dx: number; dy: number }>;
+  fitPetWindow: (
+    width: number,
+    height: number,
+    visibleHeight: number
+  ) => Promise<{
+    x: number;
+    y: number;
+    width: number;
+    height: number;
+  } | null>;
   cursorPoint: () => Promise<{ x: number; y: number }>;
   openSettings: () => Promise<void>;
   openWorkbench: () => Promise<void>;
@@ -191,13 +245,34 @@ interface HoshiApi {
   glance: (sessionId: string, onEvent: (event: AgentEvent) => void) => Promise<void>;
   abortGlance: () => void;
   petScreenLimits: () => Promise<{ intervalMs: number; cooldownMs: number }>;
-  petScreenUnchanged: (prev: string, next: string) => Promise<boolean>;
-  listSessions: (kind?: "chat" | "desk") => Promise<SessionItem[]>;
+  listSessions: (kind?: "chat" | "desk", scope?: "character" | "all") => Promise<SessionItem[]>;
   createSession: (title?: string, kind?: "chat" | "desk") => Promise<SessionItem>;
   deleteSession: (sessionId: string) => Promise<void>;
   listSessionMessages: (sessionId: string) => Promise<SessionMessagesResponse>;
   transcribe: (audioWavBase64: string, sessionId?: string) => Promise<string>;
   rememberKbChunk?: (chunkId: string) => Promise<{ id: string }>;
+  wakeModelStatus: () => Promise<{
+    ready: boolean;
+    partialBytes: number;
+    downloading: boolean;
+    loaded: number;
+    total: number;
+  }>;
+  downloadWakeModels: () => Promise<{ ok: true; skipped: boolean; stopped: boolean; busy: boolean }>;
+  stopWakeDownload: () => Promise<{ ok: true }>;
+  deleteWakeModels: () => Promise<{ ok: boolean; removed: number }>;
+  onWakeDownloadProgress: (handler: (progress: { loaded: number; total: number }) => void) => () => void;
+  wakeStart: (payload: {
+    keyword: string;
+    sensitivity: "sensitive" | "standard" | "strict";
+  }) => Promise<{ ready: boolean; error?: string }>;
+  wakeStop: () => Promise<{ ok: true }>;
+  wakeFeed: (samples: Float32Array) => Promise<{ ok: true }>;
+  onWakeEvent: (
+    handler: (event: { type: "keyword"; keyword: string } | { type: "error"; message: string }) => void
+  ) => () => void;
+  vadFeed: (samples: Float32Array) => Promise<{ speech: boolean }>;
+  vadReset: () => Promise<{ ok: true }>;
 }
 
 interface RendererState {
@@ -205,6 +280,45 @@ interface RendererState {
   panelIdleCloseTimerId: number | null;
   panelOpen: boolean;
 }
+
+interface WakeSettingsLite {
+  enabled: boolean;
+  defaultKeyword: string;
+  sensitivity: "sensitive" | "standard" | "strict";
+  silenceMs: number;
+}
+
+interface WakeRunnerApi {
+  configure(settings: WakeSettingsLite): void;
+  start(): Promise<void>;
+  stop(): Promise<void>;
+  isRunning(): boolean;
+}
+
+interface BargeGateApi {
+  speechMs: number;
+}
+
+interface PttSilenceApi {
+  heard: boolean;
+  silenceMs: number;
+}
+
+declare const hoshiVadGate: {
+  createBargeGate(): BargeGateApi;
+  tickBargeGate(gate: BargeGateApi, speech: boolean, frameMs: number, holdMs: number): { barge: boolean };
+  createPttSilence(): PttSilenceApi;
+  tickPttSilence(
+    state: PttSilenceApi,
+    speech: boolean,
+    frameMs: number,
+    silenceMs: number
+  ): { autoStop: boolean };
+};
+
+declare const hoshiWake: {
+  WakeRunner: new (hooks: { onWake: (keyword: string, preRoll: Float32Array[]) => void; onStatus: (text: string) => void }) => WakeRunnerApi;
+};
 
 const presentation = {
   maxAssistantBubbles: 3,
@@ -277,7 +391,7 @@ function consumeEvent(
   handlers: {
     onSentence: (data: { text: string; emotion: Emotion }) => void;
     onEmotion: (emotion: Emotion) => void;
-    onDone: () => void;
+    onDone: (data: { emotionAssessment?: EmotionAssessment }) => void;
     onError: (message: string) => void;
     onCitation?: (citations: CitationItem[]) => void;
   }
@@ -296,7 +410,7 @@ function consumeEvent(
     return;
   }
   if (event.event === "done") {
-    handlers.onDone();
+    handlers.onDone(event.data);
     return;
   }
   if (event.event === "citation") {
@@ -327,7 +441,7 @@ function openDock(dock: HTMLDivElement): void {
   dock.setAttribute("aria-hidden", "false");
 }
 
-function closeDock(dock: HTMLDivElement, state: RendererState): void {
+function closeDock(dock: HTMLDivElement, state: RendererState, onHidden?: () => void): void {
   state.panelOpen = false;
   dock.classList.remove("dock-enter");
   dock.classList.add("dock-leave");
@@ -335,6 +449,7 @@ function closeDock(dock: HTMLDivElement, state: RendererState): void {
   window.setTimeout(() => {
     if (!state.panelOpen) {
       hideDock(dock);
+      onHidden?.();
     }
   }, 200);
 }
@@ -374,6 +489,20 @@ function enqueueTypingBubble(replies: HTMLDivElement): HTMLDivElement {
 function appendStaticBubble(replies: HTMLDivElement, text: string): void {
   const bubble = enqueueTypingBubble(replies);
   bubble.textContent = text;
+}
+
+function formatCitationSources(citations: CitationItem[]): string {
+  const titles: string[] = [];
+  for (const item of citations) {
+    const title = item.documentTitle.trim();
+    if (title && !titles.includes(title)) {
+      titles.push(title);
+    }
+  }
+  if (titles.length === 0) {
+    return "";
+  }
+  return `来源：${titles.map((title) => `《${title}》`).join("")}`;
 }
 
 function confirmDeleteSession(): boolean {
