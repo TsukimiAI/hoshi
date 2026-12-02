@@ -2,9 +2,10 @@ export const PET_SCREEN = {
   intervalMs: 20_000,
   minIntervalMs: 8_000,
   cooldownMs: 60_000,
-  frameTtlMs: 30_000,
-  maxEdge: 1280,
-  jpegQuality: 60,
+  /** 帧只在收到上报时续期，短于两个 tick 会让静态桌面反复过期。 */
+  frameTtlMs: 120_000,
+  maxEdge: 1920,
+  jpegQuality: 74,
   hashThreshold: 10
 } as const;
 

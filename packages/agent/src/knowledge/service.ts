@@ -18,6 +18,7 @@ import type { KnowledgeCapabilities, KnowledgeDocument, KnowledgeSearchHit, Sear
 export const MAX_TEXT_CHARS = 2_000_000;
 const MAX_CHUNKS_PER_DOC = 2000;
 const SUMMARIZE_CHUNK_LIMIT = 40;
+const SECTION_MAX_CHARS = 2400;
 
 export type KnowledgeSearchMode = "summarize" | "lookup";
 
@@ -565,6 +566,15 @@ export class KnowledgeService {
   }
 
   async expandHitContext(hit: KnowledgeSearchHit, range = 1): Promise<string> {
+    if (range > 0) {
+      const context = await this.repo.getChunkContext(hit.chunkId);
+      if (context) {
+        const section = await this.repo.getSectionText(hit.docId, context.headingPath);
+        if (section && section.length <= SECTION_MAX_CHARS) {
+          return section;
+        }
+      }
+    }
     const neighbors = await this.repo.getNeighbors(hit.docId, hit.seq, range);
     return neighbors.join("\n\n");
   }

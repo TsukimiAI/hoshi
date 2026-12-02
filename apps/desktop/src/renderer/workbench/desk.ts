@@ -8,6 +8,7 @@ import {
   deskBoardEl,
   deskHistoryList,
   deskInput,
+  deskScopeRow,
   deskSend,
   deskStatus,
   deskStop,
@@ -170,7 +171,7 @@ export function paintDeskActivity(): void {
         showDeskBoard(turn.canvasItems, true);
       } else {
         s.deskViewingTurnId = null;
-        showDeskBoard(s.deskLiveItems, s.deskSending);
+        showDeskBoard(s.deskLiveItems, s.deskSending || s.deskReadonly);
       }
       paintDeskActivity();
     });
@@ -182,6 +183,13 @@ export function paintDeskActivity(): void {
         reply.className = "desk-msg assistant";
         reply.textContent = step.detail || "";
         body.appendChild(reply);
+        continue;
+      }
+      if (step.kind === "cite") {
+        const cite = document.createElement("div");
+        cite.className = "desk-step muted";
+        cite.textContent = step.detail || "";
+        body.appendChild(cite);
         continue;
       }
       const row = document.createElement("div");
@@ -300,7 +308,7 @@ function paintDeskAttach(): void {
 }
 
 async function removeDeskItem(id: string): Promise<void> {
-  if (s.deskViewingTurnId) return;
+  if (s.deskViewingTurnId || s.deskReadonly) return;
   s.deskLiveItems = s.deskLiveItems.filter((item) => item.id !== id);
   showDeskBoard(s.deskLiveItems, false);
   try {
@@ -312,7 +320,7 @@ async function removeDeskItem(id: string): Promise<void> {
 }
 
 async function restoreDeskSnapshot(turnId: string): Promise<void> {
-  if (!wb || !s.deskSessionId) return;
+  if (!wb || !s.deskSessionId || s.deskReadonly) return;
   try {
     const data = await wb.restoreCanvas(s.deskSessionId, turnId);
     s.deskLiveItems = data.items;
@@ -756,7 +764,7 @@ export async function loadDeskBoard(): Promise<void> {
   const data = await wb.listCanvas(s.deskSessionId);
   s.deskLiveItems = data.items;
   if (s.deskViewingTurnId == null) {
-    showDeskBoard(s.deskLiveItems, false);
+    showDeskBoard(s.deskLiveItems, s.deskReadonly);
   }
 }
 
@@ -766,8 +774,24 @@ async function loadDeskHistory(): Promise<void> {
     return;
   }
   const detail = await wb.listSessionMessages(s.deskSessionId);
+  s.deskReadonly = s.deskScope === "all" || detail.readonly === true;
+  applyDeskReadonly();
   const snaps = await wb.listCanvasSnapshots(s.deskSessionId).catch(() => ({ snapshots: [], activity: [] }));
   paintDeskHistory(detail.messages, snaps.snapshots, snaps.activity ?? []);
+}
+
+function applyDeskReadonly(): void {
+  const ro = s.deskReadonly;
+  deskInput.disabled = ro;
+  deskSend.disabled = ro || s.deskSending;
+  deskAttachRow.classList.toggle("desk-readonly", ro);
+  const attach = document.getElementById("desk-attach-btn") as HTMLButtonElement | null;
+  if (attach) {
+    attach.disabled = ro;
+  }
+  if (ro) {
+    deskStatus.textContent = "只读会话：切回当前角色才能编辑画布与发言";
+  }
 }
 
 export function paintDeskSessions(): void {
@@ -779,7 +803,10 @@ export function paintDeskSessions(): void {
     top.className = "side-card-top";
     const title = document.createElement("div");
     title.className = "desk-session-title";
-    title.textContent = session.title || "新会话";
+    const readonlySession = Boolean(
+      s.currentCharacterId && session.characterId && session.characterId !== s.currentCharacterId
+    );
+    title.textContent = `${session.title || "新会话"}${readonlySession ? "（只读）" : ""}`;
     const del = document.createElement("button");
     del.type = "button";
     del.className = "item-del side-card-del";
@@ -788,6 +815,10 @@ export function paintDeskSessions(): void {
     del.addEventListener("click", (event) => {
       event.stopPropagation();
       void (async () => {
+        if (s.deskReadonly || session.characterId !== s.currentCharacterId) {
+          deskStatus.textContent = "只读会话不能删除";
+          return;
+        }
         await wb?.deleteSession(session.id);
         if (s.deskSessionId === session.id) s.deskSessionId = "";
         await refreshDesk();
@@ -803,8 +834,10 @@ export function paintDeskSessions(): void {
       s.deskSessionId = session.id;
       s.deskViewingTurnId = null;
       currentEl.textContent = session.title || "画布会话";
-      void loadDeskBoard();
-      void loadDeskHistory();
+      void (async () => {
+        await loadDeskHistory();
+        await loadDeskBoard();
+      })();
       paintDeskSessions();
     });
     listEl.appendChild(li);
@@ -821,7 +854,15 @@ async function ensureDeskSession(): Promise<string> {
 
 export async function refreshDesk(): Promise<void> {
   if (!wb) return;
-  s.deskSessions = await wb.listSessions("desk");
+  if (wb.getConfig) {
+    try {
+      const config = await wb.getConfig();
+      s.currentCharacterId = config.characterId ?? "";
+    } catch {
+      // 取不到就按未知角色处理，只依赖 readonly 标记
+    }
+  }
+  s.deskSessions = await wb.listSessions("desk", s.deskScope);
   if (!s.deskSessionId && s.deskSessions[0]) {
     s.deskSessionId = s.deskSessions[0].id;
   }
@@ -834,7 +875,32 @@ export async function refreshDesk(): Promise<void> {
   await loadDeskHistory();
 }
 
+export function bindDeskScope(): void {
+  deskScopeRow.addEventListener("click", (event) => {
+    const target = event.target as HTMLElement;
+    const scope = target.dataset.deskScope;
+    if (scope !== "character" && scope !== "all") {
+      return;
+    }
+    s.deskScope = scope;
+    s.deskSessionId = "";
+    s.deskReadonly = false;
+    applyDeskReadonly();
+    deskScopeRow.querySelectorAll("button").forEach((button) => {
+      button.classList.toggle(
+        "active",
+        (button as HTMLElement).dataset.deskScope === scope
+      );
+    });
+    void refreshDesk();
+  });
+}
+
 export async function addDeskFiles(files: FileList | File[]): Promise<void> {
+  if (s.deskReadonly) {
+    deskStatus.textContent = "只读会话：切回当前角色才能添加图片";
+    return;
+  }
   const rejected = await takeChatImages(files, s.deskPendingImages);
   paintDeskAttach();
   if (rejected) {
@@ -844,7 +910,7 @@ export async function addDeskFiles(files: FileList | File[]): Promise<void> {
 
 function setDeskSending(busy: boolean): void {
   s.deskSending = busy;
-  deskSend.disabled = busy;
+  deskSend.disabled = busy || s.deskReadonly;
   deskSend.hidden = busy;
   deskStop.hidden = !busy;
   deskBoardEl.classList.toggle("desk-generating", busy && !s.deskViewingTurnId);
@@ -875,6 +941,10 @@ async function pullDeskLiveBoard(): Promise<void> {
 
 export async function sendDeskChat(): Promise<void> {
   if (!wb || s.deskSending) return;
+  if (s.deskReadonly) {
+    deskStatus.textContent = "只读会话：切回当前角色才能发言";
+    return;
+  }
   const message = deskInput.value.trim();
   if (!message && s.deskPendingImages.length === 0) return;
   setDeskSending(true);
@@ -965,6 +1035,23 @@ export async function sendDeskChat(): Promise<void> {
         s.deskViewingTurnId = null;
         showDeskBoard(event.data.items, false);
         paintDeskActivity();
+      }
+      if (event.event === "citation") {
+        const citations = (event.data as { citations?: Array<{ documentTitle?: unknown }> }).citations ?? [];
+        const titles: string[] = [];
+        for (const item of citations) {
+          const title = typeof item.documentTitle === "string" ? item.documentTitle.trim() : "";
+          if (title && !titles.includes(title)) {
+            titles.push(title);
+          }
+        }
+        if (titles.length > 0) {
+          turn.steps.push({
+            kind: "cite",
+            detail: `来源：${titles.map((title) => `《${title}》`).join("")}`
+          });
+          paintDeskActivity();
+        }
       }
       if (event.event === "error") {
         failed = true;

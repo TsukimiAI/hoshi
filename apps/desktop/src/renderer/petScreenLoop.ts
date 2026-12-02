@@ -18,9 +18,6 @@ interface PetScreenTickInput {
   enabled: boolean;
   shot: PetScreenTickShot;
   sessionId: string;
-  lastSessionId: string;
-  lastHash: string;
-  unchanged: (prev: string, next: string) => boolean;
   now: number;
   lastSpokenAt: number;
   cooldownMs: number;
@@ -37,6 +34,8 @@ interface PetScreenMemory {
   sessionId: string;
   hash: string;
 }
+
+const PET_SCREEN_WATCHING = "正在看着桌面";
 
 const PET_SCREEN_FAILURE = {
   permission: "需要允许录屏，才能看着桌面",
@@ -88,15 +87,11 @@ function planPetScreenTick(input: PetScreenTickInput): PetScreenTickPlan {
       status: petScreenFailureText(input.shot.reason ?? "failed")
     };
   }
-  const hash = input.shot.hash ?? "";
-  const sameSession = input.lastSessionId !== "" && input.lastSessionId === input.sessionId;
-  if (sameSession && input.lastHash !== "" && input.unchanged(input.lastHash, hash)) {
-    return { upload: false, glance: false, status: null };
-  }
+  // 画面没变也要上报：服务端对同哈希只刷新帧时间，不上报静态桌面就会过期。
   return {
     upload: true,
     glance: !petScreenGlanceBlocked(input),
-    status: null
+    status: PET_SCREEN_WATCHING
   };
 }
 

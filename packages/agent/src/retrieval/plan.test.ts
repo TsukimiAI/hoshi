@@ -1,6 +1,6 @@
 import { describe, expect, it } from "vitest";
 import { canvasLayoutRole } from "@hoshi/shared";
-import { buildDeskCanvasGuide, buildIntegratePrompt, classifyDeskTurn, composeTurnHint, extractDeskTopic, extractPortraitName, extractPortraitNames, imageTurnRetrieval, knowledgeHitLooksEmpty, knowledgeRoute, knowledgeSearchQuery, looksLikeCompareQuery, looksLikePersonQuery, looksLikeUsableWebBrief, looksLikeWorkQuery, parseDeskCanvasChoice, parseDeskCritic, portraitLookupQuery, shouldAttachIllustration } from "./plan";
+import { buildDeskCanvasGuide, buildIntegratePrompt, classifyDeskTurn, composeTurnHint, extractDeskTopic, extractPortraitName, extractPortraitNames, imageTurnRetrieval, knowledgeHitLooksEmpty, knowledgeRoute, knowledgeSearchQuery, looksLikeCompareQuery, looksLikeKnowledgeIntent, looksLikePersonQuery, looksLikeUsableWebBrief, looksLikeWorkQuery, parseDeskCanvasChoice, parseDeskCritic, portraitLookupQuery, shouldAttachIllustration } from "./plan";
 
 describe("desk turn", () => {
   it("天气和比赛是时效题，不进知识库", () => {
@@ -190,6 +190,23 @@ describe("looksLikeUsableWebBrief", () => {
         "爱弥斯是库洛游戏《鸣潮》中的登场角色，曾是今州星炬学院的隧者合格者，如今以电子幽灵的形态行动。"
       )
     ).toBe(true);
+  });
+});
+
+describe("looksLikeKnowledgeIntent", () => {
+  it("闲聊不查知识库", () => {
+    expect(looksLikeKnowledgeIntent("老师，你来啦")).toBe(false);
+    expect(looksLikeKnowledgeIntent("今天好累啊")).toBe(false);
+    expect(looksLikeKnowledgeIntent("摸摸头")).toBe(false);
+    expect(looksLikeKnowledgeIntent("你好")).toBe(false);
+  });
+
+  it("问资料与追问继续查", () => {
+    expect(looksLikeKnowledgeIntent("知识库里有没有养猫手册")).toBe(true);
+    expect(looksLikeKnowledgeIntent("解释一下虚拟内存")).toBe(true);
+    expect(looksLikeKnowledgeIntent("谁是图灵")).toBe(true);
+    expect(looksLikeKnowledgeIntent("再详细说说")).toBe(true);
+    expect(looksLikeKnowledgeIntent("MIT6里BSS段是什么")).toBe(true);
   });
 });
 

@@ -10,3 +10,7 @@ if (!existsSync(src)) {
 }
 rmSync(dest, { recursive: true, force: true });
 cpSync(src, dest, { recursive: true });
+const personaSrc = join(dirname(dirname(root)), "personas", "default");
+if (existsSync(personaSrc)) {
+  cpSync(personaSrc, join(dest, "personas", "default"), { recursive: true });
+}

@@ -38,6 +38,71 @@ describe("MemoryRepo meta（摘录来源）", () => {
   });
 });
 
+describe("MemoryRepo importance", () => {
+  it("按 kind 给默认重要度", async () => {
+    const { db, repo } = makeRepo();
+    expect((await repo.insert("老师希望被叫做韩", null, "identity", "name")).importance).toBe(1);
+    expect((await repo.insert("老师平时喜欢喝红茶", null, "preference", "drink")).importance).toBe(0.5);
+    expect((await repo.insert("老师随手记一句", null, "other")).importance).toBe(0);
+    db.close();
+  });
+
+  it("显式值落库，更新不改旧值", async () => {
+    const { db, repo } = makeRepo();
+    const item = await repo.insert("老师以前爱喝红茶", null, "preference", "drink", null, 1);
+    expect(item.importance).toBe(1);
+    const updated = await repo.updateText(item.id, "老师现在爱喝绿茶", { topic: "drink" });
+    expect(updated?.importance).toBe(1);
+    const bumped = await repo.updateText(item.id, "老师现在爱喝绿茶", { importance: 0.5 });
+    expect(bumped?.importance).toBe(0.5);
+    db.close();
+  });
+
+  it("旧库升级后现有记忆为 0", async () => {
+    const db = new DatabaseSync(":memory:", { allowExtension: true });
+    db.exec(`
+      CREATE TABLE memories (
+        id TEXT PRIMARY KEY,
+        text TEXT NOT NULL,
+        kind TEXT NOT NULL DEFAULT 'other',
+        topic TEXT NOT NULL DEFAULT '',
+        status TEXT NOT NULL DEFAULT 'active',
+        superseded_by TEXT,
+        source_session_id TEXT,
+        created_at TEXT NOT NULL,
+        updated_at TEXT NOT NULL,
+        acked_at TEXT
+      )
+    `);
+    db.prepare(
+      `INSERT INTO memories (id, text, kind, created_at, updated_at) VALUES (?, ?, 'preference', ?, ?)`
+    ).run("old", "老师平时喜欢喝红茶", "2026-01-01T00:00:00.000Z", "2026-01-01T00:00:00.000Z");
+    migrateDb(db);
+    const repo = new MemoryRepo(db);
+    expect((await repo.get("old"))?.importance).toBe(0);
+    db.close();
+  });
+});
+
+describe("MemoryRepo scope", () => {
+  it("user 层跨角色可见，character 层只看自己，按角色删除只清本层", async () => {
+    const { db } = makeRepo();
+    let active = "hoshina";
+    const repo = new MemoryRepo(db, undefined, () => active);
+    const shared = await repo.insert("老师喜欢红茶", null, "preference", "drink", null, undefined, "user");
+    const own = await repo.insert("答应老师周末去公园", null, "other");
+    expect(shared.scope).toBe("user");
+    expect(own.scope).toBe("character");
+
+    active = "other";
+    expect((await repo.listActive()).map((item) => item.text)).toEqual(["老师喜欢红茶"]);
+    expect(await repo.get(own.id)).toBeNull();
+    expect(await repo.deleteByCharacter("hoshina")).toBe(1);
+    expect((await repo.listActive()).map((item) => item.text)).toEqual(["老师喜欢红茶"]);
+    db.close();
+  });
+});
+
 describe("MemoryRepo evictIfNeeded", () => {
   async function seed(
     repo: MemoryRepo,

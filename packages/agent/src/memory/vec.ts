@@ -35,16 +35,26 @@ export function currentMemoryEmbeddingDim(db: DatabaseSync): number {
   return Number.isFinite(n) && n > 0 ? Math.floor(n) : 0;
 }
 
-export function ensureMemoryVectorTable(db: DatabaseSync, dim: number): void {
+/** 返回 true 表示因为维度变化重建了表，旧向量全部失效。 */
+export function ensureMemoryVectorTable(db: DatabaseSync, dim: number): boolean {
   if (!vectorAvailable(db) && !loadVecExtension(db)) {
     throw new Error("向量扩展不可用");
   }
   const existing = currentMemoryEmbeddingDim(db);
   if (existing === dim && tableExists(db, MEMORY_VEC_TABLE)) {
-    return;
+    return false;
   }
-  if (tableExists(db, MEMORY_VEC_TABLE)) {
+  const rebuilt = tableExists(db, MEMORY_VEC_TABLE);
+  if (rebuilt) {
     db.exec(`DROP TABLE ${MEMORY_VEC_TABLE}`);
+    // 旧向量已随表一起没了：不重置 embedded 的话这些记忆再也不会被回填。
+    try {
+      if (tableExists(db, "memories")) {
+        db.exec("UPDATE memories SET embedded = 0 WHERE status = 'active'");
+      }
+    } catch {
+      // 老库还没 embedded 列
+    }
   }
   db.exec(
     `CREATE VIRTUAL TABLE ${MEMORY_VEC_TABLE} USING vec0(
@@ -56,18 +66,21 @@ export function ensureMemoryVectorTable(db: DatabaseSync, dim: number): void {
   db.prepare(`INSERT INTO ${STATE_TABLE} (id, dim) VALUES (1, ?) ON CONFLICT(id) DO UPDATE SET dim = excluded.dim`).run(
     dim
   );
+  return rebuilt;
 }
 
-export function upsertMemoryVector(db: DatabaseSync, memoryId: string, embedding: number[]): void {
+/** 返回 true 表示重建了向量表，调用方应触发一次回填。 */
+export function upsertMemoryVector(db: DatabaseSync, memoryId: string, embedding: number[]): boolean {
   if (!vectorAvailable(db) && !loadVecExtension(db)) {
-    return;
+    return false;
   }
-  ensureMemoryVectorTable(db, embedding.length);
+  const rebuilt = ensureMemoryVectorTable(db, embedding.length);
   db.prepare(`DELETE FROM ${MEMORY_VEC_TABLE} WHERE memory_id = ?`).run(memoryId);
   db.prepare(`INSERT INTO ${MEMORY_VEC_TABLE} (memory_id, embedding) VALUES (?, ?)`).run(
     memoryId,
     new Float32Array(embedding)
   );
+  return rebuilt;
 }
 
 export function deleteMemoryVector(db: DatabaseSync, memoryId: string): void {

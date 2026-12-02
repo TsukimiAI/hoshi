@@ -1,5 +1,5 @@
 import { describe, expect, it } from "vitest";
-import { chunkDocument, CHUNK_MAX_CHARS } from "./chunk";
+import { chunkDocument, CHUNK_MAX_CHARS, CHUNK_OVERLAP_CHARS } from "./chunk";
 
 describe("chunkDocument", () => {
   it("空文本返回空", () => {
@@ -52,6 +52,16 @@ describe("chunkDocument", () => {
     expect(chunks.length).toBeGreaterThan(1);
     for (const chunk of chunks) {
       expect(chunk.text.length).toBeLessThanOrEqual(CHUNK_MAX_CHARS);
+    }
+  });
+
+  it("长段开窗保留相邻重叠", () => {
+    const long = Array.from({ length: 200 }, (_, i) => `第${i}句用于验证窗口重叠的连续文本内容。`).join("");
+    const chunks = chunkDocument(long);
+    expect(chunks.length).toBeGreaterThan(1);
+    for (let i = 1; i < chunks.length; i += 1) {
+      const tail = chunks[i - 1].text.slice(-CHUNK_OVERLAP_CHARS);
+      expect(chunks[i].text.startsWith(tail)).toBe(true);
     }
   });
 

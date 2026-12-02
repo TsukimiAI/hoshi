@@ -1,4 +1,4 @@
-import { isImageOnlyUserText, type MemoryKind } from "@hoshi/shared";
+import { isImageOnlyUserText, type MemoryKind, type MemoryScope } from "@hoshi/shared";
 import type { LlmMessage } from "../llm/openai";
 
 export const MEMORY_FACT_MIN = 4;
@@ -13,13 +13,21 @@ export interface MemoryOp {
   kind: MemoryKind;
   topic: string;
   text: string;
+  /** 缺省按 kind 推断（identity/preference/habit → user）。 */
+  scope?: MemoryScope;
   id?: string;
 }
 
-export const MEMORY_EXTRACT_PROMPT = `你从老师这句话中为「老师」维护长期记忆。只输出 JSON：{"ops":[{"action":"upsert","kind":"preference","topic":"drink","text":"...","id":"可选"}]}
+/** 缺省分层：关于用户本人的事实共享；与角色的关系 / 约定归当前角色。 */
+export function defaultScopeForKind(kind: MemoryKind): MemoryScope {
+  return kind === "identity" || kind === "preference" || kind === "habit" ? "user" : "character";
+}
+
+export const MEMORY_EXTRACT_PROMPT = `你从老师这句话中为「老师」维护长期记忆。只输出 JSON：{"ops":[{"action":"upsert","kind":"preference","topic":"drink","text":"...","id":"可选","scope":"user"}]}
 规则：
 - ops 0到3条。action 只能是 upsert 或 retract。
 - kind 只能是 identity、preference、habit、agreement、other。
+- scope 只能是 user 或 character。老师自己的身份、喜好、习惯用 user（所有角色共享）；和当前角色的约定、共同经历、关系用 character。
 - topic 用稳定短词（name/drink/job/schedule 等）。
 - 每条 text 一句中文，4到80字，写成「老师…」。
 - 已有记忆带 id。改口、覆盖同一件事时必须带上那条 id。对不上就不要填 id，让系统新增。
@@ -248,7 +256,13 @@ export function parseOpsJson(raw: string): MemoryOp[] {
     if (typeof item === "string") {
       const text = sanitizeFactText(item);
       if (text) {
-        ops.push({ action: "upsert", kind: "other", topic: "", text });
+        ops.push({
+          action: "upsert",
+          kind: "other",
+          topic: "",
+          text,
+          scope: defaultScopeForKind("other")
+        });
       }
       continue;
     }
@@ -263,7 +277,11 @@ export function parseOpsJson(raw: string): MemoryOp[] {
     if (!text) {
       continue;
     }
-    const op: MemoryOp = { action, kind, topic: normalizeTopic(rec.topic), text };
+    const scope: MemoryScope =
+      rec.scope === "user" || rec.scope === "character"
+        ? rec.scope
+        : defaultScopeForKind(kind);
+    const op: MemoryOp = { action, kind, topic: normalizeTopic(rec.topic), text, scope };
     const id = normalizeOpId(rec.id);
     if (id) {
       op.id = id;
@@ -292,12 +310,12 @@ export function filterFacts(rawFacts: string[], existing: string[]): string[] {
 
 export function buildExtractUserContent(
   userText: string,
-  existing: Array<{ id?: string; text: string; kind?: string; topic?: string }>
+  existing: Array<{ id?: string; text: string; kind?: string; topic?: string; scope?: string }>
 ): string {
   const listed = existing
     .slice(0, MEMORY_EXTRACT_NEIGHBORS)
     .map((item, index) => {
-      const tag = [item.kind, item.topic].filter(Boolean).join("/");
+      const tag = [item.kind, item.topic, item.scope].filter(Boolean).join("/");
       const id = item.id ? ` id=${item.id}` : "";
       const head = tag ? `[${tag}${id}]` : id ? `[${id.trim()}]` : "";
       return head ? `${index + 1}. ${head} ${item.text}` : `${index + 1}. ${item.text}`;
@@ -308,7 +326,7 @@ export function buildExtractUserContent(
 
 export async function extractLongTermOps(input: {
   userText: string;
-  existing: Array<{ id?: string; text: string; kind?: string; topic?: string }>;
+  existing: Array<{ id?: string; text: string; kind?: string; topic?: string; scope?: string }>;
   completeChat: (messages: LlmMessage[]) => Promise<string>;
 }): Promise<MemoryOp[]> {
   if (!input.userText.trim()) {

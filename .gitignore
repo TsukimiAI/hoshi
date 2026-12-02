@@ -26,3 +26,5 @@ example-live2d/
 otherAgent/
 .electron-cache
 packages/agent/eval-runs/
+
+.local/

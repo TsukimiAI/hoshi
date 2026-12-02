@@ -170,6 +170,21 @@ export function looksLikeLocalKnowledgeQuery(text: string): boolean {
   return /[里中]/.test(t) && Boolean(extractEmbeddedNoteToken(t));
 }
 
+/** 桌宠闲聊也会默认走一次知识库，这里只放行明确在问资料的情形。 */
+const KB_INTENT =
+  /知识库|笔记|讲义|文档|课件|课本|教材|资料|上传|复习|考试|重点|大纲|解释|什么是|是什么|啥意思|怎么工作|如何工作|原理|定义|区别|对比|比较|谁是|是谁|查一下|搜一下|找一下|列一下|列出|有哪些|哪些|总结|整理|归纳|梳理|详细说|再详细|继续|然后呢/;
+
+export function looksLikeKnowledgeIntent(text: string): boolean {
+  const raw = text.replace(/\s+/g, " ").trim();
+  if (!raw) {
+    return false;
+  }
+  if (looksLikeLocalKnowledgeQuery(raw)) {
+    return true;
+  }
+  return KB_INTENT.test(raw);
+}
+
 /** 这一轮带着图片时：知识库只在明确问笔记时开，网页只在问画面以外的事时开。 */
 export function imageTurnRetrieval(message: string): { knowledge: boolean; web: boolean } {
   const text = message.replace(/\s+/g, " ").trim();

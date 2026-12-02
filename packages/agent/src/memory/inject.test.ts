@@ -10,6 +10,7 @@ import {
   selectCoreMemories,
   selectMemoriesForInject
 } from "./inject";
+import { defaultImportance } from "./score";
 
 function mem(partial: Partial<MemoryItem> & Pick<MemoryItem, "id" | "text" | "kind">): MemoryItem {
   return {
@@ -19,6 +20,8 @@ function mem(partial: Partial<MemoryItem> & Pick<MemoryItem, "id" | "text" | "ki
     createdAt: "2026-01-01T00:00:00.000Z",
     updatedAt: "2026-01-01T00:00:00.000Z",
     ackedAt: null,
+    importance: defaultImportance(partial.kind),
+    scope: "character",
     ...partial
   };
 }
@@ -156,6 +159,32 @@ describe("selectMemoriesForInject", () => {
     ];
     expect(selectCoreMemories(items).map((item) => item.id)).toContain("name");
     expect(selectCoreMemories(items)).toHaveLength(3);
+  });
+
+  it("相似度相同，新的排在旧的之前", () => {
+    const now = Date.parse("2026-06-01T00:00:00.000Z");
+    const items = [
+      mem({ id: "stale", kind: "habit", text: "老师三个月前熬夜改稿", updatedAt: "2026-03-01T00:00:00.000Z" }),
+      mem({ id: "fresh", kind: "habit", text: "老师昨天熬夜改稿", updatedAt: "2026-05-31T00:00:00.000Z" })
+    ];
+    expect(
+      selectArchiveMemories(
+        items,
+        [
+          { id: "stale", score: 0.6 },
+          { id: "fresh", score: 0.6 }
+        ],
+        { now }
+      ).map((item) => item.id)
+    ).toEqual(["fresh", "stale"]);
+  });
+
+  it("门槛仍按原始相似度，不因活跃度放进来", () => {
+    const now = Date.parse("2026-06-01T00:00:00.000Z");
+    const items = [
+      mem({ id: "fresh", kind: "other", text: "老师刚说外面下雨", updatedAt: "2026-05-31T00:00:00.000Z" })
+    ];
+    expect(selectArchiveMemories(items, [{ id: "fresh", score: 0.39 }], { now })).toEqual([]);
   });
 
   it("擦边相等不带加班", () => {

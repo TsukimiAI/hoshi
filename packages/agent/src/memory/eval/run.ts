@@ -1,7 +1,8 @@
 import type { MemoryItem } from "@hoshi/shared";
 import { planMemoryWrites, type MemoryWrite } from "../apply";
-import { canExtractMemory, parseOpsJson } from "../extract";
+import { canExtractMemory, defaultScopeForKind, parseOpsJson } from "../extract";
 import { selectMemoriesForInject, type MemoryArchiveHit } from "../inject";
+import { defaultImportance } from "../score";
 import { EVAL_CASES, type EvalCase, type ExpectWrite, type ExistingSeed } from "./cases";
 
 export function toItems(seeds: ExistingSeed[] | undefined): MemoryItem[] {
@@ -14,7 +15,9 @@ export function toItems(seeds: ExistingSeed[] | undefined): MemoryItem[] {
     sourceSessionId: null,
     createdAt: "2026-01-01T00:00:00.000Z",
     updatedAt: seed.updatedAt ?? "2026-01-01T00:00:00.000Z",
-    ackedAt: null
+    ackedAt: null,
+    importance: defaultImportance(seed.kind),
+    scope: defaultScopeForKind(seed.kind)
   }));
 }
 

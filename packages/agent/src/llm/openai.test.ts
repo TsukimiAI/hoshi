@@ -1,6 +1,6 @@
-import { describe, expect, it } from "vitest";
+import { afterEach, describe, expect, it, vi } from "vitest";
 import { parseUsage } from "@hoshi/shared";
-import { buildChatCompletionBody, isAbortTimeout, sanitizeChatImages } from "./openai";
+import { buildChatCompletionBody, isAbortTimeout, OpenAiCompatClient, sanitizeChatImages } from "./openai";
 
 describe("buildChatCompletionBody", () => {
   it("始终带 enable_search", () => {
@@ -48,6 +48,30 @@ describe("buildChatCompletionBody", () => {
     expect(body.enable_search).toBeUndefined();
     expect(body.extra_body).toBeUndefined();
   });
+
+  it("千问专属字段不下发给其它供应商", () => {
+    const body = buildChatCompletionBody("gpt-4o-mini", [{ role: "user", content: "hi" }], {
+      stream: false,
+      enableSearch: false,
+      jsonObject: true,
+      highResolution: true
+    });
+    expect(body.response_format).toBeUndefined();
+    expect(body.vl_high_resolution_images).toBeUndefined();
+    expect(body.enable_thinking).toBeUndefined();
+  });
+
+  it("千问仍带 JSON 与高分辨率开关", () => {
+    const body = buildChatCompletionBody("qwen3-vl-plus", [{ role: "user", content: "hi" }], {
+      stream: false,
+      enableSearch: false,
+      jsonObject: true,
+      highResolution: true
+    });
+    expect(body.response_format).toEqual({ type: "json_object" });
+    expect(body.vl_high_resolution_images).toBe(true);
+    expect(body.enable_thinking).toBe(false);
+  });
 });
 
 describe("parseUsage", () => {
@@ -93,5 +117,59 @@ describe("sanitizeChatImages", () => {
     ]);
     expect(sanitizeChatImages([{ mime: "image/png", data: "a".repeat(1_800_001) }])).toEqual([]);
     expect(sanitizeChatImages([{ mime: "image/svg+xml", data: "YQ==" }])).toEqual([]);
+  });
+});
+
+describe("OpenAiCompatClient 独立 provider", () => {
+  afterEach(() => {
+    vi.unstubAllGlobals();
+  });
+
+  it("单次调用可覆盖 baseUrl、apiKey 与模型名", async () => {
+    const calls: Array<{ url: string; auth: string; body: Record<string, unknown> }> = [];
+    vi.stubGlobal("fetch", async (url: string, init: RequestInit) => {
+      calls.push({
+        url,
+        auth: String((init.headers as Record<string, string>).Authorization),
+        body: JSON.parse(String(init.body)) as Record<string, unknown>
+      });
+      return new Response(JSON.stringify({ choices: [{ message: { content: "ok" } }] }), {
+        status: 200,
+        headers: { "Content-Type": "application/json" }
+      });
+    });
+    const client = new OpenAiCompatClient({
+      apiKey: "chat-key",
+      baseUrl: "https://chat.example/v1",
+      model: "chat-model"
+    });
+    const result = await client.completeChat([{ role: "user", content: "hi" }], [], {
+      model: "qwen3-vl-plus",
+      baseUrl: "https://vl.example/v1",
+      apiKey: "vl-key",
+      enableSearch: false
+    });
+    expect(result.content).toBe("ok");
+    expect(calls[0]?.url).toBe("https://vl.example/v1/chat/completions");
+    expect(calls[0]?.auth).toBe("Bearer vl-key");
+    expect(calls[0]?.body.model).toBe("qwen3-vl-plus");
+  });
+
+  it("不传覆盖时仍走对话配置", async () => {
+    let seen = "";
+    vi.stubGlobal("fetch", async (url: string) => {
+      seen = url;
+      return new Response(JSON.stringify({ choices: [{ message: { content: "ok" } }] }), {
+        status: 200,
+        headers: { "Content-Type": "application/json" }
+      });
+    });
+    const client = new OpenAiCompatClient({
+      apiKey: "chat-key",
+      baseUrl: "https://chat.example/v1",
+      model: "chat-model"
+    });
+    await client.completeChat([{ role: "user", content: "hi" }], [], { enableSearch: false });
+    expect(seen).toBe("https://chat.example/v1/chat/completions");
   });
 });

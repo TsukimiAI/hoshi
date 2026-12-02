@@ -96,7 +96,7 @@ export async function searchDeepSeekOfficial(
     body: JSON.stringify({
       model,
       max_tokens: 1024,
-      messages: [{ role: "user", content: `请用网页检索「${query}」。天气类问题必须列出城市、日期、最高温和最低温，有数字就写数字。不要只返回网站导航标题。` }],
+      messages: [{ role: "user", content: `请用网页检索「${query}」。只摘录资料原文：角色名、作品名、发色、瞳色、服饰这类事实，逐条列出。不要写检索过程，不要写「我会先…」这类说明，不要只返回网站导航标题。天气类问题必须列出城市、日期、最高温和最低温，有数字就写数字。` }],
       tools: [{ type: "web_search_20250305", name: "web_search", max_uses: 1 }]
     }),
     signal

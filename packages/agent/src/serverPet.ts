@@ -1,7 +1,8 @@
 import type { IncomingMessage, ServerResponse } from "node:http";
 import type { PetGlanceRequest, PetScreenPutRequest } from "@hoshi/shared";
-import { matchGlanceInterval } from "./petScreen/content";
+import { isScreenTurn, matchGlanceInterval } from "./petScreen/content";
 import { runPetGlance } from "./petScreen/glance";
+import { mainModelSeesImages } from "./runtime";
 import type { AgentRouteCtx } from "./serverHttp";
 import { readBody, writeJson, writeSse } from "./serverHttp";
 
@@ -19,18 +20,24 @@ export async function handlePet(
     }
     const sessionId = body.sessionId?.trim() ?? "";
     const session = sessionId ? await ctx.repo.getSession(sessionId) : null;
+    if (session && session.characterId !== ctx.getActiveCharacter().id) {
+      writeJson(res, 403, { message: "这个会话属于其它角色，只读" });
+      return true;
+    }
     const settings = ctx.getSettings();
+    const message = body.message ?? "";
     const intervalId =
       session &&
       matchGlanceInterval({
         enabled: settings.screen.enabled,
         kind: session.kind,
         sessionId,
-        message: body.message ?? "",
+        message,
         now: Date.now(),
         open: ctx.petSlot.openInterval()
       });
-    writeJson(res, 200, { join: Boolean(intervalId) });
+    // 问的是屏幕上的东西也要现抓一帧：屏幕上还没主动搭过话时，旧帧可能早就过期了。
+    writeJson(res, 200, { join: Boolean(intervalId) || isScreenTurn(message) });
     return true;
   }
 
@@ -47,6 +54,10 @@ export async function handlePet(
     }
     if (session.kind !== "chat") {
       writeJson(res, 400, { message: "只有桌宠会话可以看桌面" });
+      return true;
+    }
+    if (session.characterId !== ctx.getActiveCharacter().id) {
+      writeJson(res, 403, { message: "这个会话属于其它角色，只读" });
       return true;
     }
     const settings = ctx.getSettings();
@@ -67,15 +78,19 @@ export async function handlePet(
       writeJson(res, 400, { message: stored.reason === "too-large" ? "图片太大" : "图片无法识别" });
       return true;
     }
-    console.info(
-      JSON.stringify({
-        src: "hoshi.screen",
-        sessionId,
-        hash: (body.hash ?? "").trim().toLowerCase(),
-        bytes: (body.data ?? "").replace(/\s+/g, "").length,
-        stored: stored.stored
-      })
-    );
+    // 只存帧：识图在真正需要看的时候由 VisionService 现场做，不再每帧后台跑一次。
+    // 同帧重传只续期，不刷日志：静态桌面下每次 tick 都会走到这里。
+    if (stored.stored) {
+      console.info(
+        JSON.stringify({
+          src: "hoshi.screen",
+          sessionId,
+          hash: (body.hash ?? "").trim().toLowerCase(),
+          bytes: (body.data ?? "").replace(/\s+/g, "").length,
+          stored: true
+        })
+      );
+    }
     writeJson(res, 200, { ok: true, stored: stored.stored });
     return true;
   }
@@ -109,20 +124,35 @@ export async function handlePet(
         writeSse(res, { event: "error", data: { message: "会话不存在" } });
       } else {
         const settings = ctx.getSettings();
-        const events = await runPetGlance({
-          sessionId,
-          sessionKind: session.kind,
-          enabled: settings.screen.enabled,
-          stillEnabled: () => ctx.getSettings().screen.enabled,
-          personaPrompt: ctx.persona.systemPrompt,
-          now: Date.now(),
-          signal: glanceAbort.signal,
-          slot: ctx.petSlot,
-          completeChat: (messages) => ctx.llm.completeChat(messages, [], { timeoutMs: 60_000 }),
-          appendMessage: (row) => ctx.repo.appendMessage(row)
-        });
-        for (const event of events) {
-          writeSse(res, event);
+        const persona = ctx.getPersona();
+        const character = ctx.getActiveCharacter();
+        if (session.characterId !== character.id) {
+          writeSse(res, { event: "error", data: { message: "这个会话属于其它角色，只读" } });
+        } else {
+          const glanceNow = Date.now();
+          const recentSpeeches = (await ctx.repo.listMessages(sessionId, 40))
+            .filter((item) => item.role === "assistant" && item.intervalId)
+            .map((item) => item.content);
+          const events = await runPetGlance({
+            sessionId,
+            sessionKind: session.kind,
+            enabled: settings.screen.enabled,
+            stillEnabled: () => ctx.getSettings().screen.enabled,
+            canSeeImages: mainModelSeesImages(ctx.llm.snapshot().model),
+            recentSpeeches,
+            personaPrompt: persona.systemPrompt,
+            userTitle: character.userTitle,
+            charName: character.name,
+            now: glanceNow,
+            vision: ctx.vision,
+            signal: glanceAbort.signal,
+            slot: ctx.petSlot,
+            completeChat: (messages) => ctx.llm.completeChat(messages, [], { timeoutMs: 60_000 }),
+            appendMessage: (row) => ctx.repo.appendMessage(row)
+          });
+          for (const event of events) {
+            writeSse(res, event);
+          }
         }
       }
     } catch (error) {

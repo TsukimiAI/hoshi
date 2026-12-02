@@ -10,10 +10,14 @@ export function sessionTitleFromUserMessage(message: string): string {
 
 export type SessionKind = "chat" | "desk";
 
+/** character：只看当前角色；all：全部角色（只读）。 */
+export type SessionListScope = "character" | "all";
+
 export interface SessionItem {
   id: string;
   title: string;
   kind: SessionKind;
+  characterId: string;
   createdAt: string;
   updatedAt: string;
   lastMessageAt: string | null;
@@ -40,11 +44,30 @@ export interface SessionListResponse {
 export interface SessionMessagesResponse {
   session: SessionItem;
   messages: SessionMessage[];
+  /** true = 属于其它角色的历史会话，只读。 */
+  readonly: boolean;
 }
 
-export type UsagePurpose = "chat" | "tool" | "compact" | "extract" | "asr" | "embed";
+export type UsagePurpose =
+  | "chat"
+  | "tool"
+  | "compact"
+  | "extract"
+  | "asr"
+  | "embed"
+  | "vision"
+  | "expression";
 
-export const USAGE_PURPOSES: UsagePurpose[] = ["chat", "tool", "compact", "extract", "asr", "embed"];
+export const USAGE_PURPOSES: UsagePurpose[] = [
+  "chat",
+  "tool",
+  "compact",
+  "extract",
+  "asr",
+  "embed",
+  "vision",
+  "expression"
+];
 
 export interface UsageTotals {
   promptTokens: number;

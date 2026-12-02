@@ -1,5 +1,5 @@
 import type { CanvasItem } from "./canvas";
-import type { Emotion } from "./emotion";
+import type { Emotion, EmotionAssessment } from "./emotion";
 
 export type ChatMessageRole = "system" | "user" | "assistant";
 
@@ -121,6 +121,7 @@ export interface DoneEvent {
   data: {
     ok: true;
     usage?: LlmUsage;
+    emotionAssessment?: EmotionAssessment;
   };
 }
 

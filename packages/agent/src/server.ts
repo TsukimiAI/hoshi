@@ -1,10 +1,20 @@
 import { randomUUID } from "node:crypto";
 import { createServer } from "node:http";
 import { AgentRuntime } from "./runtime";
-import { loadPersona } from "./persona";
+import { loadPersona, type PersonaConfig } from "./persona";
 import { OpenAiCompatClient } from "./llm/openai";
-import type { ChatSettings, HoshiSettings, PluginListResponse } from "@hoshi/shared";
-import { DEFAULT_HOSHI_SETTINGS, type MemoryListResponse } from "@hoshi/shared";
+import type {
+  ChatSettings,
+  HoshiSettings,
+  PluginListResponse,
+  VoiceSettings
+} from "@hoshi/shared";
+import {
+  BUILTIN_CHARACTER_ID,
+  DEFAULT_HOSHI_SETTINGS,
+  NEUTRAL_USER_TITLE,
+  type MemoryListResponse
+} from "@hoshi/shared";
 import { httpAuthorized } from "./agentAuth";
 import { sanitizeFactText } from "./memory/extract";
 import { PluginRegistry } from "./plugins/registry";
@@ -27,12 +37,15 @@ import { KnowledgeService } from "./knowledge/service";
 import { KnowledgeToolHost } from "./knowledge/tool";
 import { CanvasRepo } from "./storage/canvasRepo";
 import { CanvasToolHost } from "./canvas/tool";
-import { WebToolHost, resolveDeepseekSearchKey } from "./web/tool";
+import { WebToolHost, createVisionSearch, resolveDeepseekSearchKey } from "./web/tool";
+import { VisionService } from "./vision/service";
+import { ExpressionService } from "./expression";
 import { DashScopeRerank } from "./knowledge/rerank";
 import { rewriteQuery } from "./knowledge/queryRewrite";
 import type { AgentRouteCtx } from "./serverHttp";
 import { readBody, resolveChatDeskMode, writeJson } from "./serverHttp";
 import { handleSessions } from "./serverSessions";
+import { handleCharacter } from "./serverCharacter";
 import { handleCanvas } from "./serverCanvas";
 import { handleKb } from "./serverKb";
 import { handlePet } from "./serverPet";
@@ -60,6 +73,12 @@ export interface AgentServerConfig {
 
 export function createAgentServer(config: AgentServerConfig) {
   const persona = loadPersona(config.personaPath);
+  let personaState = persona;
+  let activeCharacter = {
+    id: BUILTIN_CHARACTER_ID,
+    name: persona.name,
+    userTitle: NEUTRAL_USER_TITLE
+  };
   const plugins = new PluginRegistry(
     config.pluginsDir,
     config.storageDir,
@@ -103,8 +122,12 @@ export function createAgentServer(config: AgentServerConfig) {
       return { history: ordinary.history, lookback: ordinary.lookback, intervalId: null };
     }
     petSlot.touchInterval(Date.now());
+    // 区间里的搭话被普通历史挡在外面；接话要看得见那句，所以追加，不替换整段历史。
+    const seen = new Set(ordinary.messageIds);
+    const joined = rows.filter((row) => row.intervalId === intervalId && !seen.has(row.id));
     return {
-      history: SessionRepo.toPromptHistory(rows.filter((row) => row.intervalId === intervalId)),
+      history: [...ordinary.history, ...SessionRepo.toPromptHistory(joined)],
+      lookback: ordinary.lookback,
       intervalId
     };
   };
@@ -133,13 +156,16 @@ export function createAgentServer(config: AgentServerConfig) {
     apiKey: lastSettings.knowledge.embedding.apiKey,
     baseUrl: lastSettings.knowledge.embedding.baseUrl
   }));
-  const memoryRepo = new MemoryRepo(db, embedding);
+  const memoryRepo = new MemoryRepo(db, embedding, () => activeCharacter.id);
   void memoryRepo.backfillEmbeddings().catch(() => undefined);
-  const rerank = new DashScopeRerank(() => ({
-    apiKey: lastSettings.knowledge.rerank.apiKey || lastSettings.model.apiKey,
-    baseUrl: lastSettings.knowledge.rerank.baseUrl,
-    model: lastSettings.knowledge.rerank.model
-  }));
+  const rerankApiKey = lastSettings.knowledge.rerank.apiKey || lastSettings.model.apiKey;
+  const rerank = rerankApiKey
+    ? new DashScopeRerank(() => ({
+        apiKey: rerankApiKey,
+        baseUrl: lastSettings.knowledge.rerank.baseUrl,
+        model: lastSettings.knowledge.rerank.model
+      }))
+    : undefined;
   const rewriteQueryFn = (query: string, mode: "rewrite" | "multi"): Promise<string[]> =>
     rewriteQuery(
       (messages) =>
@@ -164,30 +190,29 @@ export function createAgentServer(config: AgentServerConfig) {
     })
   );
   const pluginHost = new CompositePluginHost([plugins, mcp, knowledgeHost, webHost, canvasHost]);
-  const runtime = new AgentRuntime({
-    persona,
+  const vision = new VisionService({
     llm,
-    plugins: pluginHost
+    getSettings: () => lastSettings,
+    search: createVisionSearch(webHost)
+  });
+  const expression = new ExpressionService({
+    llm,
+    getSettings: () => lastSettings,
+    getPersona: () => personaState
+  });
+  const runtime = new AgentRuntime({
+    persona: personaState,
+    llm,
+    plugins: pluginHost,
+    vision,
+    expression
   });
   let chatSettings: ChatSettings = { ...DEFAULT_HOSHI_SETTINGS.chat };
+  /** 主进程按当前角色合并后的声线；null 表示尚未下发，用全局设置。 */
+  let voiceOverride: VoiceSettings | null = null;
+  const getVoiceSettings = (): VoiceSettings => voiceOverride ?? lastSettings.voice;
 
-  const applySettings = (settings: HoshiSettings): void => {
-    llm.updateConfig({
-      apiKey: settings.model.apiKey,
-      baseUrl: settings.model.baseUrl,
-      model: settings.model.model
-    });
-    chatSettings = { ...settings.chat };
-    lastSettings = settings;
-    if (!settings.screen.enabled) {
-      petSlot.clearPixels();
-      petSlot.clearInterval();
-    }
-    knowledgeService.applySettings(settings.knowledge);
-    plugins.reload(settings);
-    void mcp.reload();
-    runtime.setReferenceSites(settings.chat.referenceSites);
-    const voice = settings.voice;
+  const applyVoiceProfile = (voice: VoiceSettings): void => {
     if (
       voice.ttsBackend === "gpt-sovits" &&
       voiceSessionCount() === 0 &&
@@ -213,6 +238,56 @@ export function createAgentServer(config: AgentServerConfig) {
     }
   };
 
+  const setPersona = (next: PersonaConfig): void => {
+    personaState = next;
+    runtime.setPersona(next);
+  };
+
+  const setActiveCharacter = (info: {
+    id: string;
+    name: string;
+    userTitle: string;
+  }): void => {
+    activeCharacter = {
+      id: info.id.trim() || BUILTIN_CHARACTER_ID,
+      name: info.name.trim() || info.id,
+      userTitle: info.userTitle.trim() || NEUTRAL_USER_TITLE
+    };
+  };
+
+  const setVoice = (voice: VoiceSettings | null): void => {
+    voiceOverride = voice;
+    applyVoiceProfile(getVoiceSettings());
+  };
+
+  const applySettings = (settings: HoshiSettings): void => {
+    llm.updateConfig({
+      apiKey: settings.model.apiKey,
+      baseUrl: settings.model.baseUrl,
+      model: settings.model.model
+    });
+    chatSettings = { ...settings.chat };
+    lastSettings = settings;
+    if (!settings.screen.enabled) {
+      petSlot.clearPixels();
+      petSlot.clearInterval();
+    }
+    knowledgeService.applySettings(settings.knowledge);
+    plugins.reload(settings);
+    void mcp.reload();
+    runtime.setReferenceSites(settings.chat.referenceSites);
+    applyVoiceProfile(getVoiceSettings());
+    // 人设输出层是可选链路：这里留一行，配置没生效时不用猜是开关还是模型名的问题。
+    console.error(
+      JSON.stringify({
+        src: "hoshi.expression",
+        phase: "settings",
+        enabled: settings.expression.enabled,
+        model: settings.expression.model.trim() || null
+      })
+    );
+  };
+
   const routeCtx: AgentRouteCtx = {
     repo,
     memoryRepo,
@@ -223,11 +298,14 @@ export function createAgentServer(config: AgentServerConfig) {
     webHost,
     runtime,
     llm,
-    persona,
+    vision,
+    getPersona: () => personaState,
+    getActiveCharacter: () => activeCharacter,
     petSlot,
     plugins,
     getSettings: () => lastSettings,
     getChatSettings: () => chatSettings,
+    getVoiceSettings,
     turnWithInterval
   };
 
@@ -322,6 +400,9 @@ export function createAgentServer(config: AgentServerConfig) {
     if (await handleKb(routeCtx, req, res, method, url)) {
       return;
     }
+    if (await handleCharacter(routeCtx, req, res, method, url)) {
+      return;
+    }
     if (await handlePet(routeCtx, req, res, method, url)) {
       return;
     }
@@ -342,7 +423,9 @@ export function createAgentServer(config: AgentServerConfig) {
     getLlm: () => llm,
     getRuntime: () => runtime,
     getChatSettings: () => chatSettings,
-    getVoiceSettings: () => lastSettings.voice,
+    getVoiceSettings,
+    getSettings: () => lastSettings,
+    getActiveCharacter: () => activeCharacter,
     repo,
     memoryRepo,
     buildHistory: (sessionId) => buildSessionContext(repo, sessionId, chatSettings, llm),
@@ -361,13 +444,42 @@ export function createAgentServer(config: AgentServerConfig) {
   attachTtsGateway(server, {
     authToken,
     getLlm: () => llm,
-    getVoiceSettings: () => lastSettings.voice
+    getVoiceSettings
   });
+
+  const characterDataStats = async (
+    characterId: string
+  ): Promise<{ sessions: number; memories: number }> => {
+    const sessions = repo.listSessionIdsForCharacter(characterId).length;
+    const memories = await memoryRepo.countByCharacter(characterId);
+    return { sessions, memories };
+  };
+
+  const deleteCharacterData = async (
+    characterId: string
+  ): Promise<{ sessions: number; memories: number }> => {
+    const ids = repo.listSessionIdsForCharacter(characterId);
+    for (const sessionId of ids) {
+      await repo.deleteSession(sessionId);
+      canvasRepo.deleteBySession(sessionId);
+      petSlot.clearIfSession(sessionId);
+    }
+    const memories = await memoryRepo.deleteByCharacter(characterId);
+    return { sessions: ids.length, memories };
+  };
 
   return {
     server,
-    persona,
+    persona: personaState,
     applySettings,
+    setPersona,
+    setVoice,
+    setActiveCharacter,
+    getPersona: () => personaState,
+    getActiveCharacter: () => activeCharacter,
+    getVoiceSettings,
+    characterDataStats,
+    deleteCharacterData,
     authToken,
     mcpReady: mcp.reload(),
     close: () => {

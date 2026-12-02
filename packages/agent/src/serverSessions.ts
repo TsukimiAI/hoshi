@@ -12,7 +12,10 @@ export async function handleSessions(
 ): Promise<boolean> {
   if (method === "GET" && url.pathname === "/v1/sessions") {
     const kind: SessionKind = url.searchParams.get("kind") === "desk" ? "desk" : "chat";
-    const sessions = await ctx.repo.listSessions(30, kind);
+    const scope = url.searchParams.get("scope") === "all" ? "all" : "character";
+    const sessions = await ctx.repo.listSessions(30, kind, {
+      characterId: scope === "all" ? null : ctx.getActiveCharacter().id
+    });
     const data: SessionListResponse = { sessions };
     writeJson(res, 200, data);
     return true;
@@ -29,19 +32,34 @@ export async function handleSessions(
     if (!body) {
       return true;
     }
-    const session = await ctx.repo.createSession(body.title, body.kind === "desk" ? "desk" : "chat");
+    const session = await ctx.repo.createSession(
+      body.title,
+      body.kind === "desk" ? "desk" : "chat",
+      ctx.getActiveCharacter().id
+    );
     writeJson(res, 200, session);
     return true;
   }
 
   const deleteMatch = url.pathname.match(/^\/v1\/sessions\/([0-9a-fA-F-]+)$/);
   if (method === "DELETE" && deleteMatch) {
-    const deleted = await ctx.repo.deleteSession(deleteMatch[1]);
+    const sessionId = deleteMatch[1];
+    const session = await ctx.repo.getSession(sessionId);
+    if (!session) {
+      writeJson(res, 404, { error: "session_not_found" });
+      return true;
+    }
+    if (session.characterId !== ctx.getActiveCharacter().id) {
+      writeJson(res, 403, { error: "session_readonly" });
+      return true;
+    }
+    const deleted = await ctx.repo.deleteSession(sessionId);
     if (!deleted) {
       writeJson(res, 404, { error: "session_not_found" });
       return true;
     }
-    ctx.petSlot.clearIfSession(deleteMatch[1]);
+    ctx.canvasRepo.deleteBySession(sessionId);
+    ctx.petSlot.clearIfSession(sessionId);
     writeJson(res, 200, { ok: true });
     return true;
   }
@@ -75,7 +93,11 @@ export async function handleSessions(
       return true;
     }
     const messages = await ctx.repo.listMessages(sessionId, 200);
-    const data: SessionMessagesResponse = { session, messages };
+    const data: SessionMessagesResponse = {
+      session,
+      messages,
+      readonly: session.characterId !== ctx.getActiveCharacter().id
+    };
     writeJson(res, 200, data);
     return true;
   }

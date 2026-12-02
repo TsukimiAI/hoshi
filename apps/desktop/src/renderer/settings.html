@@ -14,8 +14,9 @@
         <button class="nav-btn" type="button" data-section="memory">记忆</button>
         <button class="nav-btn" type="button" data-section="usage">用量</button>
         <button class="nav-btn" type="button" data-section="presentation">气泡</button>
+        <button class="nav-btn" type="button" data-section="character">角色</button>
         <button class="nav-btn" type="button" data-section="theme">主题</button>
-        <button class="nav-btn" type="button" data-section="voice">语音</button>
+        <button class="nav-btn" type="button" data-section="voice">默认语音</button>
         <button class="nav-btn" type="button" data-section="knowledge">知识库</button>
         <button class="nav-btn" type="button" data-section="screen">屏幕捕捉</button>
         <button class="nav-btn" type="button" data-section="plugins">插件市场</button>
@@ -24,8 +25,9 @@
         <form id="settings-form">
           <div class="section" data-section="model">
             <h1>模型配置</h1>
-            <p class="section-lead">对话模型配置，请填写具有多模态能力的模型</p>
+            <p class="section-lead">对话模型、识图模型与人设输出层分开配置</p>
             <div class="section-card">
+              <p class="group-label">对话模型</p>
               <label>API Key
                 <input id="apiKey" type="password" autocomplete="off" />
                 <span class="field-hint">模型密钥</span>
@@ -36,7 +38,41 @@
               </label>
               <label>模型名
                 <input id="model" type="text" />
-                <span class="field-hint">模型名</span>
+                <span class="field-hint">多模态模型可以直接看图；纯文本模型由下面的识图模型代看</span>
+              </label>
+            </div>
+            <div class="section-card">
+              <p class="group-label">识图模型</p>
+              <label class="plugin-toggle"><input id="visionEnabled" type="checkbox" />启用识图层</label>
+              <p class="field-hint">关闭后纯文本对话模型无法看图，识图工具也不挂载</p>
+              <label>Base URL
+                <input id="visionBaseUrl" type="text" placeholder="留空沿用对话 Base URL" />
+                <span class="field-hint">留空沿用对话 Base URL；跨供应商时务必填写，否则会打到对话地址</span>
+              </label>
+              <label>API Key
+                <input id="visionApiKey" type="password" autocomplete="off" placeholder="留空沿用对话 API Key" />
+                <span class="field-hint">留空沿用对话 API Key</span>
+              </label>
+              <label>模型名
+                <input id="visionModel" type="text" placeholder="例如 qwen3-vl-plus" />
+                <span class="field-hint">关闭开关或留空模型名都表示不启用识图；建议 qwen3-vl-plus。识图没把握时会按外观联网反查角色名（用对话配置里的联网搜索 Key）</span>
+              </label>
+            </div>
+            <div class="section-card">
+              <p class="group-label">人设输出层（仅桌宠）</p>
+              <label class="plugin-toggle"><input id="expressionEnabled" type="checkbox" />启用角色扮演改写层</label>
+              <p class="field-hint">对话模型照常决策与出稿，再由这一层单独把台词改成角色口吻；工作台不使用。每轮多几次模型调用，会增加延迟与费用</p>
+              <label>Base URL
+                <input id="expressionBaseUrl" type="text" placeholder="留空沿用对话 Base URL" />
+                <span class="field-hint">留空沿用对话 Base URL；跨供应商时务必填写</span>
+              </label>
+              <label>API Key
+                <input id="expressionApiKey" type="password" autocomplete="off" placeholder="留空沿用对话 API Key" />
+                <span class="field-hint">留空沿用对话 API Key</span>
+              </label>
+              <label>模型名
+                <input id="expressionModel" type="text" placeholder="例如填微调后的角色扮演模型" />
+                <span class="field-hint">关闭开关或留空模型名都表示不启用；只改说法不改事实，不达标会回退成对话模型的原文</span>
               </label>
             </div>
           </div>
@@ -135,6 +171,110 @@
               </div>
             </div>
           </div>
+          <div class="section hidden" data-section="character">
+            <h1>角色</h1>
+            <p class="section-lead">内置星奈的名称与人设只读；每个角色有自己的称呼、声线、唤醒词与形象</p>
+            <div class="section-card">
+              <label>当前角色
+                <select id="character-select"></select>
+              </label>
+              <div class="plugin-actions">
+                <input id="character-new-name" type="text" maxlength="32" placeholder="新角色名字" />
+                <button id="character-create" type="button">新建</button>
+                <button id="character-activate" type="button">切换</button>
+                <button id="character-duplicate" type="button">复制</button>
+                <button id="character-export" type="button">导出</button>
+                <button id="character-import" type="button">导入</button>
+                <button id="character-remove" type="button">删除</button>
+              </div>
+            </div>
+            <div class="section-card">
+              <label>名称
+                <input id="character-name" type="text" maxlength="32" />
+              </label>
+              <label>对你的称呼
+                <input id="character-user-title" type="text" maxlength="16" />
+                <span class="field-hint">最多 16 字，不能含 {} 与换行</span>
+              </label>
+              <label>人设提示词
+                <textarea id="character-prompt" rows="8"></textarea>
+                <span class="field-hint">支持 {user} 与 {char}；内置星奈只读</span>
+              </label>
+              <div class="plugin-actions">
+                <button id="character-polish" type="button">润色人设</button>
+              </div>
+              <div id="character-polish-preview" class="hidden">
+                <label>润色结果（满意再覆盖）
+                  <textarea id="character-polish-text" rows="8"></textarea>
+                </label>
+                <div class="plugin-actions">
+                  <button id="character-polish-apply" type="button">覆盖人设</button>
+                  <button id="character-polish-cancel" type="button">放弃</button>
+                </div>
+              </div>
+              <div class="field-grid">
+                <label>默认表情
+                  <select id="character-default-emotion"></select>
+                </label>
+                <label>思考表情
+                  <select id="character-thinking-emotion"></select>
+                </label>
+              </div>
+            </div>
+            <div class="section-card">
+              <p class="group-label">形象</p>
+              <p id="character-sprite-status" class="field-hint"></p>
+              <div class="plugin-actions">
+                <button id="character-sprite-import" type="button">导入立绘目录</button>
+                <button id="character-sprite-clear" type="button">移除立绘</button>
+              </div>
+              <p id="character-live2d-status" class="field-hint"></p>
+              <div class="plugin-actions">
+                <button id="character-live2d-import" type="button">导入模型目录</button>
+                <button id="character-live2d-clear" type="button">移除模型</button>
+              </div>
+            </div>
+            <div class="section-card">
+              <p class="group-label">声线（留空继承默认语音）</p>
+              <div class="field-grid">
+                <label>后端
+                  <select id="character-tts-backend">
+                    <option value="">继承</option>
+                    <option value="gpt-sovits">GPT-SoVITS（本地）</option>
+                  </select>
+                </label>
+                <label>唤醒词
+                  <input id="character-wake-keyword" type="text" maxlength="12" placeholder="留空继承默认" />
+                  <span class="field-hint">2–12 个汉字；留空用默认唤醒词</span>
+                </label>
+              </div>
+              <label>参考音频
+                <input id="character-gsv-ref" type="text" />
+              </label>
+              <label>情绪参考音频
+                <textarea id="character-gsv-emotion" rows="3"></textarea>
+              </label>
+              <label>参考文本
+                <input id="character-gsv-prompt" type="text" />
+              </label>
+              <label>参考语言
+                <input id="character-gsv-lang" type="text" />
+              </label>
+              <label>GPT 权重
+                <input id="character-gsv-gpt" type="text" />
+              </label>
+              <label>SoVITS 权重
+                <input id="character-gsv-sovits" type="text" />
+              </label>
+              <div class="plugin-actions">
+                <button id="character-test-voice" type="button">测试本地语音</button>
+              </div>
+            </div>
+            <div class="plugin-actions">
+              <button id="character-save" type="button">保存角色</button>
+            </div>
+            <p id="character-status" class="field-hint"></p>
+          </div>
           <div class="section hidden" data-section="theme">
             <h1>主题</h1>
             <p class="section-lead">形象</p>
@@ -149,15 +289,7 @@
                 <output id="avatar-scale-value" for="avatar-scale">100%</output>
               </div>
               <div id="sprite-row" class="avatar-source-row">
-                <label>立绘
-                  <select id="sprite-model" disabled>
-                    <option value="">默认立绘</option>
-                  </select>
-                </label>
-                <div class="plugin-actions">
-                  <button id="sprite-pick" type="button">添加立绘</button>
-                  <button id="sprite-remove" type="button">移除</button>
-                </div>
+                <p class="field-hint">立绘在「角色」页导入与管理</p>
               </div>
               <div id="live2d-row" class="avatar-source-row hidden">
                 <label>模型
@@ -221,7 +353,8 @@
             <div id="wallpaper-history" class="wallpaper-history"></div>
           </div>
           <div class="section hidden" data-section="voice">
-            <h1>语音</h1>
+            <h1>默认语音</h1>
+            <p class="section-lead">全局凭据与默认声线；角色专属声线在「角色」页设置，留空继承这里</p>
             <div class="section-card">
               <p class="group-label">百炼凭据</p>
               <p class="field-hint">听和说共用</p>
@@ -271,8 +404,49 @@
               </div>
             </div>
             <div class="section-card">
+              <p class="group-label">本地唤醒</p>
+              <label class="plugin-toggle"><input id="wakeEnabled" type="checkbox" />语音唤醒</label>
+              <label>默认唤醒词
+                <input id="wakeKeyword" type="text" maxlength="12" placeholder="星奈" />
+                <span class="field-hint">2–12 个汉字；角色没设唤醒词时用这个</span>
+              </label>
+              <label>灵敏度
+                <select id="wakeSensitivity">
+                  <option value="sensitive">灵敏（容易唤醒，可能误触）</option>
+                  <option value="standard">标准</option>
+                  <option value="strict">严格（不易误触）</option>
+                </select>
+              </label>
+              <label>停顿判定
+                <select id="wakeSilence">
+                  <option value="1000">1.0 秒</option>
+                  <option value="1200">1.2 秒（默认）</option>
+                  <option value="1500">1.5 秒</option>
+                  <option value="2000">2.0 秒</option>
+                  <option value="2500">2.5 秒</option>
+                  <option value="3000">3.0 秒</option>
+                </select>
+                <span class="field-hint">按住说话时停下来多久算一句说完</span>
+              </label>
+              <div class="whisper-actions">
+                <button id="download-wake" type="button" disabled>下载唤醒模型</button>
+                <button id="stop-wake" type="button" disabled>停止</button>
+                <button id="delete-wake" type="button" disabled>删除</button>
+              </div>
+              <progress id="wake-progress" class="whisper-progress hidden" max="1" value="0"></progress>
+              <p class="field-hint">首次使用需下载约 32MB，落盘约 7MB；唤醒与客户端 VAD 共用这批模型</p>
+            </div>
+            <div class="section-card">
               <p class="group-label">说</p>
               <label class="plugin-toggle"><input id="ttsEnabled" type="checkbox" />语音播报</label>
+              <label>括号里的内容
+                <select id="parenSpeech">
+                  <option value="auto">自动：跳过动作描写，念补充说明</option>
+                  <option value="always">全部念出来</option>
+                  <option value="never">全部不念</option>
+                </select>
+                <span class="field-hint">角色模型常用（）写动作神态，这些不念；术语解释、原名这类补充说明照念</span>
+              </label>
               <div class="radio-row">
                 <label class="inline"><input type="radio" name="ttsBackend" value="dashscope" />百炼 CosyVoice</label>
                 <label class="inline"><input type="radio" name="ttsBackend" value="gpt-sovits" />本机 GPT-SoVITS</label>
@@ -280,7 +454,7 @@
               <div id="dashscope-fields">
                 <label>模型名
                   <input id="ttsModel" type="text" placeholder="cosyvoice-v2" />
-                  <span class="field-hint">CosyVoice的模型名</span>
+                  <span class="field-hint">CosyVoice的模型名；qwen3-tts-instruct-flash 会按情绪带语气，音色要填该模型的 voice</span>
                 </label>
                 <label>音色
                   <input id="ttsVoice" type="text" placeholder="longxiaochun_v2" />
@@ -295,6 +469,11 @@
                 <label>参考音频
                   <input id="gsvRefAudioPath" type="text" />
                   <span class="field-hint">音色的音频文件</span>
+                </label>
+                <label class="plugin-toggle"><input id="gsvEmotionRefEnabled" type="checkbox" />启用情绪参考音频</label>
+                <label>情绪参考音频
+                  <textarea id="gsvEmotionRefAudio" rows="3"></textarea>
+                  <span class="field-hint">每行一条，例如 sad=/Users/me/ref_sad.wav；路径后用 | 接该音频说的字：sad=/ref_sad.wav|今天好难过。留空则统一用上面的参考音频</span>
                 </label>
                 <label>参考文本
                   <input id="gsvPromptText" type="text" />
@@ -321,6 +500,7 @@
             <p class="section-lead">开启后，星奈会实时观看屏幕并且与你互动</p>
             <div class="section-card">
               <label class="plugin-toggle"><input id="screenEnabled" type="checkbox" />捕捉</label>
+              <p class="field-hint">截图在需要时会交给识图模型（或在「模型配置 → 识图模型」里配置的模型）查看；没配识图模型时只有多模态对话模型能看</p>
             </div>
           </div>
           <div class="section hidden" data-section="knowledge">

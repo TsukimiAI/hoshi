@@ -1,5 +1,7 @@
 type FormSettings = {
   model: { apiKey: string; baseUrl: string; model: string };
+  vision: { enabled: boolean; baseUrl: string; apiKey: string; model: string };
+  expression: { enabled: boolean; baseUrl: string; apiKey: string; model: string };
   chat: {
     contextBudget: number;
     compactTriggerToken: number;
@@ -34,6 +36,8 @@ type FormSettings = {
     ttsVoice: string;
     gsvBaseUrl: string;
     gsvRefAudioPath: string;
+    gsvEmotionRefAudio: string;
+    gsvEmotionRefEnabled: boolean;
     gsvPromptText: string;
     gsvPromptLang: string;
     gsvGptWeights: string;
@@ -41,6 +45,13 @@ type FormSettings = {
     whisperBin: string;
     whisperModelPath: string;
     ttsEnabled: boolean;
+    parenSpeech: "auto" | "always" | "never";
+  };
+  wake: {
+    enabled: boolean;
+    defaultKeyword: string;
+    sensitivity: "sensitive" | "standard" | "strict";
+    silenceMs: number;
   };
   knowledge: {
     enabled: boolean;
@@ -90,6 +101,7 @@ type MemoryItem = {
   text: string;
   kind: string;
   topic: string;
+  scope?: "user" | "character";
   status: string;
   sourceSessionId: string | null;
   createdAt: string;
@@ -124,12 +136,83 @@ type UsageSummary = {
   }>;
 };
 
+interface CharacterSummaryView {
+  id: string;
+  name: string;
+  avatar: "sprite" | "live2d";
+  hasSprite: boolean;
+  hasLive2d: boolean;
+  active: boolean;
+  configured: boolean;
+  builtin: boolean;
+}
+
+interface CharacterVoiceView {
+  ttsBackend: string;
+  ttsModel: string;
+  ttsVoice: string;
+  gsvRefAudioPath: string;
+  gsvEmotionRefAudio: string;
+  gsvPromptText: string;
+  gsvPromptLang: string;
+  gsvGptWeights: string;
+  gsvSovitsWeights: string;
+}
+
+interface CharacterProfileView {
+  id: string;
+  name: string;
+  userTitle: string;
+  prompt: string;
+  defaultEmotion: string;
+  thinkingEmotion: string;
+  avatar: "sprite" | "live2d";
+  avatarScale: number;
+  live2dMode: "auto" | "emotion" | "vts";
+  live2dFraming: "auto" | "full" | "half";
+  live2dAppearance: string[];
+  live2dAuto: unknown;
+  assets: {
+    sprite: { kind: "builtin" | "pack"; id: string } | null;
+    live2d: { dir: string; fingerprint: string } | null;
+  };
+  voice: CharacterVoiceView;
+  wakeKeyword: string;
+  builtin: boolean;
+  configured: boolean;
+}
+
+type CharacterResult = { ok: true; character: CharacterProfileView } | { ok: false; error: string };
+
 interface SettingsApi {
   getSettings: () => Promise<FormSettings>;
   saveSettings: (settings: FormSettings) => Promise<FormSettings>;
   setAvatar?: (mode: "sprite" | "live2d") => Promise<FormSettings["appearance"]>;
   setLive2dMode?: (mode: "auto" | "emotion" | "vts") => Promise<FormSettings["appearance"]>;
   setAvatarScale?: (scale: number) => Promise<FormSettings["appearance"]>;
+  listCharacters?: () => Promise<CharacterSummaryView[]>;
+  getCharacter?: (id: string) => Promise<CharacterResult>;
+  updateCharacter?: (id: string, patch: Partial<CharacterProfileView>) => Promise<CharacterResult>;
+  activateCharacter?: (id: string) => Promise<CharacterResult>;
+  createCharacter?: (name: string) => Promise<CharacterResult>;
+  characterEmotions?: (id: string) => Promise<string[]>;
+  polishCharacterPrompt?: (text: string) => Promise<string>;
+  testCharacterVoice?: (id: string) => Promise<{ ok: true }>;
+  duplicateCharacter?: (id: string) => Promise<CharacterResult>;
+  removeCharacter?: (id: string) => Promise<
+    { ok: true; stats: { sessions: number; memories: number } } | { ok: false; error: string }
+  >;
+  characterStats?: (id: string) => Promise<{ sessions: number; memories: number }>;
+  importCharacterSprite?: () => Promise<
+    | { ok: true; packId: string; missing: string[]; ignored: string[] }
+    | { ok: false; error?: string }
+  >;
+  importCharacterLive2d?: () => Promise<
+    | { ok: true; pending: { dir: string; fingerprint: string; ownerId: string | null } }
+    | { ok: false; error?: string }
+  >;
+  exportCharacterFile?: (id: string) => Promise<{ ok: true } | { ok: false; error?: string }>;
+  importCharacterFile?: () => Promise<{ ok: true; character: CharacterProfileView } | { ok: false; error?: string }>;
   live2dManifest?: (dir?: string) => Promise<
     { ok: true; manifest: { mode: "emotion" | "vts" } } | { ok: false; error: string }
   >;
@@ -168,6 +251,19 @@ interface SettingsApi {
   stopWhisperDownload: () => Promise<{ ok: true }>;
   deleteWhisperModel: () => Promise<{ ok: boolean; removed: number }>;
   onWhisperDownloadProgress: (
+    handler: (progress: { loaded: number; total: number }) => void
+  ) => () => void;
+  wakeModelStatus: () => Promise<{
+    ready: boolean;
+    partialBytes: number;
+    downloading: boolean;
+    loaded: number;
+    total: number;
+  }>;
+  downloadWakeModels: () => Promise<{ ok: true; skipped: boolean; stopped: boolean; busy: boolean }>;
+  stopWakeDownload: () => Promise<{ ok: true }>;
+  deleteWakeModels: () => Promise<{ ok: boolean; removed: number }>;
+  onWakeDownloadProgress: (
     handler: (progress: { loaded: number; total: number }) => void
   ) => () => void;
   getWallpaper?: () => Promise<string>;
@@ -279,6 +375,10 @@ function syncVoicePanels(): void {
   }
 }
 
+let currentUserTitle = "老师";
+let refreshCharacterPanel: (() => Promise<void>) | null = null;
+let saveCharacterDraft: (() => Promise<void>) | null = null;
+
 async function bootstrapSettings() {
   const hoshi = (window as Window & { hoshi?: SettingsApi }).hoshi;
   const form = document.getElementById("settings-form") as HTMLFormElement;
@@ -329,6 +429,20 @@ async function bootstrapSettings() {
     setText("apiKey", settings.model.apiKey);
     setText("baseUrl", settings.model.baseUrl);
     setText("model", settings.model.model);
+    setText("visionBaseUrl", settings.vision.baseUrl);
+    setText("visionApiKey", settings.vision.apiKey);
+    setText("visionModel", settings.vision.model);
+    const visionEnabled = document.getElementById("visionEnabled") as HTMLInputElement | null;
+    if (visionEnabled) {
+      visionEnabled.checked = settings.vision.enabled === true;
+    }
+    setText("expressionBaseUrl", settings.expression.baseUrl);
+    setText("expressionApiKey", settings.expression.apiKey);
+    setText("expressionModel", settings.expression.model);
+    const expressionEnabled = document.getElementById("expressionEnabled") as HTMLInputElement | null;
+    if (expressionEnabled) {
+      expressionEnabled.checked = settings.expression.enabled === true;
+    }
     setText("contextBudget", settings.chat.contextBudget);
     setText("compactTriggerToken", settings.chat.compactTriggerToken);
     setText("compactTriggerMsgCount", settings.chat.compactTriggerMsgCount);
@@ -359,12 +473,31 @@ async function bootstrapSettings() {
     if (ttsEnabled) {
       ttsEnabled.checked = settings.voice.ttsEnabled === true;
     }
+    (document.getElementById("parenSpeech") as HTMLSelectElement).value = settings.voice.parenSpeech;
     setText("gsvBaseUrl", settings.voice.gsvBaseUrl);
     setText("gsvRefAudioPath", settings.voice.gsvRefAudioPath);
+    setText("gsvEmotionRefAudio", settings.voice.gsvEmotionRefAudio);
+    const gsvEmotionRefEnabled = document.getElementById("gsvEmotionRefEnabled") as HTMLInputElement | null;
+    if (gsvEmotionRefEnabled) {
+      gsvEmotionRefEnabled.checked = settings.voice.gsvEmotionRefEnabled === true;
+    }
     setText("gsvPromptText", settings.voice.gsvPromptText);
     setText("gsvPromptLang", settings.voice.gsvPromptLang);
     setText("gsvGptWeights", settings.voice.gsvGptWeights);
     setText("gsvSovitsWeights", settings.voice.gsvSovitsWeights);
+    const wakeEnabled = document.getElementById("wakeEnabled") as HTMLInputElement | null;
+    if (wakeEnabled) {
+      wakeEnabled.checked = settings.wake.enabled === true;
+    }
+    setText("wakeKeyword", settings.wake.defaultKeyword);
+    const wakeSensitivity = document.getElementById("wakeSensitivity") as HTMLSelectElement | null;
+    if (wakeSensitivity) {
+      wakeSensitivity.value = settings.wake.sensitivity;
+    }
+    const wakeSilence = document.getElementById("wakeSilence") as HTMLSelectElement | null;
+    if (wakeSilence) {
+      wakeSilence.value = String(settings.wake.silenceMs);
+    }
     const screenEnabled = document.getElementById("screenEnabled") as HTMLInputElement | null;
     if (screenEnabled) {
       screenEnabled.checked = settings.screen.enabled === true;
@@ -415,9 +548,23 @@ async function bootstrapSettings() {
     if (!listFn) {
       return;
     }
+    if (hoshi.listCharacters) {
+      try {
+        const list = await hoshi.listCharacters();
+        const active = list.find((item) => item.active);
+        if (active) {
+          const detail = await hoshi.getCharacter?.(active.id);
+          if (detail?.ok) {
+            currentUserTitle = detail.character.userTitle || "老师";
+          }
+        }
+      } catch {
+        // 取不到就按默认称呼显示
+      }
+    }
     const active = await listFn.call(hoshi);
     const archived = archivedFn ? await archivedFn.call(hoshi) : { memories: [] };
-    renderMemories(active.memories, archived.memories);
+    renderMemories(active.memories, archived.memories, currentUserTitle);
   };
 
   document.querySelectorAll('input[name="ttsBackend"], input[name="asrBackend"]').forEach((input) => {
@@ -523,6 +670,105 @@ async function bootstrapSettings() {
       await applyWhisperControls();
     }
   });
+  const downloadWakeBtn = document.getElementById("download-wake") as HTMLButtonElement | null;
+  const stopWakeBtn = document.getElementById("stop-wake") as HTMLButtonElement | null;
+  const deleteWakeBtn = document.getElementById("delete-wake") as HTMLButtonElement | null;
+  const wakeProgress = document.getElementById("wake-progress") as HTMLProgressElement | null;
+  const paintWakeBar = (loaded: number, total: number): void => {
+    if (!wakeProgress || total <= 0) {
+      wakeProgress?.classList.add("hidden");
+      return;
+    }
+    wakeProgress.classList.remove("hidden");
+    wakeProgress.max = total;
+    wakeProgress.value = Math.min(loaded, total);
+  };
+  const applyWakeControls = async (): Promise<void> => {
+    const cache = await hoshi.wakeModelStatus();
+    const hasFile = cache.ready || cache.partialBytes > 0;
+    if (downloadWakeBtn) {
+      downloadWakeBtn.disabled = cache.downloading || cache.ready;
+      downloadWakeBtn.textContent =
+        !cache.ready && cache.partialBytes > 0 ? "继续下载" : "下载唤醒模型";
+    }
+    if (stopWakeBtn) {
+      stopWakeBtn.disabled = !cache.downloading;
+    }
+    if (deleteWakeBtn) {
+      deleteWakeBtn.disabled = cache.downloading || !hasFile;
+    }
+    if (cache.downloading) {
+      paintWakeBar(cache.loaded || cache.partialBytes, cache.total);
+      return;
+    }
+    if (!cache.ready && cache.partialBytes > 0) {
+      paintWakeBar(cache.partialBytes, cache.total);
+      return;
+    }
+    wakeProgress?.classList.add("hidden");
+  };
+  hoshi.onWakeDownloadProgress(({ loaded, total }) => {
+    paintWakeBar(loaded, total);
+    if (total > 0) {
+      const pct = Math.min(100, Math.floor((loaded / total) * 100));
+      status.textContent = `下载唤醒模型中 ${pct}%`;
+    }
+  });
+  downloadWakeBtn?.addEventListener("click", async () => {
+    status.textContent = "检查唤醒模型";
+    downloadWakeBtn.disabled = true;
+    if (stopWakeBtn) {
+      stopWakeBtn.disabled = false;
+    }
+    if (deleteWakeBtn) {
+      deleteWakeBtn.disabled = true;
+    }
+    try {
+      const result = await hoshi.downloadWakeModels();
+      if (result.busy) {
+        status.textContent = "正在下载";
+      } else if (result.stopped) {
+        status.textContent = "已停止";
+      } else if (result.skipped) {
+        status.textContent = "本地已有唤醒模型，未下载";
+      } else {
+        status.textContent = "唤醒模型已就绪";
+      }
+    } catch (error) {
+      status.textContent = error instanceof Error ? error.message : "下载失败";
+    } finally {
+      await applyWakeControls();
+    }
+  });
+  stopWakeBtn?.addEventListener("click", async () => {
+    status.textContent = "正在停止";
+    try {
+      await hoshi.stopWakeDownload();
+      status.textContent = "已停止";
+    } catch (error) {
+      status.textContent = error instanceof Error ? error.message : "停止失败";
+    } finally {
+      await applyWakeControls();
+    }
+  });
+  deleteWakeBtn?.addEventListener("click", async () => {
+    deleteWakeBtn.disabled = true;
+    status.textContent = "正在删除";
+    try {
+      const result = await hoshi.deleteWakeModels();
+      status.textContent = result.ok
+        ? result.removed > 0
+          ? "已删除唤醒模型"
+          : "没有可删除的文件"
+        : "正在下载，无法删除";
+    } catch (error) {
+      status.textContent = error instanceof Error ? error.message : "删除失败";
+    } finally {
+      await applyWakeControls();
+    }
+  });
+  void applyWakeControls();
+
   const testGsvBtn = document.getElementById("test-gsv") as HTMLButtonElement | null;
   if (testGsvBtn) {
     testGsvBtn.addEventListener("click", async () => {
@@ -559,6 +805,14 @@ async function bootstrapSettings() {
         void loadUsage().catch((error) => {
           status.textContent = error instanceof Error ? error.message : "用量读取失败";
         });
+      }
+      if (section === "memory") {
+        void loadMemories().catch((error) => {
+          status.textContent = error instanceof Error ? error.message : "记忆列表读取失败";
+        });
+      }
+      if (section === "character") {
+        void refreshCharacterPanel?.();
       }
     });
   });
@@ -628,12 +882,39 @@ async function bootstrapSettings() {
     event.preventDefault();
     status.textContent = "保存中";
     try {
+      // 角色页也在同一个 form 里，点底部「保存」时一并落盘，否则称呼等改动会丢。
+      const characterSection = document.querySelector('[data-section="character"]');
+      if (characterSection && !characterSection.classList.contains("hidden")) {
+        await saveCharacterDraft?.();
+      }
       const ttsPair = fixTtsPair(text("ttsModel"), text("ttsVoice"));
+      const wakeKeyword = text("wakeKeyword").trim();
+      if (!/^[\u4e00-\u9fa5]{2,12}$/.test(wakeKeyword)) {
+        status.textContent = "唤醒词需为 2–12 个汉字";
+        return;
+      }
+      const wakeSensitivityRaw = (document.getElementById("wakeSensitivity") as HTMLSelectElement | null)?.value;
+      const wakeSensitivity: FormSettings["wake"]["sensitivity"] =
+        wakeSensitivityRaw === "sensitive" || wakeSensitivityRaw === "strict" ? wakeSensitivityRaw : "standard";
+      const wakeSilenceRaw = Number((document.getElementById("wakeSilence") as HTMLSelectElement | null)?.value);
+      const wakeSilenceMs = [1000, 1200, 1500, 2000, 2500, 3000].includes(wakeSilenceRaw) ? wakeSilenceRaw : 1200;
       const payload: FormSettings = {
         model: {
           apiKey: text("apiKey").trim(),
           baseUrl: text("baseUrl").trim(),
           model: text("model").trim()
+        },
+        vision: {
+          enabled: checkbox("visionEnabled", lastSettings?.vision.enabled ?? true),
+          baseUrl: text("visionBaseUrl").trim(),
+          apiKey: text("visionApiKey").trim(),
+          model: text("visionModel").trim()
+        },
+        expression: {
+          enabled: checkbox("expressionEnabled", lastSettings?.expression.enabled ?? false),
+          baseUrl: text("expressionBaseUrl").trim(),
+          apiKey: text("expressionApiKey").trim(),
+          model: text("expressionModel").trim()
         },
         chat: {
           contextBudget: num("contextBudget"),
@@ -667,12 +948,24 @@ async function bootstrapSettings() {
           ttsEnabled: checkbox("ttsEnabled", lastSettings?.voice.ttsEnabled ?? true),
           gsvBaseUrl: text("gsvBaseUrl").trim(),
           gsvRefAudioPath: text("gsvRefAudioPath").trim(),
+          gsvEmotionRefAudio: text("gsvEmotionRefAudio"),
+          gsvEmotionRefEnabled: checkbox("gsvEmotionRefEnabled", lastSettings?.voice.gsvEmotionRefEnabled ?? false),
           gsvPromptText: text("gsvPromptText"),
           gsvPromptLang: text("gsvPromptLang").trim(),
           gsvGptWeights: text("gsvGptWeights").trim(),
           gsvSovitsWeights: text("gsvSovitsWeights").trim(),
           whisperBin: text("whisperBin").trim(),
-          whisperModelPath: text("whisperModelPath").trim()
+          whisperModelPath: text("whisperModelPath").trim(),
+          parenSpeech: (() => {
+            const raw = (document.getElementById("parenSpeech") as HTMLSelectElement | null)?.value;
+            return raw === "always" || raw === "never" ? raw : "auto";
+          })()
+        },
+        wake: {
+          enabled: checkbox("wakeEnabled", lastSettings?.wake.enabled ?? false),
+          defaultKeyword: wakeKeyword,
+          sensitivity: wakeSensitivity,
+          silenceMs: wakeSilenceMs
         },
         knowledge: {
           enabled: checkbox("kbEnabled", lastSettings?.knowledge.enabled ?? true),
@@ -705,7 +998,8 @@ async function bootstrapSettings() {
         ...saved,
         chat: { ...saved.chat, memoryAutoWrite: payload.chat.memoryAutoWrite },
         plugins: payload.plugins,
-        voice: { ...saved.voice, ...payload.voice }
+        voice: { ...saved.voice, ...payload.voice },
+        wake: { ...saved.wake, ...payload.wake }
       });
       await loadPlugins();
       status.textContent = "已保存";
@@ -738,6 +1032,7 @@ async function bootstrapSettings() {
   });
   bindWallpaper(hoshi, status, () => lastSettings);
   bindAvatar(hoshi, status);
+  bindCharacters(hoshi, status);
   document.getElementById("wallpaper-history")?.addEventListener("click", (event) => {
     const target = event.target as HTMLElement;
     const id = target.dataset.wallpaperHistory;
@@ -1045,10 +1340,9 @@ function paintAvatar(appearance: FormSettings["appearance"] | undefined): void {
   if (!(select instanceof HTMLSelectElement)) {
     return;
   }
-  const library = appearance?.live2dLibrary ?? [];
   const current = appearance?.live2dDir ?? "";
   select.replaceChildren();
-  if (library.length === 0) {
+  if (!current) {
     const empty = document.createElement("option");
     empty.value = "";
     empty.textContent = "还没有模型";
@@ -1056,14 +1350,12 @@ function paintAvatar(appearance: FormSettings["appearance"] | undefined): void {
     select.disabled = true;
   } else {
     select.disabled = false;
-    for (const path of library) {
-      const option = document.createElement("option");
-      option.value = path;
-      option.title = path;
-      option.textContent = sourceName(path);
-      select.appendChild(option);
-    }
-    select.value = library.includes(current) ? current : (library[0] ?? "");
+    const option = document.createElement("option");
+    option.value = current;
+    option.title = current;
+    option.textContent = sourceName(current);
+    select.appendChild(option);
+    select.value = current;
   }
   if (remove instanceof HTMLButtonElement) {
     remove.disabled = select.disabled || select.value.length === 0;
@@ -1168,6 +1460,538 @@ function bindAvatar(hoshi: SettingsApi, status: HTMLSpanElement): void {
   });
   document.getElementById("live2d-cap-model")?.addEventListener("change", () => {
     void capability?.reloadLive2dCapability();
+  });
+}
+
+const EMOTION_OPTIONS = [
+  "normal",
+  "happy",
+  "very-happy",
+  "like",
+  "very-like",
+  "sad",
+  "angry",
+  "shy",
+  "shy-and-indignation",
+  "shock",
+  "doubt",
+  "confused",
+  "expect",
+  "wry",
+  "disdain",
+  "resist",
+  "resentment",
+  "yandere"
+];
+
+const EMOTION_TEXT: Record<string, string> = {
+  normal: "平静",
+  happy: "开心",
+  "very-happy": "超开心",
+  like: "亲近",
+  "very-like": "很喜欢",
+  sad: "难过",
+  angry: "生气",
+  shy: "害羞",
+  "shy-and-indignation": "傲娇",
+  shock: "惊讶",
+  doubt: "质疑",
+  confused: "困惑",
+  expect: "期待",
+  wry: "无奈",
+  disdain: "嫌弃",
+  resist: "抗拒",
+  resentment: "委屈",
+  yandere: "吃醋"
+};
+
+const EMOTION_NEAREST: Record<string, readonly string[]> = {
+  "very-happy": ["happy", "like", "normal"],
+  like: ["happy", "normal"],
+  "very-like": ["like", "happy", "normal"],
+  sad: ["normal"],
+  angry: ["disdain", "resist", "normal"],
+  shy: ["like", "happy", "normal"],
+  "shy-and-indignation": ["angry", "shy", "normal"],
+  shock: ["doubt", "confused", "normal"],
+  doubt: ["confused", "expect", "normal"],
+  confused: ["doubt", "expect", "normal"],
+  expect: ["happy", "normal"],
+  wry: ["disdain", "normal"],
+  disdain: ["angry", "wry", "normal"],
+  resist: ["angry", "disdain", "normal"],
+  resentment: ["sad", "angry", "normal"],
+  yandere: ["like", "angry", "normal"]
+};
+
+/** 角色形象没有该表情时选最接近的可选项，避免下拉变成空值后被静默改写。 */
+function nearestEmotion(emotion: string, available: readonly string[]): string {
+  const set = new Set(available);
+  if (set.has(emotion)) {
+    return emotion;
+  }
+  for (const next of EMOTION_NEAREST[emotion] ?? []) {
+    if (set.has(next)) {
+      return next;
+    }
+  }
+  if (set.has("normal")) {
+    return "normal";
+  }
+  return available[0] ?? "normal";
+}
+
+/** 只列该角色形象实际有的表情；没有差分时只剩占位项。 */
+function fillEmotionSelect(id: string, available: string[]): void {
+  const el = document.getElementById(id) as HTMLSelectElement | null;
+  if (!el) {
+    return;
+  }
+  const list = available.length > 0 ? available : ["normal"];
+  const previous = el.value;
+  el.replaceChildren();
+  for (const emotion of list) {
+    const option = document.createElement("option");
+    option.value = emotion;
+    option.textContent = EMOTION_TEXT[emotion] ?? emotion;
+    el.appendChild(option);
+  }
+  if (list.includes(previous)) {
+    el.value = previous;
+  }
+}
+
+function bindCharacters(hoshi: SettingsApi, status: HTMLSpanElement): void {
+  const select = document.getElementById("character-select") as HTMLSelectElement | null;
+  if (!select || !hoshi.listCharacters) {
+    return;
+  }
+  const panelStatus = document.getElementById("character-status") as HTMLElement | null;
+  const note = (message: string): void => {
+    if (panelStatus) {
+      panelStatus.textContent = message;
+    }
+  };
+  let current: CharacterProfileView | null = null;
+
+  const fail = (error: unknown, fallback: string): void => {
+    note(error instanceof Error ? error.message : fallback);
+  };
+
+  const preview = document.getElementById("character-polish-preview");
+  const previewText = document.getElementById("character-polish-text") as HTMLTextAreaElement | null;
+  const hidePolishPreview = (): void => {
+    preview?.classList.add("hidden");
+    if (previewText) {
+      previewText.value = "";
+    }
+  };
+
+  const refreshList = async (preferId?: string): Promise<void> => {
+    const list = await hoshi.listCharacters!();
+    select.replaceChildren();
+    for (const item of list) {
+      const option = document.createElement("option");
+      option.value = item.id;
+      option.textContent = `${item.builtin ? "★ " : ""}${item.name}${item.active ? "（当前）" : ""}`;
+      select.appendChild(option);
+    }
+    const target = preferId ?? list.find((item) => item.active)?.id ?? list[0]?.id;
+    if (target) {
+      select.value = target;
+      await load(target);
+    }
+  };
+
+  const load = async (id: string): Promise<void> => {
+    if (!hoshi.getCharacter) {
+      return;
+    }
+    const result = await hoshi.getCharacter(id);
+    if (!result.ok) {
+      note(result.error);
+      return;
+    }
+    const profile = result.character;
+    current = profile;
+    if (profile.id === (await activeId())) {
+      currentUserTitle = profile.userTitle || "老师";
+    }
+    setText("character-name", profile.name);
+    setText("character-user-title", profile.userTitle);
+    setText("character-prompt", profile.prompt);
+    const available = hoshi.characterEmotions ? await hoshi.characterEmotions(profile.id) : EMOTION_OPTIONS;
+    fillEmotionSelect("character-default-emotion", available);
+    fillEmotionSelect("character-thinking-emotion", available);
+    (document.getElementById("character-default-emotion") as HTMLSelectElement).value = nearestEmotion(
+      profile.defaultEmotion,
+      available
+    );
+    (document.getElementById("character-thinking-emotion") as HTMLSelectElement).value = nearestEmotion(
+      profile.thinkingEmotion,
+      available
+    );
+    setText("character-tts-backend", profile.voice.ttsBackend === "gpt-sovits" ? "gpt-sovits" : "");
+    setText("character-wake-keyword", profile.wakeKeyword);
+    setText("character-gsv-ref", profile.voice.gsvRefAudioPath);
+    setText("character-gsv-emotion", profile.voice.gsvEmotionRefAudio);
+    setText("character-gsv-prompt", profile.voice.gsvPromptText);
+    setText("character-gsv-lang", profile.voice.gsvPromptLang);
+    setText("character-gsv-gpt", profile.voice.gsvGptWeights);
+    setText("character-gsv-sovits", profile.voice.gsvSovitsWeights);
+    const nameInput = document.getElementById("character-name") as HTMLInputElement | null;
+    const promptInput = document.getElementById("character-prompt") as HTMLTextAreaElement | null;
+    if (nameInput) {
+      nameInput.disabled = profile.builtin;
+    }
+    if (promptInput) {
+      promptInput.disabled = profile.builtin;
+    }
+    hidePolishPreview();
+    const polishButton = document.getElementById("character-polish") as HTMLButtonElement | null;
+    if (polishButton) {
+      polishButton.disabled = profile.builtin;
+    }
+    const spriteStatus = document.getElementById("character-sprite-status");
+    if (spriteStatus) {
+      spriteStatus.textContent = profile.assets.sprite
+        ? profile.assets.sprite.kind === "builtin"
+          ? "立绘：内置"
+          : `立绘：${profile.assets.sprite.id}`
+        : "立绘：无（用内置立绘兜底）";
+    }
+    const live2dStatus = document.getElementById("character-live2d-status");
+    if (live2dStatus) {
+      live2dStatus.textContent = profile.assets.live2d
+        ? `Live2D：${sourceName(profile.assets.live2d.dir)}`
+        : "Live2D：无";
+    }
+    note("");
+  };
+
+  const activeId = async (): Promise<string> => {
+    const list = await hoshi.listCharacters!();
+    return list.find((item) => item.active)?.id ?? "";
+  };
+
+  const saveCurrent = async (): Promise<void> => {
+    if (!current || !hoshi.updateCharacter) {
+      return;
+    }
+    const keyword = text("character-wake-keyword").trim();
+    if (keyword && !/^[\u4e00-\u9fa5]{2,12}$/.test(keyword)) {
+      note("唤醒词需为 2–12 个汉字，留空可继承默认");
+      return;
+    }
+    const patch: Partial<CharacterProfileView> = {
+      userTitle: text("character-user-title").trim(),
+      defaultEmotion: (document.getElementById("character-default-emotion") as HTMLSelectElement).value,
+      thinkingEmotion: (document.getElementById("character-thinking-emotion") as HTMLSelectElement).value,
+      wakeKeyword: keyword,
+      voice: {
+        ttsBackend: (document.getElementById("character-tts-backend") as HTMLSelectElement).value === "gpt-sovits" ? "gpt-sovits" : "",
+        ttsModel: "",
+        ttsVoice: "",
+        gsvRefAudioPath: text("character-gsv-ref").trim(),
+        gsvEmotionRefAudio: text("character-gsv-emotion"),
+        gsvPromptText: text("character-gsv-prompt"),
+        gsvPromptLang: text("character-gsv-lang").trim(),
+        gsvGptWeights: text("character-gsv-gpt").trim(),
+        gsvSovitsWeights: text("character-gsv-sovits").trim()
+      }
+    };
+    if (!current.builtin) {
+      patch.name = text("character-name").trim();
+      patch.prompt = text("character-prompt");
+    }
+    const result = await hoshi.updateCharacter(current.id, patch);
+    if (!result.ok) {
+      note(result.error);
+      return;
+    }
+    current = result.character;
+    const isActive = result.character.id === (await activeId());
+    currentUserTitle = isActive ? result.character.userTitle : currentUserTitle;
+    note(isActive ? "已保存角色" : "已保存；点「切换」后才会生效");
+  };
+
+  select.addEventListener("change", () => {
+    void load(select.value).catch((error: unknown) => fail(error, "读取角色失败"));
+  });
+
+  document.getElementById("character-save")?.addEventListener("click", () => {
+    void saveCurrent().catch((error: unknown) => fail(error, "保存失败"));
+  });
+
+  document.getElementById("character-polish")?.addEventListener("click", () => {
+    if (!current || current.builtin || !hoshi.polishCharacterPrompt || !previewText) {
+      return;
+    }
+    const source = text("character-prompt").trim();
+    if (!source) {
+      note("先写几句人设再润色");
+      return;
+    }
+    const button = document.getElementById("character-polish") as HTMLButtonElement | null;
+    if (button) {
+      button.disabled = true;
+      button.textContent = "润色中…";
+    }
+    note("正在润色");
+    void hoshi
+      .polishCharacterPrompt(source)
+      .then((polished) => {
+        previewText.value = polished;
+        preview?.classList.remove("hidden");
+        note("润色完成，满意就点「覆盖人设」");
+      })
+      .catch((error: unknown) => fail(error, "润色失败"))
+      .finally(() => {
+        if (button) {
+          button.disabled = false;
+          button.textContent = "润色人设";
+        }
+      });
+  });
+
+  document.getElementById("character-polish-apply")?.addEventListener("click", () => {
+    if (!previewText || !previewText.value.trim()) {
+      note("没有可覆盖的润色结果");
+      return;
+    }
+    (document.getElementById("character-prompt") as HTMLTextAreaElement).value = previewText.value;
+    hidePolishPreview();
+    void saveCurrent().catch((error: unknown) => fail(error, "保存失败"));
+  });
+
+  document.getElementById("character-polish-cancel")?.addEventListener("click", hidePolishPreview);
+
+  document.getElementById("character-test-voice")?.addEventListener("click", () => {
+    if (!current || !hoshi.testCharacterVoice) {
+      return;
+    }
+    note("正在测试本地语音");
+    // 先把表单落盘，测试的是用户刚填的参考音频与权重。
+    void (async () => {
+      await saveCurrent();
+      const id = current?.id;
+      if (!id) {
+        return;
+      }
+      await hoshi.testCharacterVoice!(id);
+      note("本地语音可用");
+    })().catch((error: unknown) => fail(error, "测试失败"));
+  });
+
+  document.getElementById("character-create")?.addEventListener("click", () => {
+    if (!hoshi.createCharacter) {
+      return;
+    }
+    const input = document.getElementById("character-new-name") as HTMLInputElement | null;
+    const name = (input?.value ?? "").trim();
+    if (!name) {
+      note("请先填写新角色名字");
+      return;
+    }
+    void hoshi.createCharacter(name).then(
+      async (result) => {
+        if (!result.ok) {
+          note(result.error);
+          return;
+        }
+        if (input) {
+          input.value = "";
+        }
+        note("已新建角色，填好人设后点「保存角色」，需要生效再点「切换」");
+        await refreshList(result.character.id);
+      },
+      (error: unknown) => fail(error, "新建失败")
+    );
+  });
+
+  document.getElementById("character-activate")?.addEventListener("click", () => {
+    if (!current || !hoshi.activateCharacter) {
+      return;
+    }
+    void hoshi.activateCharacter(current.id).then(
+      async (result) => {
+        if (!result.ok) {
+          note(result.error);
+          return;
+        }
+        note("已切换角色");
+        await refreshList(result.character.id);
+      },
+      (error: unknown) => fail(error, "切换失败")
+    );
+  });
+
+  document.getElementById("character-duplicate")?.addEventListener("click", () => {
+    if (!current || !hoshi.duplicateCharacter) {
+      return;
+    }
+    void hoshi.duplicateCharacter(current.id).then(
+      async (result) => {
+        if (!result.ok) {
+          note(result.error);
+          return;
+        }
+        await refreshList(result.character.id);
+        note("已复制为副本");
+      },
+      (error: unknown) => fail(error, "复制失败")
+    );
+  });
+
+  document.getElementById("character-export")?.addEventListener("click", () => {
+    if (!current || !hoshi.exportCharacterFile) {
+      return;
+    }
+    void hoshi.exportCharacterFile(current.id).catch((error: unknown) => fail(error, "导出失败"));
+  });
+
+  document.getElementById("character-import")?.addEventListener("click", () => {
+    if (!hoshi.importCharacterFile) {
+      return;
+    }
+    void hoshi.importCharacterFile().then(
+      async (result) => {
+        if (!result.ok) {
+          note(result.error ?? "导入失败");
+          return;
+        }
+        await refreshList(result.character.id);
+        note("已导入，音频等本机路径需重新选择");
+      },
+      (error: unknown) => fail(error, "导入失败")
+    );
+  });
+
+  document.getElementById("character-remove")?.addEventListener("click", () => {
+    if (!current || current.builtin || !hoshi.removeCharacter || !hoshi.characterStats) {
+      return;
+    }
+    const target = current;
+    void hoshi.characterStats(target.id).then(async (stats) => {
+      const ok = window.confirm(
+        `删除角色「${target.name}」会同时删除 ${stats.sessions} 个会话与 ${stats.memories} 条角色记忆，确定吗？`
+      );
+      if (!ok) {
+        return;
+      }
+      const result = await hoshi.removeCharacter!(target.id);
+      if (!result.ok) {
+        note(result.error);
+        return;
+      }
+      await refreshList();
+      note("已删除角色");
+    });
+  });
+
+  document.getElementById("character-sprite-import")?.addEventListener("click", () => {
+    if (!current || !hoshi.importCharacterSprite || !hoshi.updateCharacter) {
+      return;
+    }
+    const target = current;
+    void hoshi.importCharacterSprite().then(
+      async (result) => {
+        if (!result.ok) {
+          note(result.error ?? "导入失败");
+          return;
+        }
+        const updated = await hoshi.updateCharacter!(target.id, {
+          assets: { ...target.assets, sprite: { kind: "pack", id: result.packId } },
+          avatar: "sprite"
+        });
+        if (!updated.ok) {
+          note(updated.error);
+          return;
+        }
+        await load(target.id);
+        const missing = result.missing.length > 0 ? `；缺少 ${result.missing.join("、")}（用内置兜底）` : "";
+        note(`立绘已导入${missing}`);
+      },
+      (error: unknown) => fail(error, "导入失败")
+    );
+  });
+
+  document.getElementById("character-sprite-clear")?.addEventListener("click", () => {
+    if (!current || !hoshi.updateCharacter) {
+      return;
+    }
+    const target = current;
+    const sprite = target.builtin ? { kind: "builtin" as const, id: target.id } : null;
+    void hoshi
+      .updateCharacter(target.id, { assets: { ...target.assets, sprite } })
+      .then(async (result) => {
+        if (!result.ok) {
+          note(result.error);
+          return;
+        }
+        await load(target.id);
+        note("已移除立绘");
+      }, (error: unknown) => fail(error, "移除失败"));
+  });
+
+  document.getElementById("character-live2d-import")?.addEventListener("click", () => {
+    if (!current || !hoshi.importCharacterLive2d || !hoshi.updateCharacter) {
+      return;
+    }
+    const target = current;
+    void hoshi.importCharacterLive2d().then(
+      async (result) => {
+        if (!result.ok) {
+          note(result.error ?? "导入失败");
+          return;
+        }
+        if (result.pending.ownerId && result.pending.ownerId !== target.id) {
+          note("该模型已属于其它角色");
+          return;
+        }
+        const updated = await hoshi.updateCharacter!(target.id, {
+          assets: {
+            ...target.assets,
+            live2d: { dir: result.pending.dir, fingerprint: result.pending.fingerprint }
+          },
+          avatar: "live2d"
+        });
+        if (!updated.ok) {
+          note(updated.error);
+          return;
+        }
+        await load(target.id);
+        note("L2D 模型已导入");
+      },
+      (error: unknown) => fail(error, "导入失败")
+    );
+  });
+
+  document.getElementById("character-live2d-clear")?.addEventListener("click", () => {
+    if (!current || !hoshi.updateCharacter) {
+      return;
+    }
+    const target = current;
+    void hoshi
+      .updateCharacter(target.id, { assets: { ...target.assets, live2d: null } })
+      .then(async (result) => {
+        if (!result.ok) {
+          note(result.error);
+          return;
+        }
+        await load(target.id);
+        note("已移除模型");
+      }, (error: unknown) => fail(error, "移除失败"));
+  });
+
+  refreshCharacterPanel = async () => {
+    await refreshList();
+  };
+  saveCharacterDraft = saveCurrent;
+  void refreshList().catch((error: unknown) => {
+    if (status) {
+      status.textContent = error instanceof Error ? error.message : "角色读取失败";
+    }
   });
 }
 

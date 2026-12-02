@@ -1,8 +1,13 @@
+import { CN_EMOTION_WORDS } from "./emotion";
+
 const TOOL_CALL_BLOCK_RE = /<tool_call\b[\s\S]*?<\/tool_call\s*>/gi;
 const TOOL_CALL_OPEN_RE = /<tool_call\b/i;
-const EMOTION_MARK = String.raw`(?:⟦\s*[\w-]+\s*⟧|[～~]\s*(?:[A-Za-z][\w-]*|[\u4e00-\u9fff]{1,8}))`;
+const CN_MARK = [...CN_EMOTION_WORDS].sort((left, right) => right.length - left.length).join("|");
+/** 英文标记与已知中文情绪词才算标记；「～哥哥」这种正文里的称呼不能当标记吞掉。 */
+const EMOTION_MARK = String.raw`(?:⟦\s*[\w-]+\s*⟧|[～~]\s*(?:[A-Za-z][\w-]*|${CN_MARK})\s*[～~]?)`;
+export const EMOTION_MARK_RE = new RegExp(EMOTION_MARK, "g");
 // 点号后面还连着字母或数字时是标识符、文件名或版本号，不是句号。单个换行不当句号。
-const SENTENCE_END = String.raw`(?:[。！？!?]|…|\.{3,}|\.(?![A-Za-z0-9_])|\n{2,})`;
+const SENTENCE_END = String.raw`(?:[。！？!?]|…|\.{3,}|\.(?![A-Za-z0-9_])|\n{2,}|#emotion_state#)`;
 const CONTENT_CHAR = String.raw`[^\s。！？!?….~～⟦⟧]`;
 const SENTENCE_RE = new RegExp(
   String.raw`^(\s*(?:${EMOTION_MARK}\s*)*${CONTENT_CHAR}[\s\S]*?(?:${SENTENCE_END}\s*${EMOTION_MARK}?|${EMOTION_MARK}))`
@@ -13,7 +18,7 @@ export function stripToolCallBlocks(text: string): string {
 }
 
 export function hasSpeechContent(text: string): boolean {
-  return /[\p{L}\p{N}]/u.test(text.replace(/⟦[^⟧]*⟧|[～~]\s*[\w-]+/g, ""));
+  return /[\p{L}\p{N}]/u.test(text.replace(EMOTION_MARK_RE, ""));
 }
 
 function joinSoftBreaks(text: string): string {

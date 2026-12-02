@@ -6,12 +6,13 @@ function createEmotionDriver(): Live2dDriver {
         createBlink: typeof createBlink;
         resolveFocusIds: typeof resolveFocusIds;
       };
-      hoshiLive2dDriver: { framingTransform: typeof framingTransform };
+      hoshiLive2dDriver: { framingTransform: typeof framingTransform; pickDriverEmotion: typeof pickDriverEmotion };
     }
   );
   const motion = lib.hoshiLive2dMotion.createLive2dMotion();
   const blink = lib.hoshiLive2dMotion.createBlink();
   const framingOf = lib.hoshiLive2dDriver.framingTransform;
+  const pickEmotion = lib.hoshiLive2dDriver.pickDriverEmotion;
   let ctx: Live2dDriverContext | null = null;
   let emotion = "normal";
   let gesture = "";
@@ -61,7 +62,14 @@ function createEmotionDriver(): Live2dDriver {
     if (!ctx) {
       return;
     }
-    const expression = ctx.manifest.bindings.emotions[emotion] ?? "";
+    const bindings = ctx.manifest.bindings;
+    const available = new Set<string>([
+      ...Object.keys(bindings.emotions ?? {}),
+      ...Object.keys(bindings.motions ?? {}),
+      "normal"
+    ]);
+    const picked = pickEmotion(emotion, [...available]);
+    const expression = bindings.emotions[picked] ?? "";
     if (expression) {
       void ctx.model.expression(expression).catch(() => {});
     } else {
@@ -69,7 +77,7 @@ function createEmotionDriver(): Live2dDriver {
       ctx.restoreToggles();
       ctx.applyDefaults();
     }
-    const group = ctx.manifest.bindings.motions[emotion] ?? "";
+    const group = bindings.motions[picked] ?? "";
     if (group && group !== ctx.manifest.bindings.idleGroup) {
       gesture = group;
       ctx.motion(group, 3);

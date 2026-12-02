@@ -14,6 +14,7 @@ export type PutPetScreenResult =
 
 const HASH = /^[0-9a-f]{16}$/;
 
+/** 只存帧与节奏状态；识图由 runtime 在需要时直接调 VisionService。 */
 export class PetScreenSlot {
   private frame: PetScreenFrame | null = null;
   private commentedHash = "";

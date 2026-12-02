@@ -77,6 +77,9 @@ const CN_ALIAS: Record<string, Emotion> = {
   占有: "yandere"
 };
 
+/** 中文情绪标记词表；句子层据此识别「～害羞」这类标记，避免把称呼当标记吞掉。 */
+export const CN_EMOTION_WORDS: readonly string[] = Object.keys(CN_ALIAS);
+
 function stripMarkedEmotions(text: string): { text: string; emotion: Emotion | null } {
   let emotion: Emotion | null = null;
   const apply = (pattern: RegExp, dropUnknown: boolean) => {
@@ -166,10 +169,11 @@ export function parseSentenceEmotion(
   const tilde = text.match(EDGE_TILDE_RE);
   if (tilde) {
     const coerced = coerceEmotion(tilde[1] || tilde[2] || "");
+    // 句末「～哥哥」这种不是情绪标记，认不出就别删，否则称呼会被吃掉。
     if (coerced) {
       emotion = coerced;
+      text = text.replace(EDGE_TILDE_RE, "").trim();
     }
-    text = text.replace(EDGE_TILDE_RE, "").trim();
   }
 
   const peeled = peelBareEmotion(text);

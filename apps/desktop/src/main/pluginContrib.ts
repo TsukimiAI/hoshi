@@ -30,8 +30,10 @@ import {
   appsTemplateSize,
   clampPanelSize,
   panelBoundsFromPet,
-  parsePanelSize
+  parsePanelSize,
+  petSlotForScale
 } from "./pluginPanelLayout";
+import { getAvatarScale } from "./petWindow";
 import { parseAudioTags, audioTagFromPath } from "./audioTags";
 import { serveLocalMedia } from "./mediaFile";
 
@@ -505,7 +507,7 @@ function layoutPanel(pw: number, ph: number): void {
   const size = clampPanelSize(pw, ph);
   panelWidth = size.width;
   panelHeight = size.height;
-  panelWin.setBounds(panelBoundsFromPet(win.getBounds(), size), false);
+  panelWin.setBounds(panelBoundsFromPet(win.getBounds(), size, petSlotForScale(getAvatarScale())), false);
   onPanelLayout?.();
 }
 
@@ -997,7 +999,7 @@ export function openAppBox(pluginsDir: string, enabled: string[]): void {
   hookMainMove(win);
   const pet = win.getBounds();
   const view = new BrowserWindow({
-    ...panelBoundsFromPet(pet, size),
+    ...panelBoundsFromPet(pet, size, petSlotForScale(getAvatarScale())),
     frame: false,
     transparent: true,
     hasShadow: false,

@@ -34,6 +34,10 @@
           <input id="kb-new-input" type="text" placeholder="知识库名称" />
           <button id="kb-new-ok" type="button">确定</button>
         </div>
+        <div id="desk-scope-row" hidden>
+          <button type="button" data-desk-scope="character" class="active">当前角色</button>
+          <button type="button" data-desk-scope="all">全部（只读）</button>
+        </div>
         <ul id="plugin-list"></ul>
       </aside>
       <section id="main">
@@ -44,11 +48,6 @@
           <button id="new-btn" type="button">新建</button>
           <button id="publish-btn" type="button" disabled>上线</button>
         </header>
-        <section id="pet-model" hidden>
-          <h2 class="ed-title">桌宠模型</h2>
-          <p id="pet-model-note" class="editor-hint"></p>
-          <div id="pet-model-stage"></div>
-        </section>
         <form id="skin-form" hidden>
           <h2 class="ed-title">基础信息</h2>
           <p class="editor-hint">面板/启动器只填元数据；界面与摆位在下方画布。</p>

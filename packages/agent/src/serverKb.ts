@@ -248,13 +248,21 @@ export async function handleKb(
       writeJson(res, 400, { error: "empty_chunk" });
       return true;
     }
-    const memory = await ctx.memoryRepo.insert(text, null, "other", context.title, {
-      source: "knowledge",
-      chunkId: rememberMatch[1],
-      documentId: context.documentId,
-      documentTitle: context.title,
-      collectionId: context.collectionId
-    });
+    const memory = await ctx.memoryRepo.insert(
+      text,
+      null,
+      "other",
+      context.title,
+      {
+        source: "knowledge",
+        chunkId: rememberMatch[1],
+        documentId: context.documentId,
+        documentTitle: context.title,
+        collectionId: context.collectionId
+      },
+      undefined,
+      "user"
+    );
     await ctx.memoryRepo.markAcked([memory.id]);
     writeJson(res, 200, memory);
     return true;

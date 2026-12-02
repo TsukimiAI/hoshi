@@ -3,12 +3,16 @@ import type { DatabaseSync } from "node:sqlite";
 import type { ChatImagePayload, ChatImageStore } from "../chatImages";
 import { nowIso } from "./db";
 import {
+  BUILTIN_CHARACTER_ID,
   DEFAULT_SESSION_TITLE,
   SESSION_TITLE_MAX_LEN,
   sessionTitleFromUserMessage,
   type ChatMessage,
   type ChatMessageRole,
   type Emotion,
+  type EmotionAssessment,
+  type EmotionObservation,
+  type EmotionProvenance,
   type LlmUsage,
   type SessionItem,
   type SessionKind,
@@ -19,6 +23,11 @@ import {
   type UsageTotals,
   USAGE_PURPOSES
 } from "@hoshi/shared";
+import { isEmotionLabel } from "@hoshi/shared";
+import type { EmotionStateSnapshot } from "../emotionState";
+
+/** 情绪观察的有效期：再久之前的判断不该继续注入。 */
+const EMOTION_STATE_TTL_MS = 30 * 60 * 1000;
 
 function toIso(value: Date | string): string {
   return value instanceof Date ? value.toISOString() : new Date(value).toISOString();
@@ -30,6 +39,7 @@ function mapSessionRow(row: Record<string, unknown>): SessionItem {
     id: String(row.id),
     title: String(row.title),
     kind,
+    characterId: String(row.character_id ?? BUILTIN_CHARACTER_ID),
     createdAt: toIso(row.created_at as Date | string),
     updatedAt: toIso(row.updated_at as Date | string),
     lastMessageAt: row.last_message_at ? toIso(row.last_message_at as Date | string) : null,
@@ -100,16 +110,21 @@ export class SessionRepo {
     private readonly images?: ChatImageStore
   ) {}
 
-  async createSession(title?: string, kind: SessionKind = "chat"): Promise<SessionItem> {
+  async createSession(
+    title?: string,
+    kind: SessionKind = "chat",
+    characterId: string = BUILTIN_CHARACTER_ID
+  ): Promise<SessionItem> {
     const normalizedTitle = (title?.trim() || DEFAULT_SESSION_TITLE).slice(0, SESSION_TITLE_MAX_LEN);
     const id = randomUUID();
     const now = nowIso();
     const sessionKind: SessionKind = kind === "desk" ? "desk" : "chat";
+    const owner = characterId.trim() || BUILTIN_CHARACTER_ID;
     const row = this.db
       .prepare(
-        `INSERT INTO sessions (id, title, kind, created_at, updated_at) VALUES (?, ?, ?, ?, ?) RETURNING *`
+        `INSERT INTO sessions (id, title, kind, character_id, created_at, updated_at) VALUES (?, ?, ?, ?, ?, ?) RETURNING *`
       )
-      .get(id, normalizedTitle, sessionKind, now, now) as Record<string, unknown> | undefined;
+      .get(id, normalizedTitle, sessionKind, owner, now, now) as Record<string, unknown> | undefined;
     return mapSessionRow(row as Record<string, unknown>);
   }
 
@@ -126,19 +141,118 @@ export class SessionRepo {
     };
   }
 
-  async listSessions(limit = 30, kind: SessionKind = "chat"): Promise<SessionItem[]> {
+  async getEmotionState(sessionId: string): Promise<EmotionStateSnapshot | null> {
+    const rows = this.db
+      .prepare(`SELECT * FROM emotion_state WHERE session_id = ?`)
+      .all(sessionId) as unknown as Record<string, unknown>[];
+    if (rows.length === 0) {
+      return null;
+    }
+    const expiredBefore = Date.now() - EMOTION_STATE_TTL_MS;
+    const snapshot: EmotionStateSnapshot = { user: null, companion: null };
+    for (const row of rows) {
+      if (!isEmotionLabel(row.label)) {
+        continue;
+      }
+      // 过期的观察不再注入：几轮前的「老师难过」不能一直挂在对话里。
+      const observedAt = Date.parse(String(row.observed_at ?? ""));
+      if (!Number.isFinite(observedAt) || observedAt < expiredBefore) {
+        continue;
+      }
+      const subject: "user" | "companion" = row.subject === "companion" ? "companion" : "user";
+      const provenance: EmotionProvenance =
+        subject === "companion"
+          ? "companion_inference"
+          : row.provenance === "user_explicit"
+            ? "user_explicit"
+            : "text_recent_context";
+      const observation: EmotionObservation = {
+        subject,
+        label: row.label,
+        intensity: typeof row.intensity === "number" ? row.intensity : null,
+        confidence: typeof row.confidence === "number" ? row.confidence : null,
+        provenance
+      };
+      snapshot[subject] = observation;
+    }
+    return snapshot.user || snapshot.companion ? snapshot : null;
+  }
+
+  async saveEmotionState(sessionId: string, assessment: EmotionAssessment): Promise<void> {
+    const now = nowIso();
+    const statement = this.db.prepare(
+      `INSERT INTO emotion_state (session_id, subject, label, intensity, confidence, provenance, observed_at)
+       VALUES (?, ?, ?, ?, ?, ?, ?)
+       ON CONFLICT(session_id, subject) DO UPDATE SET
+         label = excluded.label,
+         intensity = excluded.intensity,
+         confidence = excluded.confidence,
+         provenance = excluded.provenance,
+         observed_at = excluded.observed_at`
+    );
+    for (const observation of [assessment.user, assessment.companion]) {
+      if (!observation) {
+        continue;
+      }
+      statement.run(
+        sessionId,
+        observation.subject,
+        observation.label,
+        observation.intensity,
+        observation.confidence,
+        observation.provenance,
+        now
+      );
+    }
+    // 本轮没再观测到的主体说明情绪已经过去了，别让旧主体一直留着。
+    const subjects = [assessment.user?.subject, assessment.companion?.subject].filter(
+      (subject): subject is "user" | "companion" => subject === "user" || subject === "companion"
+    );
+    if (subjects.length === 0) {
+      this.db.prepare(`DELETE FROM emotion_state WHERE session_id = ?`).run(sessionId);
+      return;
+    }
+    const placeholders = subjects.map(() => "?").join(", ");
+    this.db
+      .prepare(`DELETE FROM emotion_state WHERE session_id = ? AND subject NOT IN (${placeholders})`)
+      .run(sessionId, ...subjects);
+  }
+
+  async listSessions(
+    limit = 30,
+    kind: SessionKind = "chat",
+    opts?: { characterId?: string | null }
+  ): Promise<SessionItem[]> {
     const safeLimit = Math.max(1, Math.min(limit, 100));
     const sessionKind: SessionKind = kind === "desk" ? "desk" : "chat";
+    const characterId = opts?.characterId;
+    if (characterId === null) {
+      const rows = this.db
+        .prepare(
+          `SELECT * FROM sessions WHERE kind = ? ORDER BY COALESCE(last_message_at, updated_at) DESC LIMIT ?`
+        )
+        .all(sessionKind, safeLimit) as unknown as Record<string, unknown>[];
+      return rows.map((row) => mapSessionRow(row));
+    }
+    const owner = (characterId ?? BUILTIN_CHARACTER_ID).trim() || BUILTIN_CHARACTER_ID;
     const rows = this.db
       .prepare(
-        `SELECT * FROM sessions WHERE kind = ? ORDER BY COALESCE(last_message_at, updated_at) DESC LIMIT ?`
+        `SELECT * FROM sessions WHERE kind = ? AND character_id = ? ORDER BY COALESCE(last_message_at, updated_at) DESC LIMIT ?`
       )
-      .all(sessionKind, safeLimit) as unknown as Record<string, unknown>[];
+      .all(sessionKind, owner, safeLimit) as unknown as Record<string, unknown>[];
     return rows.map((row) => mapSessionRow(row));
   }
 
-  async listMessages(sessionId: string, limit = 120): Promise<SessionMessage[]> {
-    const safeLimit = Math.max(1, Math.min(limit, 400));
+  /** 删角色时列出该角色全部会话（不限条数）。 */
+  listSessionIdsForCharacter(characterId: string): string[] {
+    const owner = characterId.trim() || BUILTIN_CHARACTER_ID;
+    const rows = this.db
+      .prepare(`SELECT id FROM sessions WHERE character_id = ?`)
+      .all(owner) as unknown as Array<{ id?: string }>;
+    return rows.map((row) => String(row.id)).filter(Boolean);
+  }
+
+  async listMessages(sessionId: string, limit = 120): Promise<SessionMessage[]> {    const safeLimit = Math.max(1, Math.min(limit, 400));
     const rows = this.db
       .prepare(
         `SELECT * FROM (

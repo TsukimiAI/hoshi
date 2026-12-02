@@ -3,6 +3,8 @@ import type {
   AgentEvent,
   CanvasItem,
   CanvasSnapshotListResponse,
+  CharacterProfile,
+  CharacterSummary,
   Emotion,
   PetScreenShot,
   HoshiSettings,
@@ -31,6 +33,11 @@ interface RendererConfig {
   agentToken: string;
   defaultEmotion: Emotion;
   thinkingEmotion: Emotion;
+  characterId: string;
+  charName: string;
+  userTitle: string;
+  avatar: "sprite" | "live2d";
+  wakeKeyword: string;
   presentation: PresentationSettings;
 }
 
@@ -119,7 +126,20 @@ const hoshiApi = {
     ipcRenderer.on("hoshi:pet-mouse-reset", () => handler());
   },
   async moveWindowBy(dx: number, dy: number) {
-    await ipcRenderer.invoke("hoshi:move-window-by", dx, dy);
+    return (await ipcRenderer.invoke("hoshi:move-window-by", dx, dy)) as { dx: number; dy: number };
+  },
+  async fitPetWindow(width: number, height: number, visibleHeight: number) {
+    return (await ipcRenderer.invoke(
+      "hoshi:fit-pet-window",
+      width,
+      height,
+      visibleHeight
+    )) as {
+      x: number;
+      y: number;
+      width: number;
+      height: number;
+    } | null;
   },
   async whisperModelStatus() {
     return (await ipcRenderer.invoke("hoshi:whisper-model-status")) as {
@@ -156,6 +176,68 @@ const hoshiApi = {
     ipcRenderer.on("hoshi:whisper-download-progress", listener);
     return () => ipcRenderer.removeListener("hoshi:whisper-download-progress", listener);
   },
+  async wakeModelStatus() {
+    return (await ipcRenderer.invoke("hoshi:wake-model-status")) as {
+      ready: boolean;
+      partialBytes: number;
+      downloading: boolean;
+      loaded: number;
+      total: number;
+    };
+  },
+  async downloadWakeModels() {
+    return (await ipcRenderer.invoke("hoshi:download-wake-models")) as {
+      ok: true;
+      skipped: boolean;
+      stopped: boolean;
+      busy: boolean;
+    };
+  },
+  async stopWakeDownload() {
+    return (await ipcRenderer.invoke("hoshi:stop-wake-download")) as { ok: true };
+  },
+  async deleteWakeModels() {
+    return (await ipcRenderer.invoke("hoshi:delete-wake-models")) as { ok: boolean; removed: number };
+  },
+  onWakeDownloadProgress(handler: (progress: { loaded: number; total: number }) => void) {
+    const listener = (_event: unknown, payload: { loaded?: unknown; total?: unknown }) => {
+      handler({
+        loaded: Number(payload?.loaded ?? 0),
+        total: Number(payload?.total ?? 0)
+      });
+    };
+    ipcRenderer.on("hoshi:wake-download-progress", listener);
+    return () => ipcRenderer.removeListener("hoshi:wake-download-progress", listener);
+  },
+  async wakeStart(payload: { keyword: string; sensitivity: "sensitive" | "standard" | "strict" }) {
+    return (await ipcRenderer.invoke("hoshi:wake-start", payload)) as { ready: boolean; error?: string };
+  },
+  async wakeStop() {
+    return (await ipcRenderer.invoke("hoshi:wake-stop")) as { ok: true };
+  },
+  async wakeFeed(samples: Float32Array) {
+    return (await ipcRenderer.invoke("hoshi:wake-feed", samples)) as { ok: true };
+  },
+  onWakeEvent(handler: (event: { type: "keyword"; keyword: string } | { type: "error"; message: string }) => void) {
+    const listener = (_event: unknown, payload: unknown) => {
+      const rec = payload && typeof payload === "object" ? (payload as Record<string, unknown>) : {};
+      if (rec.type === "keyword" && typeof rec.keyword === "string") {
+        handler({ type: "keyword", keyword: rec.keyword });
+        return;
+      }
+      if (rec.type === "error") {
+        handler({ type: "error", message: String(rec.message ?? "唤醒出错") });
+      }
+    };
+    ipcRenderer.on("hoshi:wake-event", listener);
+    return () => ipcRenderer.removeListener("hoshi:wake-event", listener);
+  },
+  async vadFeed(samples: Float32Array) {
+    return (await ipcRenderer.invoke("hoshi:vad-feed", samples)) as { speech: boolean };
+  },
+  async vadReset() {
+    return (await ipcRenderer.invoke("hoshi:vad-reset")) as { ok: true };
+  },
   async getSettings() {
     return (await ipcRenderer.invoke("hoshi:get-settings")) as HoshiSettings;
   },
@@ -164,6 +246,9 @@ const hoshiApi = {
   },
   async testGsv(baseUrl: string) {
     return (await ipcRenderer.invoke("hoshi:test-gsv", baseUrl)) as { ok: true };
+  },
+  async testCharacterVoice(id: string) {
+    return (await ipcRenderer.invoke("hoshi:test-character-voice", id)) as { ok: true };
   },
   async listPlugins() {
     const config = await hoshiApi.getConfig();
@@ -447,11 +532,84 @@ const hoshiApi = {
   },
   onSettingsUpdated(handler: (settings: HoshiSettings) => void) {
     ipcRenderer.on("hoshi:settings-updated", (_event, settings: HoshiSettings) => {
-      if (configCache) {
-        configCache = { ...configCache, presentation: settings.presentation };
-      }
+      configCache = null;
       handler(settings);
     });
+  },
+  async listCharacters() {
+    return (await ipcRenderer.invoke("hoshi:characters")) as CharacterSummary[];
+  },
+  async getCharacter(id: string) {
+    return (await ipcRenderer.invoke("hoshi:character-get", id)) as
+      | { ok: true; character: CharacterProfile }
+      | { ok: false; error: string };
+  },
+  async updateCharacter(id: string, patch: Partial<CharacterProfile>) {
+    return (await ipcRenderer.invoke("hoshi:character-update", id, patch)) as
+      | { ok: true; character: CharacterProfile }
+      | { ok: false; error: string };
+  },
+  async activateCharacter(id: string) {
+    return (await ipcRenderer.invoke("hoshi:character-activate", id)) as
+      | { ok: true; character: CharacterProfile }
+      | { ok: false; error: string };
+  },
+  async createCharacter(name: string) {
+    return (await ipcRenderer.invoke("hoshi:character-create", name)) as
+      | { ok: true; character: CharacterProfile }
+      | { ok: false; error: string };
+  },
+  async characterEmotions(id: string) {
+    return (await ipcRenderer.invoke("hoshi:character-emotions", id)) as Emotion[];
+  },
+  async polishCharacterPrompt(text: string) {
+    const config = await hoshiApi.getConfig();
+    const response = await fetch(`${config.agentBaseUrl}/v1/character/persona-polish`, {
+      method: "POST",
+      headers: agentHeaders(config, { "Content-Type": "application/json" }),
+      body: JSON.stringify({ text }),
+      signal: AbortSignal.timeout(70000)
+    });
+    const payload = (await response.json().catch(() => null)) as
+      | { text?: string; message?: string }
+      | null;
+    if (!response.ok || !payload?.text) {
+      throw new Error(payload?.message || `润色失败：HTTP ${response.status}`);
+    }
+    return payload.text;
+  },
+  async duplicateCharacter(id: string) {
+    return (await ipcRenderer.invoke("hoshi:character-duplicate", id)) as
+      | { ok: true; character: CharacterProfile }
+      | { ok: false; error: string };
+  },
+  async characterStats(id: string) {
+    return (await ipcRenderer.invoke("hoshi:character-stats", id)) as { sessions: number; memories: number };
+  },
+  async removeCharacter(id: string) {
+    return (await ipcRenderer.invoke("hoshi:character-remove", id)) as
+      | { ok: true; stats: { sessions: number; memories: number } }
+      | { ok: false; error: string };
+  },
+  async importCharacterSprite() {
+    return (await ipcRenderer.invoke("hoshi:character-import-sprite")) as
+      | { ok: true; packId: string; missing: Emotion[]; ignored: string[] }
+      | { ok: false; error?: string };
+  },
+  async importCharacterLive2d() {
+    return (await ipcRenderer.invoke("hoshi:character-import-live2d")) as
+      | { ok: true; pending: { dir: string; fingerprint: string; ownerId: string | null } }
+      | { ok: false; error?: string };
+  },
+  async exportCharacterFile(id: string) {
+    return (await ipcRenderer.invoke("hoshi:character-export-file", id)) as
+      | { ok: true }
+      | { ok: false; error?: string };
+  },
+  async importCharacterFile() {
+    return (await ipcRenderer.invoke("hoshi:character-import-file")) as
+      | { ok: true; character: CharacterProfile }
+      | { ok: false; error?: string };
   },
   async listKbCollections() {
     const config = await hoshiApi.getConfig();
@@ -750,16 +908,13 @@ const hoshiApi = {
   async petScreenLimits() {
     return (await ipcRenderer.invoke("hoshi:pet-screen-limits")) as { intervalMs: number; cooldownMs: number };
   },
-  async petScreenUnchanged(prev: string, next: string) {
-    return (await ipcRenderer.invoke("hoshi:pet-screen-unchanged", prev, next)) as boolean;
-  },
   abortChat() {
     activeController?.abort();
   },
-  async listSessions(kind: SessionKind = "chat") {
+  async listSessions(kind: SessionKind = "chat", scope: "character" | "all" = "character") {
     const config = await hoshiApi.getConfig();
     const response = await fetch(
-      `${config.agentBaseUrl}/v1/sessions?kind=${encodeURIComponent(kind)}`,
+      `${config.agentBaseUrl}/v1/sessions?kind=${encodeURIComponent(kind)}&scope=${scope}`,
       {
         headers: agentHeaders(config)
       }

@@ -77,15 +77,15 @@ describe("parseOpsJson", () => {
         '{"ops":[{"action":"upsert","kind":"preference","id":"tea","text":"老师平时喜欢喝红茶"},{"action":"retract","kind":"preference","text":"老师以前爱喝绿茶"},{"action":"upsert","kind":"nope","text":"老师周末经常加班"},{"action":"upsert","kind":"habit","text":"老师晚上才开始写代码"}]}'
       )
     ).toEqual([
-      { action: "upsert", kind: "preference", topic: "", text: "老师平时喜欢喝红茶", id: "tea" },
-      { action: "retract", kind: "preference", topic: "", text: "老师以前爱喝绿茶" },
-      { action: "upsert", kind: "other", topic: "", text: "老师周末经常加班" }
+      { action: "upsert", kind: "preference", topic: "", text: "老师平时喜欢喝红茶", id: "tea", scope: "user" },
+      { action: "retract", kind: "preference", topic: "", text: "老师以前爱喝绿茶", scope: "user" },
+      { action: "upsert", kind: "other", topic: "", text: "老师周末经常加班", scope: "character" }
     ]);
   });
 
   it("兼容旧 facts 数组", () => {
     expect(parseOpsJson('{"facts":["老师平时喜欢喝红茶"]}')).toEqual([
-      { action: "upsert", kind: "other", topic: "", text: "老师平时喜欢喝红茶" }
+      { action: "upsert", kind: "other", topic: "", text: "老师平时喜欢喝红茶", scope: "character" }
     ]);
   });
 });
@@ -172,7 +172,7 @@ describe("extractLongTermOps", () => {
         completeChat: async () =>
           '{"ops":[{"action":"upsert","kind":"preference","topic":"drink","text":"老师平时喜欢喝红茶"}]}'
       })
-    ).toEqual([{ action: "upsert", kind: "preference", topic: "drink", text: "老师平时喜欢喝红茶" }]);
+    ).toEqual([{ action: "upsert", kind: "preference", topic: "drink", text: "老师平时喜欢喝红茶", scope: "user" }]);
   });
 
   it("喂给模型的已有记忆带 id，最多 8 条", () => {

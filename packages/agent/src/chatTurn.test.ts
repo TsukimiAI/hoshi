@@ -16,7 +16,9 @@ function persona(): PersonaConfig {
     defaultEmotion: "normal",
     thinkingEmotion: "expect",
     emotions: [...EMOTIONS],
-    sprites
+    sprites,
+    userTitle: "老师",
+    charName: "星奈"
   };
 }
 
@@ -451,5 +453,179 @@ describe("runSessionChat screen", () => {
     expect(repo.appendMessage).toHaveBeenCalledWith(
       expect.objectContaining({ role: "assistant", intervalId: "iv-1" })
     );
+  });
+});
+
+describe("runSessionChat emotion state", () => {
+  it("读旧状态、写本轮判断", async () => {
+    const deleted: string[] = [];
+    const repo = repoStub(deleted);
+    const saveEmotionState = vi.fn(async () => undefined);
+    const state = {
+      user: { subject: "user" as const, label: "sad" as const, intensity: 0.6, confidence: null, provenance: "user_explicit" as const },
+      companion: null
+    };
+    const getEmotionState = vi.fn(async () => state);
+    let seenState: unknown = "missing";
+    const runtime = {
+      async *chat(_body: unknown, extra?: { emotionState?: unknown }) {
+        seenState = extra?.emotionState ?? null;
+        yield {
+          event: "done" as const,
+          data: {
+            ok: true as const,
+            emotionAssessment: {
+              user: {
+                subject: "user" as const,
+                label: "happy" as const,
+                intensity: 0.5,
+                confidence: null,
+                provenance: "user_explicit" as const
+              },
+              companion: null
+            }
+          }
+        };
+      }
+    };
+    for await (const _event of runSessionChat({
+      repo: { ...repo, getEmotionState, saveEmotionState } as never,
+      memoryRepo: {
+        listUnacked: async () => [],
+        listActive: async () => [],
+        markAcked: async () => undefined,
+        retrieveForInject: async () => []
+      } as never,
+      runtime: runtime as never,
+      llm: new SilentLlm() as never,
+      chatSettings: settings(false),
+      sessionId: "s",
+      message: "好多了",
+      history: []
+    })) {
+      // drain
+    }
+    expect(seenState).toEqual(state);
+    expect(saveEmotionState).toHaveBeenCalledTimes(1);
+    expect(saveEmotionState).toHaveBeenCalledWith("s", expect.objectContaining({ user: expect.objectContaining({ label: "happy" }) }));
+  });
+
+  it("状态读写失败不影响回复", async () => {
+    const deleted: string[] = [];
+    const repo = repoStub(deleted);
+    const runtime = {
+      async *chat() {
+        yield { event: "sentence" as const, data: { text: "在。", emotion: "normal" as const, index: 0 } };
+        yield { event: "done" as const, data: { ok: true as const } };
+      }
+    };
+    const events = [];
+    for await (const event of runSessionChat({
+      repo: {
+        ...repo,
+        getEmotionState: async () => {
+          throw new Error("boom");
+        },
+        saveEmotionState: async () => {
+          throw new Error("boom");
+        }
+      } as never,
+      memoryRepo: {
+        listUnacked: async () => [],
+        listActive: async () => [],
+        markAcked: async () => undefined,
+        retrieveForInject: async () => []
+      } as never,
+      runtime: runtime as never,
+      llm: new SilentLlm() as never,
+      chatSettings: settings(false),
+      sessionId: "s",
+      message: "在吗",
+      history: []
+    })) {
+      events.push(event);
+    }
+    expect(events.some((item) => item.event === "sentence")).toBe(true);
+    expect(events[events.length - 1]?.event).toBe("done");
+  });
+});
+
+function memoryStub() {
+  return {
+    listUnacked: async () => [],
+    listActive: async () => [],
+    markAcked: async () => undefined,
+    retrieveForInject: async () => []
+  } as never;
+}
+
+const PHOEBE_IMAGE = { mime: "image/png" as const, data: "iVBORw0KGgo=" };
+
+describe("runSessionChat vision", () => {
+  it("不再预识图：图和屏幕原样交给 runtime", async () => {
+    const events: AgentEvent[] = [];
+    const repo = repoStub([]);
+    let seen = {
+      screen: undefined as unknown,
+      lookback: undefined as unknown,
+      images: undefined as unknown
+    };
+    const runtime = {
+      async *chat(body: { images?: unknown }, extra: { screen?: unknown; lookback?: unknown }) {
+        seen = { screen: extra.screen, lookback: extra.lookback, images: body.images };
+        yield { event: "sentence" as const, data: { text: "看到了。", emotion: "normal" as const, index: 0 } };
+        yield { event: "done" as const, data: { ok: true as const } };
+      }
+    };
+    const screen = { mime: "image/jpeg" as const, data: "SCREEN" };
+    for await (const event of runSessionChat({
+      repo: { ...repo, saveMessageImages: vi.fn(async () => undefined) } as never,
+      memoryRepo: memoryStub(),
+      runtime: runtime as never,
+      llm: new SilentLlm() as never,
+      chatSettings: settings(false),
+      sessionId: "sv-pass",
+      message: "这是谁",
+      history: [],
+      images: [PHOEBE_IMAGE],
+      screen
+    })) {
+      events.push(event);
+    }
+    expect(seen.images).toEqual([PHOEBE_IMAGE]);
+    expect(seen.screen).toEqual(screen);
+    const phases = events
+      .filter((item) => item.event === "progress")
+      .map((item) => `${item.data?.phase}:${item.data?.name}`);
+    expect(phases).not.toContain("tool_start:识图");
+  });
+
+  it("旧图追问交给 runtime 决定，chatTurn 不再自行识图", async () => {
+    const repo = repoStub([]);
+    let seen: { lookback?: unknown } = {};
+    const runtime = {
+      async *chat(_body: unknown, extra: { lookback?: unknown }) {
+        seen = { lookback: extra.lookback };
+        yield { event: "sentence" as const, data: { text: "菲比。", emotion: "normal" as const, index: 0 } };
+        yield { event: "done" as const, data: { ok: true as const } };
+      }
+    };
+    const lookback = { historyIndex: 0, images: [{ mime: "image/png", data: "iVBORw0KGgoBBBB=" }] };
+    const llm = { completeChat: vi.fn(async () => ({ content: "{}" })) };
+    for await (const _event of runSessionChat({
+      repo: repo as never,
+      memoryRepo: memoryStub(),
+      runtime: runtime as never,
+      llm: llm as never,
+      chatSettings: settings(false),
+      sessionId: "sv-ref",
+      message: "这张图是谁",
+      history: [],
+      lookback
+    })) {
+      // drain
+    }
+    expect(seen.lookback).toEqual(lookback);
+    expect(llm.completeChat).not.toHaveBeenCalled();
   });
 });

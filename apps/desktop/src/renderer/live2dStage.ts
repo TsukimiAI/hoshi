@@ -136,6 +136,7 @@ const live2dDriverLib = (
   globalThis as unknown as {
     hoshiLive2dDriver: {
       createLive2dDriver: typeof createLive2dDriver;
+      framingTransform: typeof framingTransform;
       addClamped: typeof addClamped;
       restoreToggles: typeof restoreToggles;
       applyDefaults: typeof applyDefaults;
@@ -217,12 +218,45 @@ const STAGE_MASK_REFRESH_MS = 160;
 let stageMask: { w: number; h: number; data: Uint8ClampedArray; at: number } | null = null;
 let stageMaskCanvas: HTMLCanvasElement | null = null;
 let stageMaskDirty = true;
+let stageCropTop = 0;
+let stageCropPending = true;
 let stageMaskFails = 0;
 let stageMaskRetryAt = 0;
 
 /** 鼠标命中要贴合模型轮廓，靠每帧后抓一张低分辨率 alpha 蒙版判定。 */
 function stageInvalidateMask(): void {
   stageMaskDirty = true;
+  stageCropPending = true;
+  stageMaskRetryAt = 0;
+}
+
+/**
+ * 画布顶部常留透明边（半身构图会把模型缩小居中）。这里只上报裁剪量，
+ * 由窗口高度从顶部收掉，画布本身不位移，命中坐标保持不变。
+ */
+function stageApplyCrop(topPx: number): void {
+  const limit = Math.max(0, stageHeight - 60);
+  const next = Math.max(0, Math.min(limit, Math.round(topPx)));
+  if (next === stageCropTop) {
+    return;
+  }
+  stageCropTop = next;
+  window.dispatchEvent(new CustomEvent("hoshi:pet-crop-top", { detail: next }));
+}
+
+/** 蒙版还没抓到时，先用构图参数估出顶部空白，启动瞬间也能贴合头顶。 */
+function stageEstimateCrop(): void {
+  const model = stageModel;
+  if (!model || !stageLive()) {
+    return;
+  }
+  const height = model.internalModel.originalHeight || model.height || 1;
+  const transform = live2dDriverLib.framingTransform(stageFramingMode(), {
+    scale: stageBaseScale(model),
+    width: stageWidth,
+    height: stageHeight
+  });
+  stageApplyCrop(transform.y - height * transform.scale);
 }
 
 function stageMaskSample(x: number, y: number): boolean | null {
@@ -288,6 +322,22 @@ function stageSnapshotMask(): void {
   stageMaskFails = 0;
   stageMaskRetryAt = 0;
   stageMask = { w, h, data, at: now };
+  if (stageCropPending) {
+    stageCropPending = false;
+    for (let row = 0; row < h; row += 1) {
+      let opaqueRow = false;
+      for (let col = 0; col < w; col += 1) {
+        if ((data[(row * w + col) * 4 + 3] ?? 0) >= STAGE_MASK_ALPHA) {
+          opaqueRow = true;
+          break;
+        }
+      }
+      if (opaqueRow) {
+        stageApplyCrop((row / h) * stageHeight - 2);
+        break;
+      }
+    }
+  }
 }
 
 function stageSpriteMaskSample(x: number, y: number): boolean | null {
@@ -339,7 +389,24 @@ function stageSpriteAlphaMask(): { w: number; h: number; data: Uint8ClampedArray
   const dw = ((img.naturalWidth * scale) / Math.max(1, stageWidth)) * w;
   const dh = ((img.naturalHeight * scale) / Math.max(1, stageHeight)) * h;
   ctx.drawImage(img, (w - dw) / 2, h - dh, dw, dh);
-  stageSpriteMask = { key, w, h, data: ctx.getImageData(0, 0, w, h).data };
+  const data = ctx.getImageData(0, 0, w, h).data;
+  stageSpriteMask = { key, w, h, data };
+  if (stageCropPending) {
+    stageCropPending = false;
+    for (let row = 0; row < h; row += 1) {
+      let opaqueRow = false;
+      for (let col = 0; col < w; col += 1) {
+        if ((data[(row * w + col) * 4 + 3] ?? 0) >= STAGE_MASK_ALPHA) {
+          opaqueRow = true;
+          break;
+        }
+      }
+      if (opaqueRow) {
+        stageApplyCrop((row / h) * stageHeight - 2);
+        break;
+      }
+    }
+  }
   return stageSpriteMask;
 }
 
@@ -918,6 +985,7 @@ function stageRevealCanvas(): void {
   view.style.visibility = "visible";
   stageUpdateFeather();
   stageInvalidateMask();
+  stageEstimateCrop();
   stageApp?.start?.();
 }
 
@@ -937,6 +1005,12 @@ function stageShowSprite(): void {
   }
   if (stageImg) {
     stageImg.hidden = false;
+  }
+  stageSpriteMask = null;
+  stageApplyCrop(0);
+  stageCropPending = true;
+  if (stageImg?.complete && stageImg.naturalWidth > 0) {
+    stageSpriteAlphaMask();
   }
   stageMouthQueue = [];
   stageMouthValue = 0;
@@ -1104,6 +1178,7 @@ function stageSetScale(value: number): void {
   stageScale = next;
   stageWidth = Math.round(STAGE_W * next);
   stageHeight = Math.round(STAGE_H * next);
+  stageEstimateCrop();
   stageInvalidateMask();
   if (stageApp) {
     stageApp.renderer.resize(stageWidth, stageHeight);
@@ -1140,6 +1215,7 @@ function stageSetFraming(mode: Live2dFramingSetting): void {
   stageFraming = mode === "full" || mode === "half" ? mode : "auto";
   stageDriver?.setFraming(stageFraming);
   stageInvalidateMask();
+  stageEstimateCrop();
   stageUpdateFeather();
 }
 

@@ -88,6 +88,7 @@ import {
 } from "./ctx.js";
 import {
   addDeskFiles,
+  bindDeskScope,
   loadDeskBoard,
   paintDeskActivity,
   paintDeskSessions,
@@ -400,6 +401,19 @@ if (wb) {
   wb.onSettingsUpdated(() => {
     void paintTheme();
     if (s.rail === "shop" || s.rail === "connect") void refreshList();
+    if (s.rail === "desk") {
+      void (async () => {
+        const config = await wb?.getConfig?.().catch(() => null);
+        const nextId = config?.characterId ?? "";
+        if (nextId && nextId !== s.currentCharacterId) {
+          s.currentCharacterId = nextId;
+          s.deskScope = "character";
+          s.deskSessionId = "";
+          s.deskReadonly = false;
+          void refreshDesk();
+        }
+      })();
+    }
   });
   mcpRevealBtn.addEventListener("click", () => {
     void wb.revealMcpConfig().catch((error) => {
@@ -668,6 +682,10 @@ if (wb) {
     }
   });
   deskNewBtn.addEventListener("click", () => {
+    if (s.deskScope !== "character" || s.deskReadonly) {
+      showNote("只读模式，切回当前角色才能新建会话");
+      return;
+    }
     void (async () => {
       const created = await wb.createSession("新会话", "desk");
       s.deskSessionId = created.id;
@@ -675,18 +693,23 @@ if (wb) {
     })();
   });
   deskResetBtn.addEventListener("click", () => {
+    if (s.deskScope !== "character" || s.deskReadonly) {
+      showNote("只读模式，切回当前角色才能新建会话");
+      return;
+    }
     void (async () => {
       const created = await wb.createSession("新会话", "desk");
       s.deskSessionId = created.id;
       s.deskViewingTurnId = null;
       s.deskTurns = [];
       paintDeskActivity();
-      s.deskSessions = await wb.listSessions("desk");
+      s.deskSessions = await wb.listSessions("desk", s.deskScope);
       paintDeskSessions();
       currentEl.textContent = created.title || "共享画布";
       await loadDeskBoard();
     })();
   });
+  bindDeskScope();
   deskLiveBtn.addEventListener("click", () => {
     s.deskViewingTurnId = null;
     showDeskBoard(s.deskLiveItems, false);

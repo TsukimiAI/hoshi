@@ -55,10 +55,29 @@ export interface SessionContext {
   history: ChatMessage[];
   compactUsage?: LlmUsage;
   lookback?: ImageLookback;
+  /** history 里实际包含的消息 id；接话时用来避免把同一句再追加一遍。 */
+  messageIds: string[];
 }
 
-export function ordinaryMessages<T extends { intervalId?: string | null }>(messages: T[]): T[] {
-  return messages.filter((message) => !message.intervalId);
+export function ordinaryMessages<T extends { role: string; intervalId?: string | null }>(
+  messages: T[]
+): T[] {
+  // 用户接过话的看屏区间算真实对话；没人接的搭话只在末尾那一句保留，
+  // 否则用户紧接着回的那句在历史里就没有指代对象。
+  const answered = new Set<string>();
+  for (const message of messages) {
+    if (message.role === "user" && message.intervalId) {
+      answered.add(message.intervalId);
+    }
+  }
+  const last = messages.length - 1;
+  return messages.filter(
+    (message, index) =>
+      !message.intervalId ||
+      message.role === "user" ||
+      answered.has(message.intervalId) ||
+      index === last
+  );
 }
 
 export async function buildSessionContext(
@@ -136,6 +155,7 @@ export async function buildSessionContext(
   return {
     history: [...summaryMessage, ...SessionRepo.toPromptHistory(chosen)],
     compactUsage,
+    messageIds: chosen.map((item) => item.id),
     ...(lookback ? { lookback } : {})
   };
 }

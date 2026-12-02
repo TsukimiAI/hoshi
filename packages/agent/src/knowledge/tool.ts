@@ -35,8 +35,21 @@ const SEARCH_TOOL: LlmTool = {
   }
 };
 
-function parseMode(value: unknown, query: string): KnowledgeSearchMode {
-  if (value === "summarize" || value === "lookup") {
+/** 小节正文超过预算时，以命中块为中心截取，避免把小片段切掉。 */
+function clipAroundHit(body: string, hitText: string, maxChars: number): string {
+  if (body.length <= maxChars) {
+    return body;
+  }
+  const needle = hitText.replace(/\s+/g, " ").trim().slice(0, 60);
+  const index = needle ? body.indexOf(needle) : -1;
+  if (index < 0) {
+    return body.slice(0, maxChars);
+  }
+  const start = Math.max(0, Math.min(index - Math.floor((maxChars - needle.length) / 2), body.length - maxChars));
+  return body.slice(start, start + maxChars);
+}
+
+function parseMode(value: unknown, query: string): KnowledgeSearchMode {  if (value === "summarize" || value === "lookup") {
     return value;
   }
   return knowledgeRoute(query).kind === "summarize" ? "summarize" : "lookup";
@@ -98,7 +111,7 @@ export class KnowledgeToolHost implements PluginHost {
         } catch {
           /* 回填失败用命中块原文 */
         }
-        const trimmed = body.replace(/\s+/g, " ").trim().slice(0, chunkChars);
+        const trimmed = clipAroundHit(body.replace(/\s+/g, " ").trim(), hit.text, chunkChars);
         const block = `${header}\n${trimmed}`;
         if (used + block.length > budget && lines.length > 0) {
           break;

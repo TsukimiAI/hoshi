@@ -1,4 +1,6 @@
 export const PET_SLOT = 184;
+const AVATAR_W = 168;
+const AVATAR_GAP = 16;
 export const PANEL_MIN_W = 200;
 export const PANEL_MAX_W = 800;
 export const PANEL_MIN_H = 48;
@@ -34,13 +36,19 @@ export function petWindowChanged(a: Rect, b: Rect): boolean {
   return a.x !== b.x || a.y !== b.y || a.width !== b.width || a.height !== b.height;
 }
 
-export function panelBoundsFromPet(pet: Rect, size: { width: number; height: number }): Rect {
+export function panelBoundsFromPet(pet: Rect, size: { width: number; height: number }, slot = PET_SLOT): Rect {
   return {
-    x: pet.x + PET_SLOT,
+    x: pet.x + slot,
     y: pet.y + pet.height - size.height,
     width: size.width,
     height: size.height
   };
+}
+
+/** 面板贴在立绘右侧，立绘变大时槽位跟着变宽。 */
+export function petSlotForScale(avatarScale: number): number {
+  const scale = Number.isFinite(avatarScale) && avatarScale > 0 ? avatarScale : 1;
+  return Math.max(PET_SLOT, Math.round(AVATAR_W * scale + AVATAR_GAP));
 }
 
 export const APPS_BOX_W = 280;

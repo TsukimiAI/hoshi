@@ -1,3 +1,4 @@
+import { localizeCharacterTerms } from "@hoshi/shared";
 import { userContentWithImages, type LlmContentPart } from "../llm/openai";
 
 export const PET_SCREEN_TURN_NOTE =
@@ -14,7 +15,12 @@ export const GLANCE_INTERVAL_MS = 10 * 60 * 1000;
 export type OpenGlanceInterval = { id: string; sessionId: string; at: number };
 
 const SCREEN_TURN_RE =
-  /屏幕|桌面|窗口|画面|截图|显示器|眼前|报错|这段代码|这行|这个文件|左边|右边|看这|看下|瞧这|帮我看/;
+  /屏幕|桌面|窗口|画面|截图|显示器|眼前|报错|这段代码|这行|这个文件|左边|右边|看这|看下|瞧这|帮我看|这是谁|是谁|这是什么|这是啥|认得出|认得|哪个角色|叫什么|出自|什么番|什么游戏/;
+
+/** 这句在问屏幕上的东西：需要现抓一帧，而不是等屏幕循环的旧帧。 */
+export function isScreenTurn(message: string): boolean {
+  return SCREEN_TURN_RE.test(message);
+}
 
 export function continuesGlance(message: string): boolean {
   const text = message.replace(/\s+/g, "").trim();
@@ -63,7 +69,7 @@ export function screenForTurn(
   if (!screen) {
     return null;
   }
-  if (force || SCREEN_TURN_RE.test(message)) {
+  if (force || isScreenTurn(message)) {
     return screen;
   }
   return null;
@@ -72,7 +78,8 @@ export function screenForTurn(
 export function userContentWithScreen(
   text: string,
   images: Array<{ mime: string; data: string }>,
-  screen: PetTurnScreen | null | undefined
+  screen: PetTurnScreen | null | undefined,
+  names?: { userTitle: string; charName: string }
 ): string | LlmContentPart[] {
   if (!screen) {
     return userContentWithImages(text, images);
@@ -84,7 +91,10 @@ export function userContentWithScreen(
       image_url: { url: `data:${image.mime};base64,${image.data}` }
     });
   }
-  parts.push({ type: "text", text: PET_SCREEN_TURN_NOTE });
+  parts.push({
+    type: "text",
+    text: names ? localizeCharacterTerms(PET_SCREEN_TURN_NOTE, names) : PET_SCREEN_TURN_NOTE
+  });
   parts.push({
     type: "image_url",
     image_url: { url: `data:${screen.mime};base64,${screen.data}` }

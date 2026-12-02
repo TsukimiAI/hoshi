@@ -8,13 +8,14 @@ import type {
   Emotion,
   LlmUsage
 } from "@hoshi/shared";
-import { addUsage, imageOnlyUserText } from "@hoshi/shared";
+import { addUsage, imageOnlyUserText, renderUserTitle } from "@hoshi/shared";
 import { canExtractMemory, extractLongTermOps } from "./memory/extract";
 import { planMemoryWrites } from "./memory/apply";
-import { selectAckedMemoryIds } from "./memory/inject";
+import { selectAckedMemoryIds, type MemoryInjectLine } from "./memory/inject";
 import { logMemoryTurn, summarizeWrites } from "./memory/log";
 import type { OpenAiCompatClient } from "./llm/openai";
 import { sanitizeChatImages } from "./llm/openai";
+import type { EmotionStateSnapshot } from "./emotionState";
 import type { AgentRuntime } from "./runtime";
 import type { MemoryRepo } from "./storage/memoryRepo";
 import type { SessionRepo } from "./storage/sessionRepo";
@@ -22,6 +23,16 @@ import type { ChatImagePayload } from "./chatImages";
 import { screenForTurn, type PetTurnScreen } from "./petScreen/content";
 
 let extractQueue: Promise<void> = Promise.resolve();
+
+const SENTENCE_END_RE = /[。！？!?…～~]$/;
+
+/** 句子事件之间可能没有句末标点（情绪标记在句尾时），落库前补一个，别让历史粘成一段。 */
+function appendSpoken(acc: string, text: string): string {
+  if (!acc || SENTENCE_END_RE.test(acc) || /^[，、。！？!?…～~]/.test(text)) {
+    return acc + text;
+  }
+  return `${acc}。${text}`;
+}
 
 export async function* runSessionChat(input: {
   repo: SessionRepo;
@@ -40,6 +51,9 @@ export async function* runSessionChat(input: {
   intervalId?: string | null;
   lookback?: { historyIndex: number; images: ChatImagePayload[] };
   workspace?: ChatRequestBody["workspace"];
+  /** 当前角色称呼与名字；只用于注入渲染，不改变落库文本。 */
+  userTitle?: string;
+  charName?: string;
   commitCanvas?: (input: {
     turnId: string;
     sessionId: string;
@@ -84,16 +98,16 @@ export async function* runSessionChat(input: {
     yield { event: "turn", data: { turnId, sessionId, userMessageId } };
   }
 
+  const activitySteps: CanvasTurnActivityStep[] = [];
+  const screen = screenForTurn(message, input.screen, Boolean(intervalId)) ?? undefined;
+
   let assistantFull = "";
   let lastEmotion: Emotion | null = null;
   let chatUsage: LlmUsage | undefined;
-  const activitySteps: CanvasTurnActivityStep[] = [];
   const extractPending = canExtractMemory(chatSettings.memoryAutoWrite, message);
 
-  const finishIfAborted = async (): Promise<boolean> => {
-    if (!signal?.aborted) {
-      return false;
-    }
+  /** 中断或中途失败时，把已经推给用户的句子落库，别让下一轮上下文和所见不一致。 */
+  const persistPartial = async (): Promise<void> => {
     if (input.workspace === "desk") {
       await repo.appendMessage({
         sessionId,
@@ -113,6 +127,13 @@ export async function* runSessionChat(input: {
         ...(intervalId ? { intervalId } : {})
       });
     }
+  };
+
+  const finishIfAborted = async (): Promise<boolean> => {
+    if (!signal?.aborted) {
+      return false;
+    }
+    await persistPartial();
     return true;
   };
 
@@ -133,7 +154,8 @@ export async function* runSessionChat(input: {
             id: item.id,
             text: item.text,
             kind: item.kind,
-            topic: item.topic
+            topic: item.topic,
+            scope: item.scope
           })),
           completeChat: async (messages) => {
             const result = await llm.completeChat(messages, [], {
@@ -151,7 +173,15 @@ export async function* runSessionChat(input: {
         const writes = planMemoryWrites(ops, latest, similar);
         for (const write of writes) {
           if (write.type === "insert") {
-            await memoryRepo.insert(write.text, sessionId, write.kind, write.topic);
+            await memoryRepo.insert(
+              write.text,
+              sessionId,
+              write.kind,
+              write.topic,
+              null,
+              undefined,
+              write.scope
+            );
           } else if (write.type === "update") {
             await memoryRepo.updateText(write.id, write.text, {
               topic: write.topic,
@@ -208,22 +238,34 @@ export async function* runSessionChat(input: {
   const unacked = await memoryRepo.listUnacked(2);
   const injectItems = await memoryRepo.retrieveForInject(message);
   const injectTexts = injectItems.map((item) => item.text);
+  const userTitle = input.userTitle?.trim() || "老师";
+  const renderedMemories: MemoryInjectLine[] = injectItems.map((item) => ({
+    text: item.meta?.source === "knowledge" ? item.text : renderUserTitle(item.text, userTitle),
+    meta: item.meta
+  }));
+  let emotionState: EmotionStateSnapshot | null = null;
+  try {
+    emotionState = await repo.getEmotionState(sessionId);
+  } catch {
+    emotionState = null;
+  }
   try {
     for await (const event of runtime.chat(runtimeBody, {
-      longTermMemories: intervalId ? [] : injectItems,
+      longTermMemories: intervalId ? [] : renderedMemories,
       memoryAckTexts: unacked.map((item) => item.text),
+      emotionState,
       canvasPrompt: input.canvasPrompt,
       signal,
       sessionId,
       lookback: images.length > 0 ? undefined : input.lookback,
-      screen: screenForTurn(message, input.screen, Boolean(intervalId)) ?? undefined,
+      screen,
       glanceInterval: Boolean(intervalId)
     })) {
       if (signal?.aborted) {
         break;
       }
       if (event.event === "sentence") {
-        assistantFull += event.data.text;
+        assistantFull = appendSpoken(assistantFull, event.data.text);
         lastEmotion = event.data.emotion;
       }
       if (event.event === "progress") {
@@ -271,13 +313,21 @@ export async function* runSessionChat(input: {
         }
         const usage = addUsage(compactUsage, event.data.usage);
         chatUsage = usage;
-        yield usage ? { event: "done", data: { ok: true, usage } } : event;
+        if (event.data.emotionAssessment) {
+          try {
+            await repo.saveEmotionState(sessionId, event.data.emotionAssessment);
+          } catch {
+            // 情绪状态写失败不影响这一轮
+          }
+        }
+        yield usage ? { event: "done", data: { ...event.data, usage } } : event;
         continue;
       }
       yield event;
     }
   } catch (error) {
     if (!signal?.aborted) {
+      await persistPartial();
       throw error;
     }
   }

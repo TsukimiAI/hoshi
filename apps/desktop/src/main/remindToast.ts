@@ -3,13 +3,10 @@ import { existsSync } from "node:fs";
 import { join } from "node:path";
 import { getMainWindow, openAppBox } from "./pluginContrib";
 import { isPetScreenExcluded } from "./screenCapture";
+import { getAvatarScale, spriteRect } from "./petWindow";
 
 export const TOAST_W = 268;
 export const TOAST_H = 128;
-const PET_LEFT = 8;
-const PET_BOTTOM = 12;
-const PET_W = 168;
-const PET_H = 280;
 
 type ToastItem = { title: string; body: string; eventId: string };
 
@@ -44,10 +41,9 @@ function toastBoundsFromPet(pet: { x: number; y: number; width: number; height: 
     width: pet.width,
     height: pet.height
   }).workArea;
-  const spriteX = pet.x + PET_LEFT;
-  const spriteY = pet.y + pet.height - PET_BOTTOM - PET_H;
-  let x = Math.round(spriteX + PET_W * 0.72);
-  let y = Math.round(spriteY + PET_H * 0.06);
+  const sprite = spriteRect(pet, getAvatarScale());
+  let x = Math.round(sprite.x + sprite.width * 0.72);
+  let y = Math.round(sprite.y + sprite.height * 0.06);
   if (x + TOAST_W > wa.x + wa.width) {
     x = wa.x + wa.width - TOAST_W;
   }

@@ -49,6 +49,12 @@ function usagePurposeLabel(purpose: string): string {
   if (purpose === "asr") {
     return "语音识别";
   }
+  if (purpose === "vision") {
+    return "识图";
+  }
+  if (purpose === "expression") {
+    return "人设";
+  }
   return purpose;
 }
 
@@ -56,7 +62,7 @@ function renderUsagePurpose(
   el: HTMLElement,
   byPurpose: UsageSummary["byPurpose"] | undefined
 ): void {
-  const order = ["chat", "tool", "compact", "extract", "asr"];
+  const order = ["chat", "tool", "compact", "extract", "asr", "vision", "expression"];
   if (!byPurpose) {
     el.innerHTML = "";
     return;
@@ -89,7 +95,15 @@ function memoryKindLabel(kind: string): string {
   return "其他";
 }
 
-function renderMemories(memories: MemoryItem[], archived: MemoryItem[]): void {
+function renderMemoryTitle(text: string, userTitle: string): string {
+  const title = (userTitle || "").trim();
+  if (!title || title === "老师") {
+    return text;
+  }
+  return text.replace(/(^|[\s，。！？、；：,.!?;:（）()「」『』“”"'…—\-])(老师)/g, (_match, lead: string) => `${lead}${title}`);
+}
+
+function renderMemories(memories: MemoryItem[], archived: MemoryItem[], userTitle = "老师"): void {
   const list = document.getElementById("memory-list") as HTMLDivElement;
   if (memories.length === 0 && archived.length === 0) {
     list.innerHTML = `<p class="memory-empty">暂无长期记忆</p>`;
@@ -110,10 +124,16 @@ function renderMemories(memories: MemoryItem[], archived: MemoryItem[]): void {
               : "";
             const ack = memoryAckBadge(item.ackedAt);
             const ackHtml = ack ? `<span class="memory-ack">${escapeHtml(ack)}</span>` : "";
+            const scope = item.scope === "user" ? "共享" : "本角色";
+            const rendered = renderMemoryTitle(item.text, userTitle);
+            const preview = rendered !== item.text
+              ? `<div class="memory-preview">${escapeHtml(rendered)}</div>`
+              : "";
             return `<article class="memory-card" data-memory-id="${escapeHtml(item.id)}">
         <div class="memory-card-body">
-          <div class="memory-kind">${escapeHtml(memoryKindLabel(item.kind))}${ackHtml}</div>
+          <div class="memory-kind">${escapeHtml(memoryKindLabel(item.kind))}<span class="memory-scope">${scope}</span>${ackHtml}</div>
           <input data-memory-text="${escapeHtml(item.id)}" value="${escapeHtml(item.text)}" />
+          ${preview}
           ${source}
         </div>
         <div class="memory-card-actions">

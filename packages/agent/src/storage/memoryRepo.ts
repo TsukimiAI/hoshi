@@ -1,6 +1,13 @@
 import { randomUUID } from "node:crypto";
 import type { DatabaseSync } from "node:sqlite";
-import type { MemoryItem, MemoryKind, MemoryMeta } from "@hoshi/shared";
+import type {
+  MemoryImportance,
+  MemoryItem,
+  MemoryKind,
+  MemoryMeta,
+  MemoryScope
+} from "@hoshi/shared";
+import { BUILTIN_CHARACTER_ID, isMemoryImportance } from "@hoshi/shared";
 import type { EmbeddingProvider } from "../knowledge/embedding";
 import type { MemorySimilarHit } from "../memory/apply";
 import { MEMORY_EXTRACT_NEIGHBORS } from "../memory/extract";
@@ -9,6 +16,7 @@ import {
   MEMORY_QUERY_EMBED_TIMEOUT_MS,
   selectMemoriesForInject
 } from "../memory/inject";
+import { defaultImportance } from "../memory/score";
 import {
   deleteMemoryVector,
   ensureMemoryVecReady,
@@ -63,6 +71,8 @@ function mapRow(row: Record<string, unknown>): MemoryItem {
     createdAt: toIso(row.created_at as Date | string),
     updatedAt: toIso((row.updated_at as Date | string | undefined) ?? (row.created_at as Date | string)),
     ackedAt: row.acked_at ? toIso(row.acked_at as Date | string) : null,
+    importance: isMemoryImportance(row.importance) ? row.importance : 0,
+    scope: row.scope === "user" ? "user" : "character",
     meta: parseMeta(row.meta)
   };
 }
@@ -85,26 +95,42 @@ async function embedWithTimeout(
 }
 
 export class MemoryRepo {
+  private backfillRunning = false;
+
   constructor(
     private readonly db: DatabaseSync,
-    private readonly embedding?: EmbeddingProvider
+    private readonly embedding?: EmbeddingProvider,
+    private readonly getCharacterId: () => string = () => BUILTIN_CHARACTER_ID
   ) {
     ensureMemoryVecReady(db);
+  }
+
+  private currentCharacterId(): string {
+    return this.getCharacterId().trim() || BUILTIN_CHARACTER_ID;
+  }
+
+  /** user 层所有角色可见；character 层只看自己的。 */
+  private visibilitySql(): string {
+    return `(scope = 'user' OR (scope = 'character' AND character_id = ?))`;
   }
 
   async listActive(limit = 200): Promise<MemoryItem[]> {
     const safeLimit = Math.max(1, Math.min(limit, 400));
     const rows = this.db
-      .prepare(`SELECT * FROM memories WHERE status = 'active' ORDER BY updated_at DESC LIMIT ?`)
-      .all(safeLimit) as unknown as Record<string, unknown>[];
+      .prepare(
+        `SELECT * FROM memories WHERE status = 'active' AND ${this.visibilitySql()} ORDER BY updated_at DESC LIMIT ?`
+      )
+      .all(this.currentCharacterId(), safeLimit) as unknown as Record<string, unknown>[];
     return rows.map((row) => mapRow(row));
   }
 
   async listSuperseded(limit = 50): Promise<MemoryItem[]> {
     const safeLimit = Math.max(1, Math.min(limit, 50));
     const rows = this.db
-      .prepare(`SELECT * FROM memories WHERE status = 'superseded' ORDER BY updated_at DESC LIMIT ?`)
-      .all(safeLimit) as unknown as Record<string, unknown>[];
+      .prepare(
+        `SELECT * FROM memories WHERE status = 'superseded' AND ${this.visibilitySql()} ORDER BY updated_at DESC LIMIT ?`
+      )
+      .all(this.currentCharacterId(), safeLimit) as unknown as Record<string, unknown>[];
     return rows.map((row) => mapRow(row));
   }
 
@@ -112,9 +138,10 @@ export class MemoryRepo {
     const safeLimit = Math.max(1, Math.min(limit, 10));
     const rows = this.db
       .prepare(
-        `SELECT * FROM memories WHERE status = 'active' AND acked_at IS NULL ORDER BY updated_at DESC LIMIT ?`
+        // 取最旧的待确认：只看最新的话最早那几条永远轮不到。
+        `SELECT * FROM memories WHERE status = 'active' AND acked_at IS NULL AND ${this.visibilitySql()} ORDER BY updated_at ASC LIMIT ?`
       )
-      .all(safeLimit) as unknown as Record<string, unknown>[];
+      .all(this.currentCharacterId(), safeLimit) as unknown as Record<string, unknown>[];
     return rows.map((row) => mapRow(row));
   }
 
@@ -123,14 +150,16 @@ export class MemoryRepo {
       return;
     }
     this.db
-      .prepare(`UPDATE memories SET acked_at = ? WHERE id IN (${placeholders(ids.length)}) AND status = 'active'`)
-      .run(nowIso(), ...ids);
+      .prepare(
+        `UPDATE memories SET acked_at = ? WHERE id IN (${placeholders(ids.length)}) AND status = 'active' AND ${this.visibilitySql()}`
+      )
+      .run(nowIso(), ...ids, this.currentCharacterId());
   }
 
   async get(id: string): Promise<MemoryItem | null> {
-    const row = this.db.prepare(`SELECT * FROM memories WHERE id = ?`).get(id) as
-      | Record<string, unknown>
-      | undefined;
+    const row = this.db
+      .prepare(`SELECT * FROM memories WHERE id = ? AND ${this.visibilitySql()}`)
+      .get(id, this.currentCharacterId()) as Record<string, unknown> | undefined;
     return row ? mapRow(row) : null;
   }
 
@@ -168,11 +197,17 @@ export class MemoryRepo {
   async syncVector(id: string, text: string): Promise<void> {
     const vec = await this.embedText(text, 15000);
     if (!vec) {
+      // 文本已经变了：旧向量必须作废，否则检索按旧语义命中、注入的却是新文本。
+      this.dropVector(id);
       return;
     }
     try {
-      upsertMemoryVector(this.db, id, vec);
+      const rebuilt = upsertMemoryVector(this.db, id, vec);
       this.markEmbedded(id, true);
+      if (rebuilt) {
+        // 换 embedding 维度后旧记忆全部缺向量，立刻补一轮。
+        void this.backfillEmbeddings();
+      }
     } catch {
       this.markEmbedded(id, false);
     }
@@ -194,7 +229,9 @@ export class MemoryRepo {
       return selectMemoriesForInject(items);
     }
     try {
-      const hits = searchMemoryVectors(this.db, vec, MEMORY_ARCHIVE_MAX * 3);
+      // 先多取候选再按可见性过滤（searchMemoryVectors 上限 50），避免角色多了注入为空。
+      const candidates = Math.min(50, Math.max(24, MEMORY_ARCHIVE_MAX * 4));
+      const hits = searchMemoryVectors(this.db, vec, candidates);
       return selectMemoriesForInject(items, query, hits);
     } catch {
       return selectMemoriesForInject(items);
@@ -258,21 +295,34 @@ export class MemoryRepo {
   }
 
   async backfillEmbeddings(): Promise<void> {
-    if (!this.embedding) {
+    if (!this.embedding || this.backfillRunning) {
       return;
     }
-    const rows = this.db
-      .prepare(
-        `SELECT id, text FROM memories WHERE status = 'active' AND COALESCE(embedded, 0) = 0 LIMIT 200`
-      )
-      .all() as unknown as Array<{ id: string; text: string }>;
-    for (const row of rows) {
-      await this.syncVector(row.id, row.text);
+    this.backfillRunning = true;
+    try {
+      // 向量表被重建过时旧行会缺向量：按缺口重置 embedded，别让它们永远轮不到回填。
+      try {
+        this.db.exec(
+          `UPDATE memories SET embedded = 0 WHERE status = 'active' AND id NOT IN (SELECT memory_id FROM memory_vec)`
+        );
+      } catch {
+        // 向量表还没建
+      }
+      const rows = this.db
+        .prepare(
+          `SELECT id, text FROM memories WHERE status = 'active' AND COALESCE(embedded, 0) = 0 LIMIT 200`
+        )
+        .all() as unknown as Array<{ id: string; text: string }>;
+      for (const row of rows) {
+        await this.syncVector(row.id, row.text);
+      }
+    } finally {
+      this.backfillRunning = false;
     }
   }
 
-  private deleteOldest(sql: string): string | null {
-    const row = this.db.prepare(sql).get() as { id?: string } | undefined;
+  private deleteOldest(sql: string, params: string[] = []): string | null {
+    const row = this.db.prepare(sql).get(...params) as { id?: string } | undefined;
     const id = row?.id;
     if (!id) {
       return null;
@@ -282,8 +332,23 @@ export class MemoryRepo {
     return id;
   }
 
+  /** 全库 200 上限不变，先清当前角色看不见的，避免互相挤掉。 */
   private async evictIfNeeded(): Promise<void> {
+    const owner = this.currentCharacterId();
+    const vis = this.visibilitySql();
     while ((await this.count()) >= MEMORY_TABLE_MAX) {
+      const hidden = this.deleteOldest(
+        `SELECT id FROM memories WHERE NOT ${vis}
+         ORDER BY CASE
+           WHEN status = 'superseded' THEN 0
+           WHEN acked_at IS NULL THEN 1
+           ELSE 2
+         END, updated_at ASC LIMIT 1`,
+        [owner]
+      );
+      if (hidden) {
+        continue;
+      }
       const superseded = this.deleteOldest(
         `SELECT id FROM memories WHERE status = 'superseded' ORDER BY updated_at ASC LIMIT 1`
       );
@@ -310,19 +375,33 @@ export class MemoryRepo {
     sourceSessionId: string | null,
     kind: MemoryKind = "other",
     topic = "",
-    meta: MemoryMeta | null = null
+    meta: MemoryMeta | null = null,
+    importance?: MemoryImportance,
+    scope: MemoryScope = "character"
   ): Promise<MemoryItem> {
     await this.evictIfNeeded();
     const id = randomUUID();
     const now = nowIso();
+    const weight = importance ?? defaultImportance(kind);
+    const owner = scope === "user" ? "" : this.currentCharacterId();
     const row = this.db
       .prepare(
-        `INSERT INTO memories (id, text, kind, topic, status, source_session_id, meta, created_at, updated_at, acked_at)
-         VALUES (?, ?, ?, ?, 'active', ?, ?, ?, ?, NULL) RETURNING *`
+        `INSERT INTO memories (id, text, kind, topic, status, source_session_id, meta, importance, scope, character_id, created_at, updated_at, acked_at)
+         VALUES (?, ?, ?, ?, 'active', ?, ?, ?, ?, ?, ?, ?, NULL) RETURNING *`
       )
-      .get(id, text, kind, topic, sourceSessionId, meta ? JSON.stringify(meta) : "{}", now, now) as
-      | Record<string, unknown>
-      | undefined;
+      .get(
+        id,
+        text,
+        kind,
+        topic,
+        sourceSessionId,
+        meta ? JSON.stringify(meta) : "{}",
+        weight,
+        scope,
+        owner,
+        now,
+        now
+      ) as Record<string, unknown> | undefined;
     const item = mapRow(row as Record<string, unknown>);
     await this.syncVector(item.id, item.text);
     return item;
@@ -331,15 +410,20 @@ export class MemoryRepo {
   async updateText(
     id: string,
     text: string,
-    options?: { topic?: string; acked?: boolean }
+    options?: { topic?: string; acked?: boolean; importance?: MemoryImportance }
   ): Promise<MemoryItem | null> {
     const topic = options?.topic;
     const acked = options?.acked;
+    const importance = options?.importance;
     const sets = ["text = ?", "updated_at = ?"];
-    const values: string[] = [text, nowIso()];
+    const values: Array<string | number> = [text, nowIso()];
     if (topic !== undefined) {
       values.push(topic);
       sets.push("topic = ?");
+    }
+    if (importance !== undefined) {
+      values.push(importance);
+      sets.push("importance = ?");
     }
     if (acked === true) {
       values.push(nowIso());
@@ -349,8 +433,10 @@ export class MemoryRepo {
     }
     values.push(id);
     const row = this.db
-      .prepare(`UPDATE memories SET ${sets.join(", ")} WHERE id = ? AND status = 'active' RETURNING *`)
-      .get(...values) as Record<string, unknown> | undefined;
+      .prepare(
+        `UPDATE memories SET ${sets.join(", ")} WHERE id = ? AND status = 'active' AND ${this.visibilitySql()} RETURNING *`
+      )
+      .get(...values, this.currentCharacterId()) as Record<string, unknown> | undefined;
     const item = row ? mapRow(row) : null;
     if (item) {
       await this.syncVector(item.id, item.text);
@@ -361,9 +447,11 @@ export class MemoryRepo {
   async restore(id: string): Promise<MemoryItem | null> {
     const row = this.db
       .prepare(
-        `UPDATE memories SET status = 'active', superseded_by = NULL, acked_at = ?, updated_at = ? WHERE id = ? AND status = 'superseded' RETURNING *`
+        `UPDATE memories SET status = 'active', superseded_by = NULL, acked_at = ?, updated_at = ? WHERE id = ? AND status = 'superseded' AND ${this.visibilitySql()} RETURNING *`
       )
-      .get(nowIso(), nowIso(), id) as Record<string, unknown> | undefined;
+      .get(nowIso(), nowIso(), id, this.currentCharacterId()) as
+      | Record<string, unknown>
+      | undefined;
     const item = row ? mapRow(row) : null;
     if (item) {
       await this.syncVector(item.id, item.text);
@@ -373,11 +461,44 @@ export class MemoryRepo {
 
   async supersede(id: string, supersededBy: string | null = null): Promise<boolean> {
     const result = this.db
-      .prepare(`UPDATE memories SET status = 'superseded', superseded_by = ?, updated_at = ? WHERE id = ? AND status = 'active'`)
-      .run(supersededBy, nowIso(), id);
+      .prepare(
+        `UPDATE memories SET status = 'superseded', superseded_by = ?, updated_at = ? WHERE id = ? AND status = 'active' AND ${this.visibilitySql()}`
+      )
+      .run(supersededBy, nowIso(), id, this.currentCharacterId());
     if (result.changes > 0) {
       this.dropVector(id);
     }
     return result.changes > 0;
+  }
+
+  /** 删角色时级联：先清向量再删行，避免 memory_vec 留孤儿。 */
+  async deleteByCharacter(characterId: string): Promise<number> {
+    const owner = characterId.trim();
+    if (!owner) {
+      return 0;
+    }
+    const rows = this.db
+      .prepare(`SELECT id FROM memories WHERE scope = 'character' AND character_id = ?`)
+      .all(owner) as unknown as Array<{ id?: string }>;
+    for (const row of rows) {
+      if (row.id) {
+        this.dropVector(row.id);
+      }
+    }
+    const result = this.db
+      .prepare(`DELETE FROM memories WHERE scope = 'character' AND character_id = ?`)
+      .run(owner);
+    return Number(result.changes ?? 0);
+  }
+
+  async countByCharacter(characterId: string): Promise<number> {
+    const owner = characterId.trim();
+    if (!owner) {
+      return 0;
+    }
+    const row = this.db
+      .prepare(`SELECT COUNT(*) AS n FROM memories WHERE scope = 'character' AND character_id = ?`)
+      .get(owner) as { n?: number } | undefined;
+    return Number(row?.n ?? 0);
   }
 }

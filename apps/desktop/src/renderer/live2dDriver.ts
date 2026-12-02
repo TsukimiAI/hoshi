@@ -253,6 +253,42 @@ function ensureMaskCapacity(model: Live2dMaskModel): { contexts: number; texture
 
 const live2dDriverFactories = new Map<"emotion" | "vts", () => Live2dDriver>();
 
+/** 与 shared 的 EMOTION_NEIGHBORS 对齐：模型没有该表情时用最接近的已有表情。 */
+const EMOTION_NEIGHBORS: Record<string, readonly string[]> = {
+  "very-happy": ["happy", "like", "normal"],
+  like: ["happy", "normal"],
+  "very-like": ["like", "happy", "normal"],
+  sad: ["normal"],
+  angry: ["disdain", "resist", "normal"],
+  shy: ["like", "happy", "normal"],
+  "shy-and-indignation": ["angry", "shy", "normal"],
+  shock: ["doubt", "confused", "normal"],
+  doubt: ["confused", "expect", "normal"],
+  confused: ["doubt", "expect", "normal"],
+  expect: ["happy", "normal"],
+  wry: ["disdain", "normal"],
+  disdain: ["angry", "wry", "normal"],
+  resist: ["angry", "disdain", "normal"],
+  resentment: ["sad", "angry", "normal"],
+  yandere: ["like", "angry", "normal"]
+};
+
+function pickDriverEmotion(emotion: string, available: readonly string[]): string {
+  const set = new Set(available);
+  if (set.has(emotion)) {
+    return emotion;
+  }
+  for (const next of EMOTION_NEIGHBORS[emotion] ?? []) {
+    if (set.has(next)) {
+      return next;
+    }
+  }
+  if (set.has("normal")) {
+    return "normal";
+  }
+  return available[0] ?? emotion;
+}
+
 function registerLive2dDriver(mode: "emotion" | "vts", create: () => Live2dDriver): void {
   live2dDriverFactories.set(mode, create);
 }
@@ -268,6 +304,7 @@ function createLive2dDriver(mode: "emotion" | "vts"): Live2dDriver | null {
     createLive2dDriver: typeof createLive2dDriver;
     clampParam: typeof clampParam;
     framingTransform: typeof framingTransform;
+    pickDriverEmotion: typeof pickDriverEmotion;
     addClamped: typeof addClamped;
     restoreToggles: typeof restoreToggles;
     applyDefaults: typeof applyDefaults;
@@ -278,6 +315,7 @@ function createLive2dDriver(mode: "emotion" | "vts"): Live2dDriver | null {
   createLive2dDriver,
   clampParam,
   framingTransform,
+  pickDriverEmotion,
   addClamped,
   restoreToggles,
   applyDefaults,
