@@ -1,11 +1,17 @@
-import { resolveCosyVoicePair, type VoiceSettings } from "@hoshi/shared";
+import { resolveCosyVoicePair, type Emotion, type VoiceSettings } from "@hoshi/shared";
 import { CosyVoiceClient } from "./cosyVoice";
 import { GptSovitsEngine } from "./gptSovits";
+import { InstructTtsEngine, isInstructTtsModel } from "./instructTts";
+
+export interface TtsSpeakOptions {
+  emotion?: Emotion | null;
+  signal?: AbortSignal;
+}
 
 export interface TtsEngine {
   sampleRate(): number;
   start(): Promise<void>;
-  speak(text: string, signal?: AbortSignal): Promise<void>;
+  speak(text: string, options?: TtsSpeakOptions): Promise<void>;
   finish(): Promise<void>;
   cancel(): void;
 }
@@ -32,7 +38,8 @@ class DashscopeTtsEngine implements TtsEngine {
     return this.client.start();
   }
 
-  async speak(text: string, signal?: AbortSignal): Promise<void> {
+  async speak(text: string, options?: TtsSpeakOptions): Promise<void> {
+    const signal = options?.signal;
     if (signal?.aborted) {
       this.client.cancel();
       return;
@@ -69,6 +76,17 @@ export function createTtsEngine(
   }
   if (!llm.apiKey.trim()) {
     throw new Error("请填写百炼语音 Key");
+  }
+  if (isInstructTtsModel(voice.ttsModel)) {
+    return new InstructTtsEngine({
+      apiKey: llm.apiKey,
+      httpBaseUrl: llm.baseUrl,
+      model: voice.ttsModel,
+      voice: voice.ttsVoice,
+      onPcm,
+      onDone,
+      onRate
+    });
   }
   const pair = resolveCosyVoicePair(voice.ttsModel, voice.ttsVoice);
   return new DashscopeTtsEngine(

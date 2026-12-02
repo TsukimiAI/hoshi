@@ -17,10 +17,8 @@ export function decideAsrFinal(input: {
   if (!blocked) {
     return "start";
   }
-  if (input.barged) {
-    return "queue";
-  }
-  return "drop";
+  // 忙的时候听到的整句排队，等这一轮结束再说；只靠 barge 标记会丢掉中途插话。
+  return "queue";
 }
 
 /** 只接受当前世代、且在等播放排空时上报的 playback_done。 */

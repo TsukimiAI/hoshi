@@ -24,19 +24,19 @@ describe("decideAsrFinal", () => {
     ).toBe("start");
   });
 
-  it("生成或播放中未打断则丢掉", () => {
+  it("生成或播放中听到的整句排队，等这一轮结束", () => {
     expect(
       decideAsrFinal({ turnBusy: true, ttsPlaying: false, awaitingDrain: false, barged: false })
-    ).toBe("drop");
+    ).toBe("queue");
     expect(
       decideAsrFinal({ turnBusy: false, ttsPlaying: true, awaitingDrain: false, barged: false })
-    ).toBe("drop");
+    ).toBe("queue");
     expect(
       decideAsrFinal({ turnBusy: false, ttsPlaying: false, awaitingDrain: true, barged: false })
-    ).toBe("drop");
+    ).toBe("queue");
   });
 
-  it("已打断则只排队最新一句", () => {
+  it("打断后同样只排队", () => {
     expect(
       decideAsrFinal({ turnBusy: true, ttsPlaying: true, awaitingDrain: false, barged: true })
     ).toBe("queue");

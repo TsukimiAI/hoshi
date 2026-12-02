@@ -1,5 +1,5 @@
 import type { Server as HttpServer } from "node:http";
-import type { VoiceSettings } from "@hoshi/shared";
+import { isEmotion, type VoiceSettings } from "@hoshi/shared";
 import { wsAuthorized } from "../agentAuth";
 import { WebSocket, WebSocketServer } from "ws";
 import type { OpenAiCompatClient } from "../llm/openai";
@@ -93,7 +93,7 @@ function handleTts(
     if (isBinary) {
       return;
     }
-    let msg: { type?: string; text?: string; index?: number; run?: number };
+    let msg: { type?: string; text?: string; index?: number; run?: number; emotion?: unknown };
     try {
       msg = JSON.parse(raw.toString()) as { type?: string; text?: string };
     } catch {
@@ -115,6 +115,7 @@ function handleTts(
       const index = typeof msg.index === "number" ? msg.index : 0;
       const run = typeof msg.run === "number" ? msg.run : 0;
       const text = msg.text;
+      const emotion = typeof msg.emotion === "string" && isEmotion(msg.emotion) ? msg.emotion : null;
       latestRun = Math.max(latestRun, run);
       enqueue(async () => {
         // 上一轮的句子不能再占着引擎，否则新一轮只能排在它后面。
@@ -123,7 +124,7 @@ function handleTts(
         }
         current = { run, index };
         sendJson({ type: "speak_start", run, index });
-        await tts.speak(index, text);
+        await tts.speak(index, text, emotion);
       });
       return;
     }

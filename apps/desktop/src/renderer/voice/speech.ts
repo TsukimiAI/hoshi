@@ -56,6 +56,8 @@ class VoiceSpeech {
   private speakEnabled = false;
   private audioMuted = false;
   private nextIndex = 0;
+  /** 上一轮落库的同伴情绪；PTT 路径拿不到实时状态，用它给 TTS 定语气。 */
+  private companionEmotion: Emotion | null = null;
 
   private url = "";
   private ws: WebSocket | null = null;
@@ -130,10 +132,15 @@ class VoiceSpeech {
     const blocked = !this.shownAny && !this.gateOpen;
     this.queue.push({ text, emotion, index, blocked });
     if (this.speakEnabled) {
+      const ttsEmotion = this.companionEmotion ?? emotion;
       this.openRuns.add(scope.run);
-      this.ttsSend({ type: "speak", run: scope.run, index, text });
+      this.ttsSend({ type: "speak", run: scope.run, index, text, emotion: ttsEmotion });
     }
     this.ensurePump(scope);
+  }
+
+  setCompanionEmotion(emotion: Emotion | null): void {
+    this.companionEmotion = emotion;
   }
 
   /** /v1/voice 推来的 PCM：由客户端按 audio_begin 的采样率逐块送进来。 */
@@ -203,6 +210,20 @@ class VoiceSpeech {
       this.opts.error(message);
     }
     this.maybeSettle();
+  }
+
+  /**
+   * 只有 TTS 出问题：关掉这一轮的合成，文字照常显示。
+   * 不能复用 fail()，那会把 doneReceived 也置真，后面推来的句子全被丢掉。
+   */
+  markTtsFailed(message?: string): void {
+    const scope = this.scope;
+    if (!scope || this.settled) {
+      return;
+    }
+    this.speakEnabled = false;
+    this.openRuns.clear();
+    this.onTtsError(scope.run, message ?? "语音合成失败");
   }
 
   cancel(): void {

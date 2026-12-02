@@ -253,11 +253,11 @@ class HoshiCap extends AudioWorkletProcessor {
     };
   }
   flush() {
-    if (this._n === 0) {
-      return;
+    if (this._n > 0) {
+      this.port.postMessage(this._buf.slice(0, this._n));
+      this._n = 0;
     }
-    this.port.postMessage(this._buf.slice(0, this._n));
-    this._n = 0;
+    this.port.postMessage("hoshi:flushed");
   }
   process(inputs) {
     const ch = inputs[0] && inputs[0][0];
@@ -290,6 +290,18 @@ type MicCapture = {
   sampleRate: number;
 };
 
+/**
+ * 直接要 16k，省掉一层重采样。部分设备/虚拟声卡会忽略 sampleRate，
+ * 所以真实采样率一律以 context.sampleRate 为准，由调用方决定要不要降。
+ */
+function createMicContext(): AudioContext {
+  try {
+    return new AudioContext({ sampleRate: PTT_SAMPLE_RATE });
+  } catch {
+    return new AudioContext();
+  }
+}
+
 /** 回调带上采样率，调用方不会在第一帧还不知道真实采样率时按 48k 处理。 */
 async function openMicCapture(
   onFrame: (input: Float32Array, sampleRate: number) => void
@@ -297,7 +309,7 @@ async function openMicCapture(
   const stream = await navigator.mediaDevices.getUserMedia({
     audio: { echoCancellation: true, noiseSuppression: true, channelCount: 1 }
   });
-  const context = new AudioContext();
+  const context = createMicContext();
   if (context.state === "suspended") {
     await context.resume();
   }
@@ -314,6 +326,9 @@ async function openMicCapture(
     URL.revokeObjectURL(url);
     worklet = new AudioWorkletNode(context, "hoshi-cap");
     worklet.port.onmessage = (event) => {
+      if (typeof event.data === "string") {
+        return;
+      }
       const data = event.data as Float32Array;
       onFrame(new Float32Array(data), rate);
     };
@@ -331,7 +346,10 @@ async function openMicCapture(
   return { stream, context, source, mute, worklet, processor, sampleRate: rate };
 }
 
-async function closeMicCapture(cap: MicCapture | null): Promise<void> {
+async function closeMicCapture(
+  cap: MicCapture | null,
+  onTail?: (tail: Float32Array) => void
+): Promise<void> {
   if (!cap) {
     return;
   }
@@ -340,12 +358,27 @@ async function closeMicCapture(cap: MicCapture | null): Promise<void> {
     cap.processor.disconnect();
   }
   if (cap.worklet) {
+    const port = cap.worklet.port;
     try {
-      cap.worklet.port.postMessage("flush");
+      // 等 worklet 把缓冲里的尾音吐出来：最后一个字的收尾往往就在这 128ms 里。
+      await new Promise<void>((resolve) => {
+        const timer = setTimeout(resolve, 100);
+        port.onmessage = (event) => {
+          if (typeof event.data === "string") {
+            if (event.data === "hoshi:flushed") {
+              clearTimeout(timer);
+              resolve();
+            }
+            return;
+          }
+          onTail?.(new Float32Array(event.data as Float32Array));
+        };
+        port.postMessage("flush");
+      });
     } catch {
       // ignore
     }
-    cap.worklet.port.onmessage = null;
+    port.onmessage = null;
     cap.worklet.disconnect();
   }
   cap.source.disconnect();

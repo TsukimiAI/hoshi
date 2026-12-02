@@ -1,7 +1,9 @@
 import type { VoiceSettings } from "@hoshi/shared";
+import type { TtsSpeakOptions } from "./tts";
+import { gsvRefForEmotion } from "./ttsEmotion";
 
 const GSV_KEEP_RE =
-  /[^\u4e00-\u9fff\u3400-\u4dbf0-9\u3000-\u303f，。！？、；：…—·「」『』（）《》〈〉\s]/g;
+  /[^\u4e00-\u9fff\u3400-\u4dbf0-9.%°\u3000-\u303f，。！？、；：…—·「」『』（）《》〈〉\s]/g;
 const FULLWIDTH_DIGIT_RE = /[\uff10-\uff19]/g;
 
 /**
@@ -191,31 +193,35 @@ export class GptSovitsEngine {
     }
   }
 
-  async speak(text: string, signal?: AbortSignal): Promise<void> {
+  async speak(text: string, options?: TtsSpeakOptions): Promise<void> {
     const trimmed = normalizeGsvText(text);
     if (!trimmed || this.cancelled) {
       return;
     }
-    const ref = this.voice.gsvRefAudioPath.trim();
-    if (!ref) {
+    const signal: AbortSignal | undefined = options?.signal;
+    const ref = gsvRefForEmotion(this.voice, options?.emotion ?? null);
+    const refPath = ref.path.trim();
+    if (!refPath) {
       throw new Error("gsvRefAudioPath required");
     }
     this.abort?.abort();
-    this.abort = new AbortController();
+    // 用局部 controller：cancel() 之后旧请求的看门狗绝不能再 abort 新请求。
+    const controller = new AbortController();
+    this.abort = controller;
     if (signal) {
       if (signal.aborted) {
         return;
       }
-      signal.addEventListener("abort", () => this.abort?.abort(), { once: true });
+      signal.addEventListener("abort", () => controller.abort(), { once: true });
     }
-    const linked = this.abort.signal;
+    const linked = controller.signal;
     const base = assertLocalGsvUrl(this.voice.gsvBaseUrl);
     const url = `${base}/tts`;
     const common = {
       text: trimmed,
       text_lang: "zh",
-      ref_audio_path: ref,
-      prompt_text: this.voice.gsvPromptText,
+      ref_audio_path: refPath,
+      prompt_text: ref.promptText,
       prompt_lang: this.voice.gsvPromptLang || "zh",
       // 调用方本来就按句送进来，服务端再 cut5/bucket 切碎会让每段重复跑前端 + T2S。
       text_split_method: "cut0",
@@ -235,12 +241,15 @@ export class GptSovitsEngine {
         return;
       }
       timedOut = true;
-      this.abort?.abort();
+      controller.abort();
     }, 1000);
     try {
       await this.request(url, common, linked, signal, () => timedOut, touch);
     } finally {
       clearInterval(timer);
+      if (this.abort === controller) {
+        this.abort = null;
+      }
     }
   }
 
@@ -381,6 +390,8 @@ export class GptSovitsEngine {
 
   cancel(): void {
     this.cancelled = true;
+    const controller = this.abort;
     this.abort = null;
+    controller?.abort();
   }
 }

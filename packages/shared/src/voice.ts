@@ -11,6 +11,7 @@ export type VoiceClientMessage =
   | { type: "hello"; sessionId: string }
   | { type: "live_start" }
   | { type: "live_stop" }
+  | { type: "wake_hint"; keyword: string }
   | { type: "barge"; scope: VoiceScope }
   | { type: "playback_done"; scope: VoiceScope; reason: "drained" | "stopped" }
   | { type: "stop" };
@@ -26,7 +27,8 @@ export type VoiceServerMessage =
   | { type: "audio_end"; scope: VoiceScope; index: number }
   | { type: "audio_skip"; scope: VoiceScope; index: number }
   | { type: "turn_done"; scope: VoiceScope; reason: "done" | "barge" | "error" }
-  | { type: "error"; message: string; scope?: VoiceScope };
+  /** fatal=live 表示实时语音没能起来（缺 Key / 建连失败），客户端应该退出实时模式。 */
+  | { type: "error"; message: string; scope?: VoiceScope; fatal?: "live" };
 
 export type VoiceAsrKind = "fun-asr" | "whisper";
 
@@ -35,4 +37,24 @@ export function voiceSameScope(a: VoiceScope | null | undefined, b: VoiceScope |
     return false;
   }
   return a.sessionId === b.sessionId && a.turnId === b.turnId && a.generation === b.generation;
+}
+
+const LEADING_PUNCT =
+  /^[\s，。！？、；：,.!?;:~～…—\-_'"“”‘’（）()【】\[\]《》<>]+/u;
+
+/**
+ * 唤醒进实时后的第一句会带着唤醒词，只剥开头一次；不做同音字模糊替换，
+ * 免得把用户真的在说「星奈」的句子改坏。
+ */
+export function stripWakeKeyword(text: string, keyword: string): string {
+  const body = text.trim();
+  const word = keyword.trim();
+  if (!word || !body.startsWith(word)) {
+    return body;
+  }
+  const rest = body.slice(word.length).replace(LEADING_PUNCT, "").trim();
+  if (!rest) {
+    return "";
+  }
+  return rest.replace(LEADING_PUNCT, "").trim();
 }

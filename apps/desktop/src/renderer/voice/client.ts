@@ -17,6 +17,8 @@ interface VoiceClientHooks {
   live: (active: boolean) => void;
   pttBusy: (busy: boolean) => void;
   finalText: (text: string) => void;
+  /** VAD 判定说完后自动收尾 PTT。 */
+  pttAutoStop?: () => void;
   /** 实时轮开轮前补拍一张截图（服务端取图前会短暂等它落地）。 */
   refreshScreen?: (text: string) => void;
 }
@@ -25,6 +27,17 @@ interface VoiceScopeLite {
   sessionId: string;
   turnId: string;
   generation: number;
+}
+
+function concatChunks(chunks: Float32Array[]): Float32Array {
+  const total = chunks.reduce((sum, chunk) => sum + chunk.length, 0);
+  const out = new Float32Array(total);
+  let offset = 0;
+  for (const chunk of chunks) {
+    out.set(chunk, offset);
+    offset += chunk.length;
+  }
+  return out;
 }
 
 /**
@@ -48,11 +61,22 @@ class VoiceClient {
   private bargeBuffer: BargeBuffer | null = null;
   private holdMic = false;
   private dropTailUntil = 0;
+  private vadBargeGate = hoshiVadGate.createBargeGate();
+  private lastSpeech = false;
+  private vadAvailable = true;
+  private vadSeq = 0;
+  private pttSilence = hoshiVadGate.createPttSilence();
+  private silenceMs = 1200;
+  private pendingWakeKeyword = "";
+  private pendingPreRoll: Float32Array | null = null;
 
   private pttCapture: MicCapture | null = null;
   private pttChunks: Float32Array[] = [];
   private pttRecording = false;
   private pttTranscribing = false;
+  /** 每次 PTT 的令牌：松手早于 getUserMedia 返回时用它作废尚未建立的采集。 */
+  private pttSeq = 0;
+  private pttCapturing = false;
 
   constructor(hooks: VoiceClientHooks) {
     this.hooks = hooks;
@@ -73,6 +97,12 @@ class VoiceClient {
     this.speech.configure(this.wsUrl("/v1/tts"));
   }
 
+  setSilenceMs(ms: number): void {
+    if (Number.isFinite(ms) && ms > 0) {
+      this.silenceMs = ms;
+    }
+  }
+
   unlock(): void {
     this.speech.unlock();
   }
@@ -83,6 +113,10 @@ class VoiceClient {
 
   say(text: string, emotion: Emotion): void {
     this.speech.say(text, emotion);
+  }
+
+  setCompanionEmotion(emotion: Emotion | null): void {
+    this.speech.setCompanionEmotion(emotion);
   }
 
   endTurn(): void {
@@ -132,18 +166,25 @@ class VoiceClient {
     this.closeSocket();
   }
 
-  async startLive(): Promise<void> {
+  async startLive(hint?: { keyword: string; preRoll?: Float32Array[] }): Promise<void> {
     const sessionId = await this.hooks.getSessionId();
     this.live = true;
     this.reconnects = 0;
     this.holdMic = false;
     this.dropTailUntil = 0;
     this.bargeGate = createLiveBargeGate();
+    this.vadBargeGate = hoshiVadGate.createBargeGate();
+    this.lastSpeech = false;
     this.bargeBuffer = null;
+    this.pendingWakeKeyword = hint?.keyword.trim() ?? "";
+    this.pendingPreRoll = hint?.preRoll && hint.preRoll.length > 0 ? concatChunks(hint.preRoll) : null;
     this.hooks.live(true);
     this.hooks.status("实时: 连接中");
     try {
       await this.openSocket(sessionId);
+      if (this.pendingWakeKeyword) {
+        this.send({ type: "wake_hint", keyword: this.pendingWakeKeyword });
+      }
       this.send({ type: "live_start" });
       await this.startMic();
       this.hooks.status("实时: 聆听中");
@@ -165,40 +206,69 @@ class VoiceClient {
     this.dropTailUntil = 0;
     this.bargeBuffer = null;
     this.scope = null;
+    this.pendingWakeKeyword = "";
+    this.pendingPreRoll = null;
+    this.vadSeq += 1;
+    this.lastSpeech = false;
     this.hooks.live(false);
     this.speech.cancel();
     this.closeSocket();
     await this.stopMic();
+    void this.resetVad();
     if (wasLive) {
       this.hooks.status("就绪");
     }
   }
 
   async startPtt(): Promise<void> {
-    if (this.pttRecording || this.pttTranscribing) {
+    if (this.pttRecording || this.pttTranscribing || this.pttCapturing) {
       return;
     }
+    const seq = this.pttSeq + 1;
+    this.pttSeq = seq;
+    this.pttCapturing = true;
     this.pttChunks = [];
-    const capture = await openMicCapture((input) => {
-      this.pttChunks.push(new Float32Array(input));
-    });
+    this.pttSilence = hoshiVadGate.createPttSilence();
+    void this.resetVad();
+    let capture: MicCapture | null = null;
+    try {
+      capture = await openMicCapture((input, rate) => {
+        this.pttChunks.push(new Float32Array(input));
+        this.feedPttVad(input, rate);
+      });
+    } finally {
+      this.pttCapturing = false;
+    }
+    // 松手早于麦克风就绪：这一路采集已经作废，立刻关掉，否则麦克风永远开着。
+    if (seq !== this.pttSeq) {
+      await closeMicCapture(capture);
+      return;
+    }
     this.pttCapture = capture;
     this.pttRecording = true;
+  }
+
+  /** 正在采集或还在等 getUserMedia；收尾不能因为指针状态被跳过。 */
+  pttActive(): boolean {
+    return this.pttRecording || this.pttCapturing;
   }
 
   async finishPtt(): Promise<void> {
     if (this.pttTranscribing) {
       return;
     }
+    // 让尚未完成的 startPtt 作废。
+    this.pttSeq += 1;
     const capture = this.pttCapture;
     const chunks = this.pttChunks;
     this.pttCapture = null;
     this.pttChunks = [];
     this.pttRecording = false;
+    void this.resetVad();
     if (!capture) {
       return;
     }
-    await closeMicCapture(capture);
+    await closeMicCapture(capture, (tail) => chunks.push(tail));
     const total = chunks.reduce((n, chunk) => n + chunk.length, 0);
     const merged = new Float32Array(total);
     let offset = 0;
@@ -354,23 +424,104 @@ class VoiceClient {
     if (resampled.length === 0) {
       return;
     }
+    this.feedVad(resampled);
     if (Date.now() < this.dropTailUntil) {
       return;
     }
     const frameMs = (resampled.length / PTT_SAMPLE_RATE) * 1000;
-    const tick = tickLiveBargeGate(this.bargeGate, pcmRms(resampled), frameMs, this.holdMic);
-    if (tick.barge) {
+    if (!this.holdMic) {
+      // 聆听阶段必须全帧上行：服务端靠静音判句尾。
+      this.bargeBuffer?.clear();
+      this.sendPcm(resampled);
+      return;
+    }
+    const barge = this.vadAvailable
+      ? hoshiVadGate.tickBargeGate(this.vadBargeGate, this.lastSpeech, frameMs, LIVE_BARGE_HOLD_MS).barge
+      : tickLiveBargeGate(this.bargeGate, pcmRms(resampled), frameMs, true).barge;
+    if (barge) {
+      this.vadBargeGate = hoshiVadGate.createBargeGate();
+      this.bargeGate = createLiveBargeGate();
       this.handleBarge(resampled);
       return;
     }
-    if (!tick.send) {
-      this.bargeBuffer?.push(resampled);
+    this.bargeBuffer?.push(resampled);
+  }
+
+  private feedVad(samples: Float32Array): void {
+    const hoshi = (window as Window & { hoshi?: HoshiApi }).hoshi;
+    if (!this.vadAvailable || !hoshi?.vadFeed) {
+      this.vadAvailable = false;
       return;
     }
-    if (this.bargeBuffer) {
-      this.bargeBuffer.clear();
+    const seq = ++this.vadSeq;
+    void hoshi
+      .vadFeed(new Float32Array(samples))
+      .then((result) => {
+        if (seq !== this.vadSeq) {
+          return;
+        }
+        this.lastSpeech = result.speech === true;
+      })
+      .catch(() => {
+        this.vadAvailable = false;
+      });
+  }
+
+  private feedPttVad(input: Float32Array, rate: number): void {
+    const hoshi = (window as Window & { hoshi?: HoshiApi }).hoshi;
+    if (!this.vadAvailable || !hoshi?.vadFeed) {
+      return;
     }
-    this.sendPcm(resampled);
+    if (!this.pttRecording) {
+      return;
+    }
+    const samples = resampleLinear(input, rate, PTT_SAMPLE_RATE);
+    if (samples.length === 0) {
+      return;
+    }
+    const frameMs = (samples.length / PTT_SAMPLE_RATE) * 1000;
+    const seq = ++this.vadSeq;
+    void hoshi
+      .vadFeed(new Float32Array(samples))
+      .then((result) => {
+        if (seq !== this.vadSeq || !this.pttRecording) {
+          return;
+        }
+        const tick = hoshiVadGate.tickPttSilence(
+          this.pttSilence,
+          result.speech === true,
+          frameMs,
+          this.silenceMs
+        );
+        if (tick.autoStop) {
+          this.hooks.pttAutoStop?.();
+        }
+      })
+      .catch(() => {
+        this.vadAvailable = false;
+      });
+  }
+
+  private async resetVad(): Promise<void> {
+    const hoshi = (window as Window & { hoshi?: HoshiApi }).hoshi;
+    this.vadSeq += 1;
+    this.lastSpeech = false;
+    try {
+      await hoshi?.vadReset?.();
+    } catch {
+      this.vadAvailable = false;
+    }
+  }
+
+  private flushPreRoll(): void {
+    const preRoll = this.pendingPreRoll;
+    this.pendingPreRoll = null;
+    if (!preRoll || preRoll.length === 0) {
+      return;
+    }
+    for (let offset = 0; offset < preRoll.length; offset += 3200) {
+      this.sendPcm(preRoll.subarray(offset, Math.min(offset + 3200, preRoll.length)));
+    }
   }
 
   private handleBarge(latest: Float32Array): void {
@@ -418,6 +569,7 @@ class VoiceClient {
       this.hooks.status(
         rec.asr === "whisper" ? "实时: 聆听中（本机）" : "实时: 聆听中（云端流式）"
       );
+      this.flushPreRoll();
       return;
     }
     if (type === "status") {
@@ -463,7 +615,20 @@ class VoiceClient {
       return;
     }
     if (type === "error") {
-      this.hooks.status(`实时: ${String(rec.message ?? "错误")}`);
+      const message = String(rec.message ?? "错误");
+      this.hooks.status(`实时: ${message}`);
+      if (rec.fatal === "live") {
+        // 实时没能启动：退出实时并关麦，别让 busy() 永远为真。
+        this.hooks.state("idle");
+        this.holdMic = false;
+        void this.stopLive();
+        return;
+      }
+      if (rec.scope) {
+        // 只是这一轮的合成/对话出错：保留文字，服务端还会继续推句子。
+        this.speech.markTtsFailed(message);
+        return;
+      }
       this.hooks.state("idle");
       this.holdMic = false;
       this.speech.fail();
@@ -478,6 +643,8 @@ class VoiceClient {
     if (phase === "listening") {
       this.holdMic = false;
       this.dropTailUntil = 0;
+      this.lastSpeech = false;
+      this.vadBargeGate = hoshiVadGate.createBargeGate();
       this.hooks.state("listening");
       return;
     }
