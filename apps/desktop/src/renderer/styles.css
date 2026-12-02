@@ -61,6 +61,30 @@ body {
   cursor: grabbing;
 }
 
+.screen-badge {
+  -webkit-app-region: no-drag;
+  pointer-events: none;
+  position: absolute;
+  top: 8px;
+  left: 8px;
+  z-index: 4;
+  max-width: calc(100% - 16px);
+  padding: 3px 8px;
+  border-radius: 999px;
+  font-size: 11px;
+  line-height: 16px;
+  color: #fff;
+  background: rgba(48, 58, 96, 0.82);
+  box-shadow: 0 2px 8px rgba(20, 26, 46, 0.28);
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+
+.screen-badge[hidden] {
+  display: none;
+}
+
 #fan-menu {
   -webkit-app-region: no-drag;
   pointer-events: auto;
