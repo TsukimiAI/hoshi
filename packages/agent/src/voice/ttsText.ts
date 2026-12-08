@@ -145,14 +145,19 @@ function trimDanglingParens(text: string): string {
   return out;
 }
 
-export function stripParenText(raw: string, mode: ParenSpeech): string {
+/**
+ * 去掉括号内容。trimDangling 只给「可能被句子切开的单句」用：
+ * 整段历史消息里括号是完整的，再按首尾括号截断会误删正文。
+ */
+export function stripParenText(raw: string, mode: ParenSpeech, trimDangling = true): string {
+  const strip = (text: string): string => (trimDangling ? trimDanglingParens(text) : text);
   if (mode === "always") {
-    return trimDanglingParens(raw.replace(PAREN_RE, "$1"));
+    return strip(raw.replace(PAREN_RE, "$1"));
   }
   if (mode === "never") {
-    return raw.replace(PAREN_RE, " ");
+    return strip(raw.replace(PAREN_RE, " "));
   }
-  return trimDanglingParens(
+  return strip(
     raw.replace(PAREN_RE, (_whole: string, inner: string) =>
       shouldSpeakParen(inner) ? inner : " "
     )

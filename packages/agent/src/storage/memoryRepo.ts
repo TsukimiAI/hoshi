@@ -27,6 +27,8 @@ import { nowIso } from "./db";
 
 export const MEMORY_TABLE_MAX = 200;
 
+export const INJECT_COOLDOWN_MS = 24 * 60 * 60 * 1000;
+
 function toIso(value: Date | string): string {
   return value instanceof Date ? value.toISOString() : new Date(value).toISOString();
 }
@@ -124,25 +126,30 @@ export class MemoryRepo {
     return rows.map((row) => mapRow(row));
   }
 
-  async listSuperseded(limit = 50): Promise<MemoryItem[]> {
-    const safeLimit = Math.max(1, Math.min(limit, 50));
-    const rows = this.db
-      .prepare(
-        `SELECT * FROM memories WHERE status = 'superseded' AND ${this.visibilitySql()} ORDER BY updated_at DESC LIMIT ?`
-      )
-      .all(this.currentCharacterId(), safeLimit) as unknown as Record<string, unknown>[];
-    return rows.map((row) => mapRow(row));
-  }
-
-  async listUnacked(limit = 2): Promise<MemoryItem[]> {
+  async listUnacked(limit = 2, cooldownMs = INJECT_COOLDOWN_MS): Promise<MemoryItem[]> {
     const safeLimit = Math.max(1, Math.min(limit, 10));
+    const cutoff = new Date(Date.now() - cooldownMs).toISOString();
     const rows = this.db
       .prepare(
         // 取最旧的待确认：只看最新的话最早那几条永远轮不到。
-        `SELECT * FROM memories WHERE status = 'active' AND acked_at IS NULL AND ${this.visibilitySql()} ORDER BY updated_at ASC LIMIT ?`
+        // 注入后短时间内不再重复注入，避免确认失败时一直霸占 prompt。
+        `SELECT * FROM memories WHERE status = 'active' AND acked_at IS NULL AND (last_injected_at IS NULL OR last_injected_at < ?) AND ${this.visibilitySql()} ORDER BY updated_at ASC LIMIT ?`
       )
-      .all(this.currentCharacterId(), safeLimit) as unknown as Record<string, unknown>[];
-    return rows.map((row) => mapRow(row));
+      .all(cutoff, this.currentCharacterId(), safeLimit) as unknown as Record<string, unknown>[];
+    const items = rows.map((row) => mapRow(row));
+    this.markInjected(items.map((item) => item.id));
+    return items;
+  }
+
+  markInjected(ids: string[]): void {
+    if (ids.length === 0) {
+      return;
+    }
+    this.db
+      .prepare(
+        `UPDATE memories SET last_injected_at = ? WHERE id IN (${placeholders(ids.length)}) AND status = 'active' AND ${this.visibilitySql()}`
+      )
+      .run(nowIso(), ...ids, this.currentCharacterId());
   }
 
   async markAcked(ids: string[]): Promise<void> {
@@ -444,19 +451,13 @@ export class MemoryRepo {
     return item;
   }
 
-  async restore(id: string): Promise<MemoryItem | null> {
-    const row = this.db
-      .prepare(
-        `UPDATE memories SET status = 'active', superseded_by = NULL, acked_at = ?, updated_at = ? WHERE id = ? AND status = 'superseded' AND ${this.visibilitySql()} RETURNING *`
-      )
-      .get(nowIso(), nowIso(), id, this.currentCharacterId()) as
-      | Record<string, unknown>
-      | undefined;
-    const item = row ? mapRow(row) : null;
-    if (item) {
-      await this.syncVector(item.id, item.text);
-    }
-    return item;
+  /** 真删：连向量一起清掉，不留恢复入口。 */
+  async delete(id: string): Promise<boolean> {
+    this.dropVector(id);
+    const result = this.db
+      .prepare(`DELETE FROM memories WHERE id = ? AND ${this.visibilitySql()}`)
+      .run(id, this.currentCharacterId());
+    return result.changes > 0;
   }
 
   async supersede(id: string, supersededBy: string | null = null): Promise<boolean> {

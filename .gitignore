@@ -28,3 +28,9 @@ otherAgent/
 packages/agent/eval-runs/
 
 .local/
+
+# 个人材料与本地人设附加稿，不入库
+docs/*.docx
+docs/*.doc
+docs/*.pdf
+personas/**/*unrestricted*

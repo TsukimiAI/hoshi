@@ -8,7 +8,7 @@ import { getAvatarScale, spriteRect } from "./petWindow";
 export const TOAST_W = 268;
 export const TOAST_H = 128;
 
-type ToastItem = { title: string; body: string; eventId: string };
+type ToastItem = { title: string; body: string; eventId: string; ttlMs?: number };
 
 let toastWin: BrowserWindow | null = null;
 let queued: ToastItem[] = [];
@@ -17,6 +17,7 @@ let ipcReady = false;
 let follow: (() => void) | null = null;
 let followWin: BrowserWindow | null = null;
 let pending: ToastItem | null = null;
+let ttlTimer: NodeJS.Timeout | null = null;
 let pageReady = false;
 let getPluginsDir: () => string = () => "";
 let getEnabled: () => string[] = () => [];
@@ -108,11 +109,30 @@ function pushPayload(): void {
   toastWin.setAlwaysOnTop(true, "floating");
   toastWin.showInactive();
   toastWin.moveTop();
+  armTtl();
+}
+
+function armTtl(): void {
+  if (ttlTimer) {
+    clearTimeout(ttlTimer);
+    ttlTimer = null;
+  }
+  const ttl = pending?.ttlMs ?? 0;
+  if (ttl <= 0) return;
+  ttlTimer = setTimeout(() => {
+    ttlTimer = null;
+    hideToast();
+  }, ttl);
+  ttlTimer.unref?.();
 }
 
 function hideToast(): void {
   visible = false;
   pending = null;
+  if (ttlTimer) {
+    clearTimeout(ttlTimer);
+    ttlTimer = null;
+  }
   if (toastWin && !toastWin.isDestroyed()) {
     toastWin.hide();
   }
@@ -205,6 +225,25 @@ export function showRemindToast(item: ToastItem): void {
   void present(item);
 }
 
+/**
+ * 非日程的临时气泡（微信新消息等），到点自动消失。
+ * 正在显示日程提醒时排队，避免把会错过的那条顶掉。
+ */
+export function showNoticeToast(item: { title: string; body: string; ttlMs?: number }): void {
+  const notice: ToastItem = { title: item.title, body: item.body, eventId: "", ttlMs: item.ttlMs };
+  if (visible && pending?.eventId) {
+    queued = [...queued.filter((row) => row.body !== notice.body), notice].slice(-4);
+    return;
+  }
+  if (visible && toastWin && !toastWin.isDestroyed()) {
+    pending = notice;
+    pushPayload();
+    return;
+  }
+  visible = true;
+  void present(notice);
+}
+
 export function refreshRemindToast(item: ToastItem): void {
   if (!visible || !pending || pending.eventId !== item.eventId) return;
   pending = item;
@@ -215,6 +254,10 @@ export function closeRemindToast(): void {
   queued = [];
   visible = false;
   pending = null;
+  if (ttlTimer) {
+    clearTimeout(ttlTimer);
+    ttlTimer = null;
+  }
   unhookFollow();
   if (toastWin && !toastWin.isDestroyed()) {
     toastWin.destroy();

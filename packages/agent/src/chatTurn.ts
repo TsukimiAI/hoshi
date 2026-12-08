@@ -143,9 +143,6 @@ export async function* runSessionChat(input: {
 
   if (extractPending) {
     const extractStarted = Date.now();
-    yield { event: "progress", data: { phase: "tool_start", name: "记忆" } };
-    activitySteps.push({ kind: "tool", name: "记忆" });
-    let extractOk = true;
     const runExtract = async (): Promise<void> => {
       try {
         const ops = await extractLongTermOps({
@@ -200,7 +197,6 @@ export async function* runSessionChat(input: {
           ms: Date.now() - extractStarted
         });
       } catch {
-        extractOk = false;
         logMemoryTurn({
           phase: "extract",
           sessionId,
@@ -216,19 +212,6 @@ export async function* runSessionChat(input: {
       () => undefined,
       () => undefined
     );
-    await queued;
-    const elapsedMs = Date.now() - extractStarted;
-    const pending = [...activitySteps]
-      .reverse()
-      .find((step) => step.kind === "tool" && step.name === "记忆" && step.elapsedMs == null);
-    if (pending) {
-      pending.elapsedMs = elapsedMs;
-      if (!extractOk) pending.ok = false;
-    }
-    yield {
-      event: "progress",
-      data: { phase: "tool_done", name: "记忆", elapsedMs, ok: extractOk }
-    };
   }
 
   if (await finishIfAborted()) {

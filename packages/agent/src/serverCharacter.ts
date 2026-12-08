@@ -26,12 +26,16 @@ export async function handleCharacter(
     writeJson(res, 400, { error: "persona_too_long", message: "人设太长了，先精简一些" });
     return true;
   }
-  const result = await ctx.llm.completeChat(buildPersonaPolishMessages(text), [], {
-    timeoutMs: 60000,
-    enableSearch: false,
-    temperature: 0.6,
-    purpose: "chat"
-  });
+  const result = await ctx.llm.completeChat(
+    buildPersonaPolishMessages(text, ctx.getSettings().presentation.showParenText !== false),
+    [],
+    {
+      timeoutMs: 60000,
+      enableSearch: false,
+      temperature: 0.6,
+      purpose: "chat"
+    }
+  );
   const polished = cleanPersonaPolish(result.content ?? "");
   if (!polished) {
     writeJson(res, 502, { error: "persona_polish_failed", message: "润色没有返回内容" });

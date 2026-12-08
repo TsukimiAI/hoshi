@@ -40,6 +40,8 @@ export interface AgentRouteCtx {
   getActiveCharacter: () => ActiveCharacterInfo;
   petSlot: PetScreenSlot;
   plugins: PluginRegistry;
+  /** 增强后的 PATH，供 wechat-cli 之类的外部命令使用。 */
+  wechatPathEnv: string;
   getSettings: () => HoshiSettings;
   getChatSettings: () => ChatSettings;
   getVoiceSettings: () => VoiceSettings;

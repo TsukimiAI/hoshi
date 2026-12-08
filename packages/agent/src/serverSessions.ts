@@ -2,6 +2,7 @@ import type { IncomingMessage, ServerResponse } from "node:http";
 import type { SessionKind, SessionListResponse, SessionMessagesResponse, UsageSummaryResponse } from "@hoshi/shared";
 import type { AgentRouteCtx } from "./serverHttp";
 import { readBody, writeJson } from "./serverHttp";
+import { stripParenText } from "./voice/ttsText";
 
 export async function handleSessions(
   ctx: AgentRouteCtx,
@@ -13,8 +14,11 @@ export async function handleSessions(
   if (method === "GET" && url.pathname === "/v1/sessions") {
     const kind: SessionKind = url.searchParams.get("kind") === "desk" ? "desk" : "chat";
     const scope = url.searchParams.get("scope") === "all" ? "all" : "character";
-    const sessions = await ctx.repo.listSessions(30, kind, {
-      characterId: scope === "all" ? null : ctx.getActiveCharacter().id
+    const limit = Number.parseInt(url.searchParams.get("limit") ?? "", 10) || 30;
+    const offset = Math.max(0, Number.parseInt(url.searchParams.get("offset") ?? "", 10) || 0);
+    const sessions = await ctx.repo.listSessions(limit, kind, {
+      characterId: scope === "all" ? null : ctx.getActiveCharacter().id,
+      offset
     });
     const data: SessionListResponse = { sessions };
     writeJson(res, 200, data);
@@ -92,10 +96,20 @@ export async function handleSessions(
       writeJson(res, 404, { error: "session_not_found" });
       return true;
     }
-    const messages = await ctx.repo.listMessages(sessionId, 200);
+    const messages = await ctx.repo.listAllMessages(sessionId);
+    // 历史回放要和实时气泡一致：关掉「显示括号描写」时，桌宠会话的旧消息也按同一规则去掉括号内容。
+    const showParenText = ctx.getSettings().presentation.showParenText !== false;
+    const visibleMessages =
+      !showParenText && session.kind === "chat"
+        ? messages.map((message) =>
+            message.role === "assistant"
+              ? { ...message, content: stripParenText(message.content, "auto", false) }
+              : message
+          )
+        : messages;
     const data: SessionMessagesResponse = {
       session,
-      messages,
+      messages: visibleMessages,
       readonly: session.characterId !== ctx.getActiveCharacter().id
     };
     writeJson(res, 200, data);

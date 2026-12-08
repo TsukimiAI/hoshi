@@ -245,7 +245,12 @@ interface HoshiApi {
   glance: (sessionId: string, onEvent: (event: AgentEvent) => void) => Promise<void>;
   abortGlance: () => void;
   petScreenLimits: () => Promise<{ intervalMs: number; cooldownMs: number }>;
-  listSessions: (kind?: "chat" | "desk", scope?: "character" | "all") => Promise<SessionItem[]>;
+  listSessions: (
+    kind?: "chat" | "desk",
+    scope?: "character" | "all",
+    offset?: number,
+    limit?: number
+  ) => Promise<SessionItem[]>;
   createSession: (title?: string, kind?: "chat" | "desk") => Promise<SessionItem>;
   deleteSession: (sessionId: string) => Promise<void>;
   listSessionMessages: (sessionId: string) => Promise<SessionMessagesResponse>;
@@ -486,9 +491,52 @@ function enqueueTypingBubble(replies: HTMLDivElement): HTMLDivElement {
   return bubble;
 }
 
+/** 按（）把气泡文本切段：括号段画淡一点，读起来是动作而不是旁白。 */
+function splitParenSegments(text: string): Array<{ text: string; paren: boolean }> {
+  const segments: Array<{ text: string; paren: boolean }> = [];
+  const re = /[（(][^（）()]*[）)]/g;
+  let last = 0;
+  let match: RegExpExecArray | null;
+  while ((match = re.exec(text)) !== null) {
+    if (match.index > last) {
+      segments.push({ text: text.slice(last, match.index), paren: false });
+    }
+    segments.push({ text: match[0], paren: true });
+    last = match.index + match[0].length;
+  }
+  if (last < text.length) {
+    segments.push({ text: text.slice(last), paren: false });
+  }
+  return segments;
+}
+
+(globalThis as unknown as { splitParenSegments: typeof splitParenSegments }).splitParenSegments =
+  splitParenSegments;
+
+/** 分段写入气泡；只动子节点，不改 bubble 自己的 className。 */
+function setBubbleText(bubble: HTMLDivElement, text: string): void {
+  bubble.textContent = "";
+  for (const segment of splitParenSegments(text)) {
+    const span = document.createElement("span");
+    if (segment.paren) {
+      span.className = "reply-paren";
+    }
+    span.textContent = segment.text;
+    bubble.appendChild(span);
+  }
+}
+
 function appendStaticBubble(replies: HTMLDivElement, text: string): void {
   const bubble = enqueueTypingBubble(replies);
-  bubble.textContent = text;
+  setBubbleText(bubble, text);
+}
+
+/** 历史回放：只追加气泡，不参与实时气泡的条数裁剪与淡出。 */
+function appendHistoryBubble(replies: HTMLDivElement, text: string, role: "user" | "assistant"): void {
+  const bubble = document.createElement("div");
+  bubble.className = `reply-bubble reply-history${role === "user" ? " reply-user" : ""}`;
+  setBubbleText(bubble, role === "assistant" ? stripVisibleEmotionMarks(text) : text);
+  replies.appendChild(bubble);
 }
 
 function formatCitationSources(citations: CitationItem[]): string {

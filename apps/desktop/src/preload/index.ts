@@ -18,6 +18,8 @@ import type {
   KnowledgeSearchHit,
   KnowledgeSearchTraceResponse,
   MemoryItem,
+  WechatDiagnostic,
+  WechatTodoMeta,
   MemoryListResponse,
   PresentationSettings,
   SessionItem,
@@ -246,6 +248,53 @@ const hoshiApi = {
   },
   async testGsv(baseUrl: string) {
     return (await ipcRenderer.invoke("hoshi:test-gsv", baseUrl)) as { ok: true };
+  },
+  async wechatProbe(cliPath: string) {
+    return (await ipcRenderer.invoke("hoshi:wechat-probe", cliPath)) as { ok: boolean; log: string };
+  },
+  async wechatSyncStatus() {
+    return (await ipcRenderer.invoke("hoshi:wechat-sync-status")) as WechatTodoMeta;
+  },
+  async wechatChatList(limit = 60) {
+    return (await ipcRenderer.invoke("hoshi:wechat-chat-list", limit)) as {
+      chat: string;
+      username: string;
+      isGroup: boolean;
+      unread: number;
+    }[];
+  },
+  async wechatInstall() {
+    return (await ipcRenderer.invoke("hoshi:wechat-install")) as { ok: boolean; log: string };
+  },
+  async wechatInit(payload: { cliPath: string; dbDir: string }) {
+    return (await ipcRenderer.invoke("hoshi:wechat-init", payload)) as { ok: boolean; log: string };
+  },
+  async wechatInitAdmin(payload: { cliPath: string; dbDir: string }) {
+    return (await ipcRenderer.invoke("hoshi:wechat-init-admin", payload)) as { ok: boolean; log: string };
+  },
+  async detectWechatDbDirs() {
+    return (await ipcRenderer.invoke("hoshi:wechat-detect-dbdir")) as string[];
+  },
+  async pickWechatDbDir() {
+    return (await ipcRenderer.invoke("hoshi:wechat-pick-dbdir")) as string;
+  },
+  async openWechatWorkdir(workdir: string) {
+    return (await ipcRenderer.invoke("hoshi:open-wechat-workdir", workdir)) as { ok: boolean };
+  },
+  async wechatDiagnose(payload: { cliPath: string; dbDir: string; deep?: boolean }) {
+    return (await ipcRenderer.invoke("hoshi:wechat-diagnose", payload)) as WechatDiagnostic;
+  },
+  async wechatFixOwner() {
+    return (await ipcRenderer.invoke("hoshi:wechat-fix-owner")) as { ok: boolean; log: string };
+  },
+  async saveWechatDbDir(dbDir: string) {
+    return (await ipcRenderer.invoke("hoshi:wechat-save-dbdir", dbDir)) as { ok: boolean };
+  },
+  async openWechatApp() {
+    return (await ipcRenderer.invoke("hoshi:wechat-open-app")) as { ok: boolean };
+  },
+  async copyText(text: string) {
+    return (await ipcRenderer.invoke("hoshi:clipboard-write", text)) as { ok: boolean };
   },
   async testCharacterVoice(id: string) {
     return (await ipcRenderer.invoke("hoshi:test-character-voice", id)) as { ok: true };
@@ -911,10 +960,15 @@ const hoshiApi = {
   abortChat() {
     activeController?.abort();
   },
-  async listSessions(kind: SessionKind = "chat", scope: "character" | "all" = "character") {
+  async listSessions(
+    kind: SessionKind = "chat",
+    scope: "character" | "all" = "character",
+    offset = 0,
+    limit = 30
+  ) {
     const config = await hoshiApi.getConfig();
     const response = await fetch(
-      `${config.agentBaseUrl}/v1/sessions?kind=${encodeURIComponent(kind)}&scope=${scope}`,
+      `${config.agentBaseUrl}/v1/sessions?kind=${encodeURIComponent(kind)}&scope=${scope}&offset=${offset}&limit=${limit}`,
       {
         headers: agentHeaders(config)
       }
@@ -1083,26 +1137,6 @@ const hoshiApi = {
       throw new Error(`update memory failed: ${response.status}`);
     }
     return (await response.json()) as MemoryItem;
-  },
-  async listArchivedMemories() {
-    const config = await hoshiApi.getConfig();
-    const response = await fetch(`${config.agentBaseUrl}/v1/memories?status=superseded`, {
-      headers: agentHeaders(config)
-    });
-    if (!response.ok) {
-      throw new Error(`list archived memories failed: ${response.status}`);
-    }
-    return (await response.json()) as MemoryListResponse;
-  },
-  async restoreMemory(id: string) {
-    const config = await hoshiApi.getConfig();
-    const response = await fetch(`${config.agentBaseUrl}/v1/memories/${id}/restore`, {
-      method: "POST",
-      headers: agentHeaders(config)
-    });
-    if (!response.ok) {
-      throw new Error(`restore memory failed: ${response.status}`);
-    }
   },
   async transcribe(audioWavBase64: string, sessionId?: string) {
     if (transcribeController) {

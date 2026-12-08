@@ -223,12 +223,14 @@ function settings(memoryAutoWrite: boolean) {
 }
 
 describe("runSessionChat memory", () => {
-  it("先写入名字再注入同一轮", async () => {
+  it("抽取不挡住开口，本轮注入看不到刚写入的名字", async () => {
     const order: string[] = [];
     const stored: Array<{ id: string; text: string }> = [];
     let injected: Array<string | { text: string }> = [];
+    let extractCalls = 0;
     const runtime = {
       async *chat(_body: unknown, extra: { longTermMemories?: Array<string | { text: string }> }) {
+        order.push("runtime");
         injected = extra.longTermMemories ?? [];
         yield { event: "sentence" as const, data: { text: "好的韩老师。", emotion: "normal" as const, index: 0 } };
         yield { event: "done" as const, data: { ok: true as const } };
@@ -243,7 +245,7 @@ describe("runSessionChat memory", () => {
         markAcked: async () => undefined,
         retrieveForInject: async () => {
           order.push("retrieve");
-          return stored;
+          return [...stored];
         },
         neighborsForExtract: async () => [],
         similarForTexts: async () => new Map(),
@@ -256,10 +258,13 @@ describe("runSessionChat memory", () => {
       } as never,
       runtime: runtime as never,
       llm: {
-        completeChat: async () => ({
-          content:
-            '{"ops":[{"action":"upsert","kind":"identity","topic":"name","text":"老师希望被叫做韩"}]}'
-        })
+        completeChat: async () => {
+          extractCalls += 1;
+          return {
+            content:
+              '{"ops":[{"action":"upsert","kind":"identity","topic":"name","text":"老师希望被叫做韩"}]}'
+          };
+        }
       } as never,
       chatSettings: settings(true),
       sessionId: "s",
@@ -268,20 +273,15 @@ describe("runSessionChat memory", () => {
     })) {
       events.push(event);
     }
-    expect(order).toEqual(["insert", "retrieve"]);
-    expect(
-      injected
-        .map((item) => (typeof item === "string" ? item : item.text))
-        .join("")
-    ).toContain("韩");
-    const phases = events
-      .filter((item) => item.event === "progress")
-      .map((item) => `${item.data?.phase}:${item.data?.name}`);
-    expect(phases[0]).toBe("tool_start:记忆");
-    expect(phases[1]).toBe("tool_done:记忆");
-    expect(events.findIndex((item) => item.event === "progress")).toBeLessThan(
-      events.findIndex((item) => item.event === "sentence")
-    );
+    expect(order[0]).toBe("retrieve");
+    expect(order.indexOf("runtime")).toBeLessThan(order.indexOf("insert") === -1 ? order.length : order.indexOf("insert"));
+    expect(injected).toEqual([]);
+    expect(events.some((item) => item.event === "progress" && item.data?.name === "记忆")).toBe(false);
+    expect(events.some((item) => item.event === "sentence")).toBe(true);
+    await vi.waitFor(() => {
+      expect(extractCalls).toBe(1);
+      expect(order).toContain("insert");
+    });
   });
 
   it("好的韩老师只确认名字", async () => {

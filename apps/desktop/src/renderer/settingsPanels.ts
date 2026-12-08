@@ -52,8 +52,8 @@ function usagePurposeLabel(purpose: string): string {
   if (purpose === "vision") {
     return "识图";
   }
-  if (purpose === "expression") {
-    return "人设";
+  if (purpose === "sync") {
+    return "待办同步";
   }
   return purpose;
 }
@@ -62,7 +62,7 @@ function renderUsagePurpose(
   el: HTMLElement,
   byPurpose: UsageSummary["byPurpose"] | undefined
 ): void {
-  const order = ["chat", "tool", "compact", "extract", "asr", "vision", "expression"];
+  const order = ["chat", "tool", "compact", "extract", "asr", "vision", "sync"];
   if (!byPurpose) {
     el.innerHTML = "";
     return;
@@ -103,9 +103,9 @@ function renderMemoryTitle(text: string, userTitle: string): string {
   return text.replace(/(^|[\s，。！？、；：,.!?;:（）()「」『』“”"'…—\-])(老师)/g, (_match, lead: string) => `${lead}${title}`);
 }
 
-function renderMemories(memories: MemoryItem[], archived: MemoryItem[], userTitle = "老师"): void {
+function renderMemories(memories: MemoryItem[], userTitle = "老师"): void {
   const list = document.getElementById("memory-list") as HTMLDivElement;
-  if (memories.length === 0 && archived.length === 0) {
+  if (memories.length === 0) {
     list.innerHTML = `<p class="memory-empty">暂无长期记忆</p>`;
     return;
   }
@@ -147,22 +147,7 @@ function renderMemories(memories: MemoryItem[], archived: MemoryItem[], userTitl
       return `<h2 class="memory-group">${escapeHtml(memoryKindLabel(kind))}</h2>${cards}`;
     })
     .join("");
-  const archivedHtml =
-    archived.length === 0
-      ? ""
-      : `<h2 class="memory-group">已删除</h2>${archived
-          .map(
-            (item) => `<article class="memory-card" data-memory-id="${escapeHtml(item.id)}">
-        <div class="memory-card-body">
-          <p>${escapeHtml(item.text)}</p>
-        </div>
-        <div class="memory-card-actions">
-          <button type="button" data-memory-restore="${escapeHtml(item.id)}">恢复</button>
-        </div>
-      </article>`
-          )
-          .join("")}`;
-  list.innerHTML = `${activeHtml}${archivedHtml}`;
+  list.innerHTML = activeHtml;
 }
 
 function renderPlugins(plugins: PluginMarketItem[]): void {

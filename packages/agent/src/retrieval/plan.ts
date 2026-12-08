@@ -5,6 +5,16 @@ const LIVE_FACT =
 
 const ASK_SEARCH = /联网|搜一下|查一下|搜索|google|百度/i;
 
+const PET_WEB_KINDS = new Set(["live", "person", "concept", "compare", "work"]);
+
+/** 桌宠普通句子不挂网页工具，避免被带进非流式规划。点名要搜或本来就要查的种类仍挂。 */
+export function petKeepsWebTools(message: string): boolean {
+  if (ASK_SEARCH.test(message)) {
+    return true;
+  }
+  return PET_WEB_KINDS.has(classifyDeskTurn(message).kind);
+}
+
 const CHITCHAT = /^(你好|嗨|哈喽|在吗|早啊|晚安|想你|抱抱|吃饭了吗)([！!。.~～ ]*)$/;
 
 const PERSON_CORE =

@@ -39,7 +39,6 @@ import { CanvasRepo } from "./storage/canvasRepo";
 import { CanvasToolHost } from "./canvas/tool";
 import { WebToolHost, createVisionSearch, resolveDeepseekSearchKey } from "./web/tool";
 import { VisionService } from "./vision/service";
-import { ExpressionService } from "./expression";
 import { DashScopeRerank } from "./knowledge/rerank";
 import { rewriteQuery } from "./knowledge/queryRewrite";
 import type { AgentRouteCtx } from "./serverHttp";
@@ -49,6 +48,8 @@ import { handleCharacter } from "./serverCharacter";
 import { handleCanvas } from "./serverCanvas";
 import { handleKb } from "./serverKb";
 import { handlePet } from "./serverPet";
+import { handleWechat } from "./serverWechat";
+import { WechatToolHost } from "./wechat/host";
 import { handleChat } from "./serverChat";
 
 export { resolveChatDeskMode };
@@ -189,23 +190,19 @@ export function createAgentServer(config: AgentServerConfig) {
       model: lastSettings.chat.searchModel
     })
   );
-  const pluginHost = new CompositePluginHost([plugins, mcp, knowledgeHost, webHost, canvasHost]);
+  const wechatHost = new WechatToolHost(() => lastSettings, config.pathEnv);
+  const pluginHost = new CompositePluginHost([plugins, mcp, knowledgeHost, webHost, canvasHost, wechatHost]);
   const vision = new VisionService({
     llm,
     getSettings: () => lastSettings,
     search: createVisionSearch(webHost)
-  });
-  const expression = new ExpressionService({
-    llm,
-    getSettings: () => lastSettings,
-    getPersona: () => personaState
   });
   const runtime = new AgentRuntime({
     persona: personaState,
     llm,
     plugins: pluginHost,
     vision,
-    expression
+    getTemperature: () => lastSettings.model.temperature
   });
   let chatSettings: ChatSettings = { ...DEFAULT_HOSHI_SETTINGS.chat };
   /** 主进程按当前角色合并后的声线；null 表示尚未下发，用全局设置。 */
@@ -276,16 +273,8 @@ export function createAgentServer(config: AgentServerConfig) {
     plugins.reload(settings);
     void mcp.reload();
     runtime.setReferenceSites(settings.chat.referenceSites);
+    runtime.setShowParenText(settings.presentation.showParenText !== false);
     applyVoiceProfile(getVoiceSettings());
-    // 人设输出层是可选链路：这里留一行，配置没生效时不用猜是开关还是模型名的问题。
-    console.error(
-      JSON.stringify({
-        src: "hoshi.expression",
-        phase: "settings",
-        enabled: settings.expression.enabled,
-        model: settings.expression.model.trim() || null
-      })
-    );
   };
 
   const routeCtx: AgentRouteCtx = {
@@ -303,6 +292,7 @@ export function createAgentServer(config: AgentServerConfig) {
     getActiveCharacter: () => activeCharacter,
     petSlot,
     plugins,
+    wechatPathEnv: config.pathEnv,
     getSettings: () => lastSettings,
     getChatSettings: () => chatSettings,
     getVoiceSettings,
@@ -342,22 +332,8 @@ export function createAgentServer(config: AgentServerConfig) {
     }
 
     if (method === "GET" && url.pathname === "/v1/memories") {
-      const status = url.searchParams.get("status");
-      const memories =
-        status === "superseded" ? await memoryRepo.listSuperseded() : await memoryRepo.listActive();
-      const data: MemoryListResponse = { memories };
+      const data: MemoryListResponse = { memories: await memoryRepo.listActive() };
       writeJson(res, 200, data);
-      return;
-    }
-
-    const memoryRestore = url.pathname.match(/^\/v1\/memories\/([0-9a-fA-F-]+)\/restore$/);
-    if (method === "POST" && memoryRestore) {
-      const restored = await memoryRepo.restore(memoryRestore[1]);
-      if (!restored) {
-        writeJson(res, 404, { error: "memory_not_found" });
-        return;
-      }
-      writeJson(res, 200, restored);
       return;
     }
 
@@ -365,7 +341,7 @@ export function createAgentServer(config: AgentServerConfig) {
     if (memoryMatch && (method === "DELETE" || method === "PATCH")) {
       const id = memoryMatch[1];
       if (method === "DELETE") {
-        const deleted = await memoryRepo.supersede(id);
+        const deleted = await memoryRepo.delete(id);
         if (!deleted) {
           writeJson(res, 404, { error: "memory_not_found" });
           return;
@@ -404,6 +380,9 @@ export function createAgentServer(config: AgentServerConfig) {
       return;
     }
     if (await handlePet(routeCtx, req, res, method, url)) {
+      return;
+    }
+    if (await handleWechat(routeCtx, req, res, method, url)) {
       return;
     }
     await handleChat(routeCtx, req, res, method, url);

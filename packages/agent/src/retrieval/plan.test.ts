@@ -1,6 +1,15 @@
 import { describe, expect, it } from "vitest";
 import { canvasLayoutRole } from "@hoshi/shared";
-import { buildDeskCanvasGuide, buildIntegratePrompt, classifyDeskTurn, composeTurnHint, extractDeskTopic, extractPortraitName, extractPortraitNames, imageTurnRetrieval, knowledgeHitLooksEmpty, knowledgeRoute, knowledgeSearchQuery, looksLikeCompareQuery, looksLikeKnowledgeIntent, looksLikePersonQuery, looksLikeUsableWebBrief, looksLikeWorkQuery, parseDeskCanvasChoice, parseDeskCritic, portraitLookupQuery, shouldAttachIllustration } from "./plan";
+import { buildDeskCanvasGuide, buildIntegratePrompt, classifyDeskTurn, composeTurnHint, extractDeskTopic, extractPortraitName, extractPortraitNames, imageTurnRetrieval, knowledgeHitLooksEmpty, knowledgeRoute, knowledgeSearchQuery, looksLikeCompareQuery, looksLikeKnowledgeIntent, looksLikePersonQuery, looksLikeUsableWebBrief, looksLikeWorkQuery, parseDeskCanvasChoice, parseDeskCritic, petKeepsWebTools, portraitLookupQuery, shouldAttachIllustration } from "./plan";
+
+describe("petKeepsWebTools", () => {
+  it("普通句子不挂，点名要搜和天气仍挂", () => {
+    expect(petKeepsWebTools("在干嘛")).toBe(false);
+    expect(petKeepsWebTools("然后呢")).toBe(false);
+    expect(petKeepsWebTools("查一下食堂")).toBe(true);
+    expect(petKeepsWebTools("今天天气怎么样")).toBe(true);
+  });
+});
 
 describe("desk turn", () => {
   it("天气和比赛是时效题，不进知识库", () => {

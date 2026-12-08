@@ -2,6 +2,8 @@ import { CN_EMOTION_WORDS } from "./emotion";
 
 const TOOL_CALL_BLOCK_RE = /<tool_call\b[\s\S]*?<\/tool_call\s*>/gi;
 const TOOL_CALL_OPEN_RE = /<tool_call\b/i;
+const THINK_BLOCK_RE = /<think\b[^>]*>[\s\S]*?<\/think\s*>/gi;
+const THINK_OPEN_RE = /<think\b/i;
 const CN_MARK = [...CN_EMOTION_WORDS].sort((left, right) => right.length - left.length).join("|");
 /** 英文标记与已知中文情绪词才算标记；「～哥哥」这种正文里的称呼不能当标记吞掉。 */
 const EMOTION_MARK = String.raw`(?:⟦\s*[\w-]+\s*⟧|[～~]\s*(?:[A-Za-z][\w-]*|${CN_MARK})\s*[～~]?)`;
@@ -14,7 +16,7 @@ const SENTENCE_RE = new RegExp(
 );
 
 export function stripToolCallBlocks(text: string): string {
-  return text.replace(TOOL_CALL_BLOCK_RE, "");
+  return text.replace(TOOL_CALL_BLOCK_RE, "").replace(THINK_BLOCK_RE, "");
 }
 
 export function hasSpeechContent(text: string): boolean {
@@ -36,12 +38,50 @@ function joinSoftBreaks(text: string): string {
 }
 
 function openToolCallIndex(text: string): number {
-  const match = text.match(TOOL_CALL_OPEN_RE);
-  return match && match.index !== undefined ? match.index : -1;
+  const tool = text.match(TOOL_CALL_OPEN_RE);
+  const think = text.match(THINK_OPEN_RE);
+  const toolAt = tool && tool.index !== undefined ? tool.index : -1;
+  const thinkAt = think && think.index !== undefined ? think.index : -1;
+  if (toolAt < 0) {
+    return thinkAt;
+  }
+  if (thinkAt < 0) {
+    return toolAt;
+  }
+  return Math.min(toolAt, thinkAt);
+}
+
+/**
+ * 把括号内的字符全部换掉，长度不变，用于断句扫描。
+ * 不能在原始文本上按括号切分：流式 chunk 可能把括号切在两个 chunk 里。
+ */
+function maskParenSpans(text: string): string {
+  let depth = 0;
+  let out = "";
+  for (let index = 0; index < text.length; index += 1) {
+    const char = text[index];
+    if (char === "（" || char === "(") {
+      depth += 1;
+      out += char;
+      continue;
+    }
+    if (char === "）" || char === ")") {
+      if (depth > 0) {
+        depth -= 1;
+      }
+      out += char;
+      continue;
+    }
+    out += depth > 0 ? "木" : char;
+  }
+  return out;
 }
 
 export class SentenceSplitter {
   private buffer = "";
+
+  /** parenAware：括号内的句号不当句界，用于气泡显示括号描写的场景。 */
+  constructor(private readonly parenAware = false) {}
 
   push(chunk: string): string[] {
     this.buffer += chunk;
@@ -57,15 +97,18 @@ export class SentenceSplitter {
       if (!this.buffer) {
         break;
       }
-      const match = this.buffer.match(SENTENCE_RE);
+      const scan = this.parenAware ? maskParenSpans(this.buffer) : this.buffer;
+      const match = scan.match(SENTENCE_RE);
       if (!match) {
         break;
       }
-      const rest = this.buffer.slice(match[1].length);
-      if (!rest && !new RegExp(String.raw`(?:${EMOTION_MARK})\s*$`).test(match[1])) {
+      const length = match[1].length;
+      const raw = this.buffer.slice(0, length);
+      const rest = this.buffer.slice(length);
+      if (!rest && !new RegExp(String.raw`(?:${EMOTION_MARK})\s*$`).test(raw)) {
         break;
       }
-      const sentence = joinSoftBreaks(match[1]).trim();
+      const sentence = joinSoftBreaks(raw).trim();
       this.buffer = rest;
       if (sentence && hasSpeechContent(sentence)) {
         out.push(sentence);

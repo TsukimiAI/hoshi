@@ -395,7 +395,10 @@ export class OpenAiCompatClient {
   async *streamChat(
     messages: LlmMessage[],
     signal?: AbortSignal,
-    options?: Pick<LlmCallOptions, "purpose" | "sessionId" | "enableSearch" | "model" | "apiKey" | "baseUrl">
+    options?: Pick<
+      LlmCallOptions,
+      "purpose" | "sessionId" | "enableSearch" | "model" | "apiKey" | "baseUrl" | "temperature"
+    >
   ): AsyncGenerator<StreamChatPart> {
     const { apiKey, baseUrl } = this.resolveRequest(options);
     const response = await fetchLlm(`${baseUrl}/chat/completions`, {
@@ -407,7 +410,8 @@ export class OpenAiCompatClient {
       body: JSON.stringify(
         buildChatCompletionBody(options?.model?.trim() || this.config.model, messages, {
           stream: true,
-          enableSearch: options?.enableSearch
+          enableSearch: options?.enableSearch,
+          temperature: options?.temperature
         })
       ),
       signal

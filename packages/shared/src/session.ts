@@ -56,7 +56,7 @@ export type UsagePurpose =
   | "asr"
   | "embed"
   | "vision"
-  | "expression";
+  | "sync";
 
 export const USAGE_PURPOSES: UsagePurpose[] = [
   "chat",
@@ -66,7 +66,7 @@ export const USAGE_PURPOSES: UsagePurpose[] = [
   "asr",
   "embed",
   "vision",
-  "expression"
+  "sync"
 ];
 
 export interface UsageTotals {

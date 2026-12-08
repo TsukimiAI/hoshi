@@ -12,7 +12,7 @@ import {
   upsertMcpServer,
   type McpServerConfig
 } from "@hoshi/agent";
-import { PET_SCREEN, petScreenIntervalMs, petScreenUnchanged, mergeVoice, resolveHoshiSettings, type CharacterProfile } from "@hoshi/shared";
+import { PET_SCREEN, petScreenIntervalMs, petScreenUnchanged, mergeVoice, resolveHoshiSettings, type CharacterProfile, type HoshiSettings } from "@hoshi/shared";
 import { CharacterStore } from "./characters";
 import { downloadWhisperModel, resolveWhisperVoice } from "./whisperAssets";
 import { WakeService } from "./wake/service";
@@ -32,6 +32,7 @@ import {
   closePluginWindows,
   closePluginRuntime,
   configurePluginHost,
+  configureWechatAppApi,
   listPluginFanActions,
   notifyAppsChanged,
   notifyPluginKv,
@@ -49,9 +50,16 @@ import {
 } from "./pluginCaps";
 import { configureIsolatedExecute, isolatedPluginRun } from "./pluginExecuteHost";
 import { augmentedPath } from "./envPath";
-import { configureRemindToast, relayoutRemindToast, setRemindToastContentProtection } from "./remindToast";
+import { configureRemindToast, relayoutRemindToast, setRemindToastContentProtection, showNoticeToast } from "./remindToast";
 import { capturePetScreen, isPetScreenExcluded, reviveTransparentPetWindow, setPetScreenExcluded } from "./screenCapture";
 import { onScheduleEventsChanged, startScheduleReminders, stopScheduleReminders } from "./scheduleRemind";
+import {
+  configureWechatTodoSync,
+  restartWechatTodoSync,
+  startWechatTodoSync,
+  stopWechatTodoSync,
+  syncWechatTodosNow
+} from "./wechatTodoSync";
 import {
   createSandboxPlugin,
   uninstallPlugin,
@@ -185,7 +193,7 @@ async function bootstrap() {
   const {
     server,
     persona,
-    applySettings,
+    applySettings: applyAgentSettings,
     setPersona,
     setVoice,
     setActiveCharacter,
@@ -221,6 +229,10 @@ async function bootstrap() {
     isolatedRun: isolatedPluginRun
   });
   await mcpReady;
+  const applySettings = (next: HoshiSettings): void => {
+    applyAgentSettings(next);
+    restartWechatTodoSync();
+  };
   setPluginRun((pluginId, args) => executeByPluginId(pluginId, args));
   setCapShortcutFire((pluginId, args) => {
     void executeByPluginId(pluginId, args);
@@ -327,6 +339,19 @@ async function bootstrap() {
     throw new Error("failed to bind agent server");
   }
   const agentBaseUrl = `http://127.0.0.1:${address.port}`;
+
+  configureWechatTodoSync({
+    storageDir: pluginStorageDir,
+    getSettings: () => settings,
+    getAgentBaseUrl: () => agentBaseUrl,
+    getAuthToken: () => authToken,
+    notifyNotice: (item) => showNoticeToast(item)
+  });
+  configureWechatAppApi({
+    baseUrl: agentBaseUrl,
+    token: authToken,
+    sync: (force) => syncWechatTodosNow(force)
+  });
 
   const openSettingsWindow = async (): Promise<void> => {
     if (settingsWindow && !settingsWindow.isDestroyed()) {
@@ -519,9 +544,11 @@ async function bootstrap() {
   startScheduleReminders({
     storageDir: pluginStorageDir
   });
+  startWechatTodoSync();
   mainWindow.on("closed", () => {
     mainWindow = null;
     stopScheduleReminders();
+    stopWechatTodoSync();
     void wake.stop();
     void vad.close();
     if (settingsWindow && !settingsWindow.isDestroyed()) {

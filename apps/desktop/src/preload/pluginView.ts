@@ -20,14 +20,17 @@ type HoshiPluginApi = {
   layout: () => Promise<{ nodes: { id: string; type: string; x: number; y: number; w: number; h: number; src?: string; text?: string }[] }>;
   theme: () => Promise<ThemeTokens | null>;
   listPluginApps: () => Promise<{
-    apps: { pluginId: string; title: string; template: "panel" | "launcher" | "music" | "schedule"; icon: "music" | "panel" | "launcher" | "schedule" }[];
+    apps: { pluginId: string; title: string; template: "panel" | "launcher" | "music" | "schedule" | "todo"; icon: "music" | "panel" | "launcher" | "schedule" | "todo" }[];
     size: { width: number; height: number };
   }>;
   activate: (pluginId: string) => Promise<{
     pluginId: string;
-    template: "panel" | "launcher" | "music" | "schedule";
+    template: "panel" | "launcher" | "music" | "schedule" | "todo";
     size: { width: number; height: number };
   }>;
+  wechat: {
+    request: (path: string, init?: { method?: "GET" | "POST"; body?: unknown }) => Promise<unknown>;
+  };
   probeTracks: (paths: string[]) => Promise<
     { path: string; title: string; artist: string; album: string; picture: string | null }[]
   >;
@@ -83,15 +86,19 @@ contextBridge.exposeInMainWorld("acquireHoshiApi", (): HoshiPluginApi => {
         ipcRenderer.invoke("hoshi:plugin-theme") as Promise<ThemeTokens | null>,
       listPluginApps: () =>
         ipcRenderer.invoke("hoshi:list-plugin-apps") as Promise<{
-          apps: { pluginId: string; title: string; template: "panel" | "launcher" | "music" | "schedule"; icon: "music" | "panel" | "launcher" | "schedule" }[];
+          apps: { pluginId: string; title: string; template: "panel" | "launcher" | "music" | "schedule" | "todo"; icon: "music" | "panel" | "launcher" | "schedule" | "todo" }[];
           size: { width: number; height: number };
         }>,
       activate: (pluginId: string) =>
         ipcRenderer.invoke("hoshi:plugin-activate", pluginId) as Promise<{
           pluginId: string;
-          template: "panel" | "launcher" | "music" | "schedule";
+          template: "panel" | "launcher" | "music" | "schedule" | "todo";
           size: { width: number; height: number };
         }>,
+      wechat: {
+        request: (path: string, init?: { method?: "GET" | "POST"; body?: unknown }) =>
+          ipcRenderer.invoke("hoshi:wechat-app-request", path, init ?? {}) as Promise<unknown>
+      },
       probeTracks: (paths: string[]) =>
         ipcRenderer.invoke("hoshi:music-probe", paths) as Promise<
           { path: string; title: string; artist: string; album: string; picture: string | null }[]

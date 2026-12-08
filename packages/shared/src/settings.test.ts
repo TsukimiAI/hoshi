@@ -157,31 +157,10 @@ describe("resolveHoshiSettings", () => {
     expect(resolveHoshiSettings({ vision: {} }).vision.baseUrl).toBe("");
   });
 
-  it("识图开关默认开，人设输出层默认关且字段为空", () => {
+  it("识图开关默认开", () => {
     expect(resolveHoshiSettings(null).vision.enabled).toBe(true);
     expect(resolveHoshiSettings({ vision: { enabled: false } }).vision.enabled).toBe(false);
     expect(resolveHoshiSettings({ vision: { model: "qwen3-vl-plus" } }).vision.enabled).toBe(true);
-    expect(resolveHoshiSettings(null).expression).toEqual({
-      enabled: false,
-      baseUrl: "",
-      apiKey: "",
-      model: ""
-    });
-    expect(
-      resolveHoshiSettings({
-        expression: {
-          enabled: true,
-          baseUrl: " https://api.example.com/v1 ",
-          apiKey: " sk-rp ",
-          model: " my-rp-model "
-        }
-      }).expression
-    ).toEqual({
-      enabled: true,
-      baseUrl: "https://api.example.com/v1",
-      apiKey: "sk-rp",
-      model: "my-rp-model"
-    });
   });
 
   it("壁纸只保留开关", () => {
