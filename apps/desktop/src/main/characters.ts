@@ -260,11 +260,26 @@ export class CharacterStore {
     }
   }
 
+  /** 内置星奈的提示词以 persona.json 为准；快照只是角色文件的结构占位。 */
+  private syncBuiltinPrompt(): void {
+    const builtin = this.read(BUILTIN_CHARACTER_ID);
+    if (!builtin || !builtin.builtin) {
+      return;
+    }
+    const prompt = this.builtinPersona().systemPrompt;
+    if (builtin.prompt === prompt) {
+      return;
+    }
+    builtin.prompt = prompt;
+    this.save(builtin);
+  }
+
   /** 旧设置迁移 + 内置星奈。只在 active.json 不存在时跑一次。 */
   ensureInitial(settings: AppearanceSettings, voice: CharacterVoice): void {
     ensureDir(this.charactersDir);
     ensureDir(this.spritePacksDir);
     this.dropLegacyInheritedVoice();
+    this.syncBuiltinPrompt();
     if (existsSync(this.activePath)) {
       const active = this.readActive();
       if (active && this.read(active.activeId)) {

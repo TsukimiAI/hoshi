@@ -153,6 +153,84 @@ describe("AgentRuntime", () => {
     });
   });
 
+  it("普通句子不挂微信和网页，问微信不挂 digest", async () => {
+    const tools = ["wechat_sessions", "wechat_digest", "wechat_history", "web_search", "web_fetch"].map(
+      (name) => ({
+        type: "function" as const,
+        function: { name, description: name, parameters: { type: "object", properties: {} } }
+      })
+    );
+    const plugins = { tools: () => tools, execute: async () => "" };
+    const plain = new FakeLlm(["好。"]);
+    const plainRuntime = new AgentRuntime({
+      persona: createPersona(),
+      llm: plain as never,
+      plugins
+    });
+    for await (const _event of plainRuntime.chat({ message: "在干嘛", history: [] })) {
+      void _event;
+    }
+    expect(plain.completeChatCalls).toBe(0);
+
+    const asked = new FakeLlm(["看过了。"], { content: "看过了。", toolCalls: [] });
+    const askedRuntime = new AgentRuntime({
+      persona: createPersona(),
+      llm: asked as never,
+      plugins
+    });
+    for await (const _event of askedRuntime.chat({ message: "微信有未读吗", history: [] })) {
+      void _event;
+    }
+    const names = asked.lastCompleteTools.map((tool) => tool.function?.name);
+    expect(names).toContain("wechat_sessions");
+    expect(names).toContain("wechat_history");
+    expect(names).not.toContain("wechat_digest");
+    expect(names).not.toContain("web_search");
+
+    const search = new FakeLlm(["好。"], { content: "好。", toolCalls: [] });
+    const searchRuntime = new AgentRuntime({
+      persona: createPersona(),
+      llm: search as never,
+      plugins
+    });
+    for await (const _event of searchRuntime.chat({ message: "查一下食堂", history: [] })) {
+      void _event;
+    }
+    expect(search.lastCompleteTools.map((tool) => tool.function?.name)).toContain("web_search");
+
+    const weather = new FakeLlm(["好。"], { content: "好。", toolCalls: [] });
+    const weatherRuntime = new AgentRuntime({
+      persona: createPersona(),
+      llm: weather as never,
+      plugins
+    });
+    for await (const _event of weatherRuntime.chat({ message: "今天天气怎么样", history: [] })) {
+      void _event;
+    }
+    expect(weather.lastCompleteTools.map((tool) => tool.function?.name)).toContain("web_search");
+
+    const seen = new FakeLlm(["好。"], { content: "好。", toolCalls: [] });
+    const seenRuntime = new AgentRuntime({
+      persona: createPersona(),
+      llm: seen as never,
+      plugins,
+      vision: {
+        available: () => true,
+        describe: async () => ({ note: "图", confidence: 1, keepImage: false, verified: false, hasIdentity: false }),
+        look: async () => ({ ok: true, text: "" })
+      }
+    });
+    for await (const _event of seenRuntime.chat({
+      message: "在干嘛",
+      history: [],
+      images: [{ mime: "image/png", data: "abc" }]
+    })) {
+      void _event;
+    }
+    expect(seen.lastCompleteTools.map((tool) => tool.function?.name)).toContain("look_at_image");
+    expect(seen.completeChatCalls).toBeGreaterThan(0);
+  });
+
   it("有 tool 时执行一轮再流式回复", async () => {
     const executed: string[] = [];
     const llm = new FakeLlm(["查到了。"], {
@@ -2202,51 +2280,5 @@ describe("AgentRuntime", () => {
     ]);
     expect(llm.completeChatCalls).toBe(0);
     expect(llm.lastStreamMessages).toBeNull();
-  });
-
-  it("工作台不使用人设输出层", async () => {
-    const rewrites: string[] = [];
-    const runtime = new AgentRuntime({
-      persona: createPersona(),
-      llm: new FakeLlm(["已经写好了。"]) as never,
-      expression: {
-        available: () => true,
-        rewrite: async (text: string) => {
-          rewrites.push(text);
-          return text;
-        }
-      }
-    });
-    for await (const _event of runtime.chat({
-      message: "记一下这句话",
-      history: [],
-      workspace: "desk"
-    })) {
-      // drain
-    }
-    expect(rewrites).toEqual([]);
-  });
-
-  it("桌宠开启人设输出层时用改写结果出句", async () => {
-    const rewrites: string[] = [];
-    const runtime = new AgentRuntime({
-      persona: createPersona(),
-      llm: new FakeLlm(["今天有点冷。"]) as never,
-      expression: {
-        available: () => true,
-        rewrite: async (text: string) => {
-          rewrites.push(text);
-          return text.replace("有点", "有些");
-        }
-      }
-    });
-    const sentences: string[] = [];
-    for await (const event of runtime.chat({ message: "冷吗", history: [] })) {
-      if (event.event === "sentence") {
-        sentences.push((event.data as { text: string }).text);
-      }
-    }
-    expect(rewrites).toEqual(["今天有点冷。"]);
-    expect(sentences).toEqual(["今天有些冷。"]);
   });
 });

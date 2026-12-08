@@ -2,7 +2,7 @@ import { mkdirSync } from "node:fs";
 import { dirname } from "node:path";
 import { DatabaseSync } from "node:sqlite";
 
-export const DB_SCHEMA_VERSION = 11;
+export const DB_SCHEMA_VERSION = 12;
 
 let lastIsoMs = 0;
 
@@ -203,6 +203,10 @@ CREATE INDEX IF NOT EXISTS idx_sessions_character ON sessions(character_id, kind
 CREATE INDEX IF NOT EXISTS idx_memories_scope ON memories(scope, character_id, status);
 `;
 
+const SCHEMA_V12 = `
+ALTER TABLE memories ADD COLUMN last_injected_at TEXT;
+`;
+
 const MIGRATIONS: Array<string | ((db: DatabaseSync) => void)> = [
   SCHEMA_V1,
   SCHEMA_V2,
@@ -214,7 +218,8 @@ const MIGRATIONS: Array<string | ((db: DatabaseSync) => void)> = [
   SCHEMA_V8,
   SCHEMA_V9,
   SCHEMA_V10,
-  SCHEMA_V11
+  SCHEMA_V11,
+  SCHEMA_V12
 ];
 
 export function openDatabase(dbPath: string, opts?: { allowExtension?: boolean }): DatabaseSync {

@@ -61,6 +61,7 @@ export const APPS_HOME_MAX_H = 360;
 export const APPS_PANEL_H = 360;
 export const APPS_LAUNCHER_H = 420;
 export const APPS_SCHEDULE_H = 520;
+export const APPS_TODO_H = 560;
 export const APPS_MINI_H = 56;
 
 export function appsMiniSize(): { width: number; height: number } {
@@ -76,8 +77,14 @@ export function appsHomeSize(count: number): { width: number; height: number } {
   return clampPanelSize(APPS_BOX_W, Math.min(APPS_HOME_MAX_H, height));
 }
 
-export function appsTemplateSize(template: "panel" | "launcher" | "music" | "schedule"): { width: number; height: number } {
+export function appsTemplateSize(template: "panel" | "launcher" | "music" | "schedule" | "todo"): { width: number; height: number } {
   const height =
-    template === "launcher" ? APPS_LAUNCHER_H : template === "schedule" ? APPS_SCHEDULE_H : APPS_PANEL_H;
+    template === "launcher"
+      ? APPS_LAUNCHER_H
+      : template === "schedule"
+        ? APPS_SCHEDULE_H
+        : template === "todo"
+          ? APPS_TODO_H
+          : APPS_PANEL_H;
   return clampPanelSize(APPS_BOX_W, height);
 }

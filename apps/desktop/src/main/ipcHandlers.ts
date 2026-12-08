@@ -1,7 +1,14 @@
-import { BrowserWindow, dialog, ipcMain, screen, shell, type WebContents } from "electron";
+import { BrowserWindow, clipboard, dialog, ipcMain, screen, shell, type WebContents } from "electron";
 import { copyFileSync, existsSync, mkdirSync, readFileSync, writeFileSync } from "node:fs";
 import { extname, join, resolve } from "node:path";
 import {
+  detectWechatDbDirs,
+  diagnoseWechat,
+  fixWechatKeyOwner,
+  initWechatCli,
+  initWechatCliElevated,
+  installWechatCli,
+  probeWechatCli,
   parseMcpServer,
   probeMcpServer,
   removeMcpServer,
@@ -41,6 +48,7 @@ import {
 } from "./wakeModels";
 import type { WakeService } from "./wake/service";
 import type { VadService } from "./vad/vad";
+import { readWechatTodoMeta } from "./wechatTodoSync";
 import { saveHoshiSettings } from "./settingsStore";
 import {
   clampPetFrame,
@@ -88,6 +96,9 @@ import {
   resolveActiveTheme,
   type SandboxPluginKind
 } from "./workbenchSandbox";
+
+const NOTICE_NOISE_USERNAMES = new Set(["brandsessionholder", "brandservicesessionholder", "newsapp", "filehelper"]);
+const NOTICE_NOISE_CHATS = new Set(["公众号", "订阅号", "服务通知", "微信团队", "文件传输助手"]);
 
 function parseSandboxKind(value: unknown): SandboxPluginKind {
   return value === "mcp" || value === "panel" || value === "launcher" || value === "theme" ? value : "theme";
@@ -586,6 +597,120 @@ export function registerMainIpc(deps: IpcDeps): void {
     deps.applyCharacter(deps.getActiveCharacter());
     deps.pushSettings();
     return deps.getSettings();
+  });
+
+  ipcMain.handle("hoshi:wechat-probe", async (_event, cliPath: unknown) =>
+    probeWechatCli(String(cliPath ?? ""), augmentedPath())
+  );
+
+  ipcMain.handle("hoshi:wechat-sync-status", () => readWechatTodoMeta());
+
+  ipcMain.handle("hoshi:wechat-chat-list", async (_event, rawLimit?: unknown) => {
+    const limit = Math.min(Math.max(Number(rawLimit) || 60, 20), 500);
+    try {
+      const res = await fetch(`${deps.agentBaseUrl}/v1/wechat/sessions?limit=${limit}`, {
+        headers: { Authorization: `Bearer ${deps.authToken}` },
+        signal: AbortSignal.timeout(20_000)
+      });
+      const payload = (await res.json()) as { ok?: boolean; data?: unknown };
+      if (!payload.ok || !Array.isArray(payload.data)) {
+        return [];
+      }
+      return payload.data.flatMap((item) => {
+        if (!item || typeof item !== "object") {
+          return [];
+        }
+        const row = item as Record<string, unknown>;
+        const chat = typeof row.chat === "string" ? row.chat : "";
+        if (!chat) {
+          return [];
+        }
+        const username = typeof row.username === "string" ? row.username : chat;
+        // 公众号、服务通知之类没法当“提醒对象”，不列出来。
+        if (
+          NOTICE_NOISE_USERNAMES.has(username) ||
+          username.startsWith("gh_") ||
+          username.endsWith("@qy_g") ||
+          NOTICE_NOISE_CHATS.has(chat.trim())
+        ) {
+          return [];
+        }
+        return [
+          {
+            chat,
+            username,
+            isGroup: row.is_group === true,
+            unread: Number(row.unread) || 0
+          }
+        ];
+      });
+    } catch {
+      return [];
+    }
+  });
+
+  ipcMain.handle("hoshi:wechat-install", async () => installWechatCli(augmentedPath()));
+
+  ipcMain.handle("hoshi:wechat-init", async (_event, payload: unknown) => {
+    const rec = payload && typeof payload === "object" ? (payload as Record<string, unknown>) : {};
+    return initWechatCli(String(rec.cliPath ?? ""), String(rec.dbDir ?? ""), augmentedPath());
+  });
+
+  ipcMain.handle("hoshi:wechat-init-admin", async (_event, payload: unknown) => {
+    const rec = payload && typeof payload === "object" ? (payload as Record<string, unknown>) : {};
+    return initWechatCliElevated(String(rec.cliPath ?? ""), String(rec.dbDir ?? ""), augmentedPath());
+  });
+
+  ipcMain.handle("hoshi:wechat-detect-dbdir", () => detectWechatDbDirs());
+
+  ipcMain.handle("hoshi:wechat-diagnose", async (_event, payload: unknown) => {
+    const rec = payload && typeof payload === "object" ? (payload as Record<string, unknown>) : {};
+    return diagnoseWechat(
+      String(rec.cliPath ?? ""),
+      String(rec.dbDir ?? ""),
+      augmentedPath(),
+      rec.deep === true
+    );
+  });
+
+  ipcMain.handle("hoshi:wechat-fix-owner", () => fixWechatKeyOwner());
+
+  ipcMain.handle("hoshi:wechat-save-dbdir", (_event, dbDir: unknown) => {
+    const value = String(dbDir ?? "").trim();
+    deps.setSettings({ ...deps.getSettings(), wechat: { ...deps.getSettings().wechat, dbDir: value } });
+    saveHoshiSettings(deps.userDataDir, deps.getSettings());
+    return { ok: true as const };
+  });
+
+  ipcMain.handle("hoshi:wechat-open-app", async () => {
+    if (process.platform === "darwin") {
+      await shell.openPath("/Applications/WeChat.app");
+      return { ok: true as const };
+    }
+    return { ok: false as const };
+  });
+
+  ipcMain.handle("hoshi:clipboard-write", (_event, text: unknown) => {
+    clipboard.writeText(String(text ?? ""));
+    return { ok: true as const };
+  });
+
+  ipcMain.handle("hoshi:wechat-pick-dbdir", async () => {
+    const parent = deps.getSettingsWindow();
+    const picked = parent
+      ? await dialog.showOpenDialog(parent, { properties: ["openDirectory"] })
+      : await dialog.showOpenDialog({ properties: ["openDirectory"] });
+    return picked.canceled ? "" : (picked.filePaths[0] ?? "");
+  });
+
+  ipcMain.handle("hoshi:open-wechat-workdir", async (_event, workdir: unknown) => {
+    const dir = String(workdir ?? "").trim();
+    if (dir) {
+      mkdirSync(dir, { recursive: true });
+      await shell.openPath(dir);
+      return { ok: true as const };
+    }
+    return { ok: false as const };
   });
 
   ipcMain.handle("hoshi:test-gsv", async (_event, baseUrl: unknown) => {

@@ -1,7 +1,14 @@
 type FormSettings = {
-  model: { apiKey: string; baseUrl: string; model: string };
+  model: { apiKey: string; baseUrl: string; model: string; temperature: number | null };
+  modelProfiles: Array<{
+    id: string;
+    apiKey: string;
+    baseUrl: string;
+    model: string;
+    temperature: number | null;
+  }>;
+  activeModelProfile: string;
   vision: { enabled: boolean; baseUrl: string; apiKey: string; model: string };
-  expression: { enabled: boolean; baseUrl: string; apiKey: string; model: string };
   chat: {
     contextBudget: number;
     compactTriggerToken: number;
@@ -20,6 +27,7 @@ type FormSettings = {
     fadeDelayMs: number;
     panelIdleCloseMs: number;
     soundVolume: number;
+    showParenText: boolean;
   };
   plugins: {
     enabled: string[];
@@ -67,6 +75,16 @@ type FormSettings = {
   screen: {
     enabled: boolean;
   };
+  wechat: {
+    enabled: boolean;
+    cliPath: string;
+    dbDir: string;
+    workdir: string;
+    autoSync: boolean;
+    syncIntervalMinutes: number;
+    notifyNewMessages: boolean;
+    notifyChats: string[];
+  };
   appearance: {
     wallpaper: boolean;
     avatar: "sprite" | "live2d";
@@ -94,6 +112,30 @@ type PluginMarketItem = {
     placeholder?: string;
   }>;
   config: Record<string, string>;
+};
+
+type WechatCheck = {
+  id: string;
+  label: string;
+  status: "ok" | "warn" | "fail" | "skip";
+  detail: string;
+  action?: string;
+};
+
+type WechatDiagnostic = {
+  ready: boolean;
+  checks: WechatCheck[];
+  cliPath: string;
+  dbDir: string;
+  detectedDbDirs: string[];
+  terminalCommand?: string;
+  platform: string;
+};
+
+type WechatTodoMeta = {
+  lastSyncAt: number;
+  lastError: string;
+  count: number;
 };
 
 type MemoryItem = {
@@ -228,11 +270,29 @@ interface SettingsApi {
   openPluginsDir: () => Promise<void>;
   listMemories: () => Promise<{ memories: MemoryItem[] }>;
   getUsage: () => Promise<UsageSummary>;
-  listArchivedMemories: () => Promise<{ memories: MemoryItem[] }>;
   deleteMemory: (id: string) => Promise<void>;
-  restoreMemory: (id: string) => Promise<void>;
   updateMemory: (id: string, text: string) => Promise<MemoryItem>;
   testGsv: (baseUrl: string) => Promise<{ ok: true }>;
+  wechatProbe?: (cliPath: string) => Promise<{ ok: boolean; log: string }>;
+  wechatSyncStatus?: () => Promise<WechatTodoMeta>;
+  wechatChatList?: (limit?: number) => Promise<
+    { chat: string; username: string; isGroup: boolean; unread: number }[]
+  >;
+  wechatInstall?: () => Promise<{ ok: boolean; log: string }>;
+  wechatInit?: (payload: { cliPath: string; dbDir: string }) => Promise<{ ok: boolean; log: string }>;
+  wechatInitAdmin?: (payload: { cliPath: string; dbDir: string }) => Promise<{ ok: boolean; log: string }>;
+  detectWechatDbDirs?: () => Promise<string[]>;
+  pickWechatDbDir?: () => Promise<string>;
+  openWechatWorkdir?: (workdir: string) => Promise<{ ok: boolean }>;
+  wechatDiagnose?: (payload: {
+    cliPath: string;
+    dbDir: string;
+    deep?: boolean;
+  }) => Promise<WechatDiagnostic>;
+  wechatFixOwner?: () => Promise<{ ok: boolean; log: string }>;
+  saveWechatDbDir?: (dbDir: string) => Promise<{ ok: boolean }>;
+  openWechatApp?: () => Promise<{ ok: boolean }>;
+  copyText?: (text: string) => Promise<{ ok: boolean }>;
   whisperModelStatus: () => Promise<{
     ready: boolean;
     partialBytes: number;
@@ -278,6 +338,15 @@ function num(id: string): number {
   return Number.isFinite(value) && value > 0 ? Math.floor(value) : 1;
 }
 
+function numOrNull(id: string): number | null {
+  const raw = (document.getElementById(id) as HTMLInputElement).value.trim();
+  if (!raw) {
+    return null;
+  }
+  const value = Number(raw);
+  return Number.isFinite(value) ? value : null;
+}
+
 function text(id: string): string {
   return (document.getElementById(id) as HTMLInputElement | HTMLTextAreaElement).value;
 }
@@ -303,13 +372,92 @@ function fixTtsPair(model: string, voice: string): { model: string; voice: strin
   return { model: nextModel, voice: nextVoice };
 }
 
-function setText(id: string, value: string | number): void {
-  (document.getElementById(id) as HTMLInputElement | HTMLTextAreaElement).value = String(value);
+function setText(id: string, value: string | number | null): void {
+  (document.getElementById(id) as HTMLInputElement | HTMLTextAreaElement).value =
+    value === null ? "" : String(value);
 }
 
 function checkbox(id: string, fallback: boolean): boolean {
   const el = document.getElementById(id) as HTMLInputElement | null;
   return el ? el.checked : fallback;
+}
+
+const MODEL_SLOTS = [1, 2, 3] as const;
+
+function updateModelSlotTitle(index: number): void {
+  const title = document.getElementById(`model-slot-title-${index}`);
+  if (!title) {
+    return;
+  }
+  const name = (document.getElementById(`modelModel${index}`) as HTMLInputElement | null)?.value.trim();
+  title.textContent = name ? `配置 ${index} · ${name}` : `配置 ${index}`;
+}
+
+function fillModelSlots(settings: FormSettings): void {
+  const profiles = settings.modelProfiles?.length
+    ? settings.modelProfiles
+    : [{ ...settings.model, id: "1" }];
+  const active = settings.activeModelProfile || "1";
+  for (const index of MODEL_SLOTS) {
+    const profile = profiles[index - 1] ?? {
+      id: String(index),
+      apiKey: "",
+      baseUrl: "",
+      model: "",
+      temperature: null
+    };
+    setText(`modelApiKey${index}`, profile.apiKey);
+    setText(`modelBaseUrl${index}`, profile.baseUrl);
+    setText(`modelModel${index}`, profile.model);
+    setText(`modelTemperature${index}`, profile.temperature ?? "");
+    const enabled = document.getElementById(`modelSlotEnabled${index}`) as HTMLInputElement | null;
+    const checked = profile.id === active;
+    if (enabled) {
+      enabled.checked = checked;
+    }
+    const slot = document.getElementById(`model-slot-${index}`) as HTMLDetailsElement | null;
+    if (slot) {
+      slot.open = checked;
+    }
+    updateModelSlotTitle(index);
+  }
+}
+
+function readModelSlots(): { profiles: FormSettings["modelProfiles"]; active: string } {
+  const profiles = MODEL_SLOTS.map((index) => ({
+    id: String(index),
+    apiKey: text(`modelApiKey${index}`).trim(),
+    baseUrl: text(`modelBaseUrl${index}`).trim(),
+    model: text(`modelModel${index}`).trim(),
+    temperature: numOrNull(`modelTemperature${index}`)
+  }));
+  const active = MODEL_SLOTS.find((index) => checkbox(`modelSlotEnabled${index}`, false));
+  return { profiles, active: active ? String(active) : profiles[0].id };
+}
+
+function bindModelSlots(): void {
+  for (const index of MODEL_SLOTS) {
+    const label = document.querySelector(`#model-slot-${index} .model-slot-enable`);
+    label?.addEventListener("click", (event) => event.stopPropagation());
+    const enabled = document.getElementById(`modelSlotEnabled${index}`) as HTMLInputElement | null;
+    enabled?.addEventListener("change", () => {
+      if (!enabled.checked) {
+        return;
+      }
+      for (const other of MODEL_SLOTS) {
+        if (other === index) {
+          continue;
+        }
+        const input = document.getElementById(`modelSlotEnabled${other}`) as HTMLInputElement | null;
+        if (input) {
+          input.checked = false;
+        }
+      }
+    });
+    document
+      .getElementById(`modelModel${index}`)
+      ?.addEventListener("input", () => updateModelSlotTitle(index));
+  }
 }
 
 function readPluginSettings(fallback: FormSettings["plugins"]): FormSettings["plugins"] {
@@ -426,22 +574,13 @@ async function bootstrapSettings() {
   };
   const fill = (settings: FormSettings): void => {
     lastSettings = settings;
-    setText("apiKey", settings.model.apiKey);
-    setText("baseUrl", settings.model.baseUrl);
-    setText("model", settings.model.model);
+    fillModelSlots(settings);
     setText("visionBaseUrl", settings.vision.baseUrl);
     setText("visionApiKey", settings.vision.apiKey);
     setText("visionModel", settings.vision.model);
     const visionEnabled = document.getElementById("visionEnabled") as HTMLInputElement | null;
     if (visionEnabled) {
       visionEnabled.checked = settings.vision.enabled === true;
-    }
-    setText("expressionBaseUrl", settings.expression.baseUrl);
-    setText("expressionApiKey", settings.expression.apiKey);
-    setText("expressionModel", settings.expression.model);
-    const expressionEnabled = document.getElementById("expressionEnabled") as HTMLInputElement | null;
-    if (expressionEnabled) {
-      expressionEnabled.checked = settings.expression.enabled === true;
     }
     setText("contextBudget", settings.chat.contextBudget);
     setText("compactTriggerToken", settings.chat.compactTriggerToken);
@@ -460,6 +599,10 @@ async function bootstrapSettings() {
     setText("maxAssistantBubbles", settings.presentation.maxAssistantBubbles);
     setText("fadeDelayMs", settings.presentation.fadeDelayMs);
     setText("panelIdleCloseMs", settings.presentation.panelIdleCloseMs);
+    const showParenText = document.getElementById("showParenText") as HTMLInputElement | null;
+    if (showParenText) {
+      showParenText.checked = settings.presentation.showParenText !== false;
+    }
     setText("hotwords", settings.voice.hotwords);
     setText("hotwordVocabularyId", settings.voice.hotwordVocabularyId);
     setText("dashscopeApiKey", settings.voice.dashscopeApiKey);
@@ -502,6 +645,27 @@ async function bootstrapSettings() {
     if (screenEnabled) {
       screenEnabled.checked = settings.screen.enabled === true;
     }
+    const wechatEnabled = document.getElementById("wechatEnabled") as HTMLInputElement | null;
+    if (wechatEnabled) {
+      wechatEnabled.checked = settings.wechat.enabled === true;
+    }
+    const wechatAutoSync = document.getElementById("wechatAutoSync") as HTMLInputElement | null;
+    if (wechatAutoSync) {
+      wechatAutoSync.checked = settings.wechat.autoSync === true;
+    }
+    const wechatNotifyNew = document.getElementById("wechatNotifyNew") as HTMLInputElement | null;
+    if (wechatNotifyNew) {
+      wechatNotifyNew.checked = settings.wechat.notifyNewMessages === true;
+    }
+    wechatNotifyChats = [...settings.wechat.notifyChats];
+    renderChatPicker();
+    const wechatSyncInterval = document.getElementById("wechatSyncInterval") as HTMLInputElement | null;
+    if (wechatSyncInterval) {
+      wechatSyncInterval.value = String(settings.wechat.syncIntervalMinutes);
+    }
+    setText("wechatCliPath", settings.wechat.cliPath);
+    setText("wechatDbDir", settings.wechat.dbDir);
+    setText("wechatWorkdir", settings.wechat.workdir);
     void refreshWallpaperPreview();
     void refreshWallpaperHistory();
     const asr = settings.voice.asrBackend === "whisper" ? "whisper" : "dashscope";
@@ -544,7 +708,6 @@ async function bootstrapSettings() {
 
   const loadMemories = async (): Promise<void> => {
     const listFn = hoshi.listMemories;
-    const archivedFn = hoshi.listArchivedMemories;
     if (!listFn) {
       return;
     }
@@ -563,8 +726,7 @@ async function bootstrapSettings() {
       }
     }
     const active = await listFn.call(hoshi);
-    const archived = archivedFn ? await archivedFn.call(hoshi) : { memories: [] };
-    renderMemories(active.memories, archived.memories, currentUserTitle);
+    renderMemories(active.memories, currentUserTitle);
   };
 
   document.querySelectorAll('input[name="ttsBackend"], input[name="asrBackend"]').forEach((input) => {
@@ -769,6 +931,371 @@ async function bootstrapSettings() {
   });
   void applyWakeControls();
 
+  const wechatLog = document.getElementById("wechat-log") as HTMLPreElement | null;
+  const logWechat = (text: string): void => {
+    if (wechatLog) {
+      wechatLog.textContent = text;
+      wechatLog.classList.toggle("hidden", !text.trim());
+    }
+  };
+  const wechatChecksList = document.getElementById("wechat-checks") as HTMLUListElement | null;
+  const wechatCommandBox = document.getElementById("wechat-command-box") as HTMLDivElement | null;
+  const wechatCommandText = document.getElementById("wechat-command") as HTMLPreElement | null;
+  const wechatCheckBtn = document.getElementById("wechat-check") as HTMLButtonElement | null;
+  let wechatChecking = false;
+  let wechatLastCommand = "";
+
+  const WECHAT_ACTION_LABELS: Record<string, string> = {
+    install: "下载 CLI",
+    detect: "自动探测",
+    open: "打开微信",
+    sign: "复制签名命令",
+    init: "生成密钥",
+    terminal: "复制命令",
+    chown: "修复权限"
+  };
+
+  const paintWechatChecks = (diagnostic: WechatDiagnostic | null, error?: string): void => {
+    if (!wechatChecksList) {
+      return;
+    }
+    wechatChecksList.textContent = "";
+    if (error) {
+      const item = document.createElement("li");
+      item.className = "wechat-check";
+      item.dataset.status = "fail";
+      item.innerHTML = `<span class="wechat-check-dot"></span><div class="wechat-check-body"><strong>检查失败</strong><span></span></div>`;
+      const detail = item.querySelector("span:last-child");
+      if (detail) {
+        detail.textContent = error;
+      }
+      wechatChecksList.append(item);
+      return;
+    }
+    if (!diagnostic) {
+      return;
+    }
+    for (const check of diagnostic.checks) {
+      const item = document.createElement("li");
+      item.className = "wechat-check";
+      item.dataset.status = check.status;
+      const dot = document.createElement("span");
+      dot.className = "wechat-check-dot";
+      const body = document.createElement("div");
+      body.className = "wechat-check-body";
+      const name = document.createElement("strong");
+      name.textContent = check.label;
+      const detail = document.createElement("span");
+      detail.textContent = check.detail;
+      body.append(name, detail);
+      item.append(dot, body);
+      if (check.action && WECHAT_ACTION_LABELS[check.action]) {
+        const button = document.createElement("button");
+        button.type = "button";
+        button.className = "ghost-btn wechat-check-action";
+        button.textContent = WECHAT_ACTION_LABELS[check.action];
+        button.addEventListener("click", () => void runWechatAction(check.action!, button));
+        item.append(button);
+      }
+      wechatChecksList.append(item);
+    }
+    const command = diagnostic.terminalCommand ?? "";
+    wechatLastCommand = command;
+    wechatCommandBox?.classList.toggle("hidden", !command);
+    if (wechatCommandText && command) {
+      wechatCommandText.textContent = command;
+    }
+  };
+
+  type ChatOption = { chat: string; username: string; isGroup: boolean; unread: number };
+  const WECHAT_CHAT_PAGE = 60;
+  let wechatChatOptions: ChatOption[] = [];
+  let wechatNotifyChats: string[] = [];
+  let wechatChatLimit = WECHAT_CHAT_PAGE;
+
+  const setMoreChatsVisible = (visible: boolean): void => {
+    const btn = document.getElementById("wechat-more-chats") as HTMLButtonElement | null;
+    if (!btn) {
+      return;
+    }
+    btn.classList.toggle("hidden", !visible);
+    btn.disabled = false;
+  };
+
+  const renderChatPicker = (): void => {
+    const box = document.getElementById("wechat-chat-picker");
+    if (!box) {
+      return;
+    }
+    const seen = new Set<string>();
+    const rows: ChatOption[] = [];
+    for (const item of wechatChatOptions) {
+      const key = item.username || item.chat;
+      if (seen.has(key)) {
+        continue;
+      }
+      seen.add(key);
+      rows.push(item);
+    }
+    for (const saved of wechatNotifyChats) {
+      if (seen.has(saved)) {
+        continue;
+      }
+      seen.add(saved);
+      rows.push({ chat: saved, username: saved, isGroup: false, unread: 0 });
+    }
+    if (!rows.length) {
+      box.innerHTML = `<p class="wechat-chat-empty">点「读取会话」列出最近会话</p>`;
+      setMoreChatsVisible(false);
+      return;
+    }
+    box.replaceChildren();
+    for (const row of rows) {
+      const label = document.createElement("label");
+      label.className = "wechat-chat-row";
+      const input = document.createElement("input");
+      input.type = "checkbox";
+      input.dataset.chat = row.chat;
+      input.dataset.username = row.username;
+      input.checked =
+        wechatNotifyChats.includes(row.chat) || wechatNotifyChats.includes(row.username);
+      const name = document.createElement("span");
+      name.className = "wechat-chat-name";
+      name.textContent = (row.isGroup ? "群 · " : "") + row.chat;
+      const badge = document.createElement("span");
+      badge.className = "wechat-chat-badge";
+      badge.textContent = row.unread > 0 ? `未读 ${row.unread}` : "";
+      label.append(input, name, badge);
+      box.append(label);
+    }
+  };
+
+  const collectNotifyChats = (): string[] => {
+    const box = document.getElementById("wechat-chat-picker");
+    if (!box) {
+      return wechatNotifyChats;
+    }
+    const out: string[] = [];
+    box.querySelectorAll<HTMLInputElement>("input[data-chat]").forEach((input) => {
+      if (!input.checked) {
+        return;
+      }
+      const chat = input.dataset.chat ?? "";
+      const username = input.dataset.username ?? "";
+      const value = username && username !== chat ? username : chat;
+      if (value && !out.includes(value)) {
+        out.push(value);
+      }
+    });
+    return out;
+  };
+
+  const refreshChatList = async (limit = wechatChatLimit): Promise<void> => {
+    const btn = document.getElementById("wechat-refresh-chats") as HTMLButtonElement | null;
+    const box = document.getElementById("wechat-chat-picker");
+    if (btn) {
+      btn.disabled = true;
+    }
+    if (box && !wechatChatOptions.length) {
+      box.innerHTML = `<p class="wechat-chat-empty">正在读取会话…</p>`;
+    }
+    try {
+      wechatNotifyChats = collectNotifyChats();
+      const list = (await hoshi.wechatChatList?.(limit)) ?? [];
+      wechatChatLimit = limit;
+      wechatChatOptions = list;
+      renderChatPicker();
+      setMoreChatsVisible(list.length >= limit && limit < 500);
+      if (!list.length) {
+        if (box) {
+          box.innerHTML = `<p class="wechat-chat-empty">读不到会话，先确认上面的启用和连接状态</p>`;
+        }
+      }
+    } catch {
+      if (box && !wechatChatOptions.length) {
+        box.innerHTML = `<p class="wechat-chat-empty">读取失败</p>`;
+      }
+    } finally {
+      if (btn) {
+        btn.disabled = false;
+      }
+    }
+  };
+
+  document.getElementById("wechat-refresh-chats")?.addEventListener("click", () => {
+    wechatChatOptions = [];
+    void refreshChatList(WECHAT_CHAT_PAGE);
+  });
+
+  document.getElementById("wechat-more-chats")?.addEventListener("click", () => {
+    const btn = document.getElementById("wechat-more-chats") as HTMLButtonElement | null;
+    if (btn) {
+      btn.disabled = true;
+    }
+    void refreshChatList(Math.min(wechatChatLimit + WECHAT_CHAT_PAGE, 500));
+  });
+
+  const paintWechatSyncStatus = async (): Promise<void> => {
+    const el = document.getElementById("wechat-sync-status");
+    if (!el) {
+      return;
+    }
+    try {
+      const meta = await hoshi.wechatSyncStatus?.();
+      if (!meta) {
+        return;
+      }
+      if (meta.lastError) {
+        el.textContent = `上次同步失败：${meta.lastError}`;
+        el.style.color = "#ff3b30";
+        return;
+      }
+      el.style.color = "";
+      if (!meta.lastSyncAt) {
+        el.textContent = "上次同步：还没同步过";
+        return;
+      }
+      const stamp = new Date(meta.lastSyncAt);
+      const pad = (n: number): string => (n < 10 ? `0${n}` : String(n));
+      el.textContent = `上次同步：${stamp.getFullYear()}-${pad(stamp.getMonth() + 1)}-${pad(
+        stamp.getDate()
+      )} ${pad(stamp.getHours())}:${pad(stamp.getMinutes())}（${meta.count} 条待办）`;
+    } catch {
+      el.textContent = "上次同步：读取失败";
+    }
+  };
+
+  const runWechatCheck = async (deep = false): Promise<void> => {
+    if (wechatChecking) {
+      return;
+    }
+    wechatChecking = true;
+    wechatCheckBtn?.setAttribute("disabled", "true");
+    if (wechatChecksList && !wechatChecksList.children.length) {
+      wechatChecksList.innerHTML = `<li class="field-hint">正在检查…</li>`;
+    }
+    try {
+      const diagnostic = await hoshi.wechatDiagnose?.({
+        cliPath: text("wechatCliPath").trim(),
+        dbDir: text("wechatDbDir").trim(),
+        deep
+      });
+      paintWechatChecks(diagnostic ?? null);
+    } catch (error) {
+      paintWechatChecks(null, error instanceof Error ? error.message : "检查失败");
+    } finally {
+      wechatChecking = false;
+      wechatCheckBtn?.removeAttribute("disabled");
+    }
+  };
+
+  const setWechatDbDir = async (dir: string): Promise<void> => {
+    setText("wechatDbDir", dir);
+    await hoshi.saveWechatDbDir?.(dir);
+  };
+
+  async function runWechatAction(
+    action: string,
+    button: HTMLButtonElement
+  ): Promise<void> {
+    if (!hoshi) {
+      return;
+    }
+    button.disabled = true;
+    try {
+      if (action === "install") {
+        logWechat("正在安装 wechat-cli，可能需要几分钟");
+        const result = await hoshi.wechatInstall?.();
+        logWechat(result?.log ?? "宿主未提供");
+      } else if (action === "detect") {
+        const list = (await hoshi.detectWechatDbDirs?.()) ?? [];
+        if (!list.length) {
+          logWechat("没找到候选目录，请用下面的「选择目录」手动指定");
+        } else {
+          await setWechatDbDir(list[0]);
+          logWechat(`已填入：${list[0]}`);
+        }
+      } else if (action === "open") {
+        await hoshi.openWechatApp?.();
+      } else if (action === "chown") {
+        const result = await hoshi.wechatFixOwner?.();
+        logWechat(result?.log ?? "宿主未提供");
+      } else if (action === "init") {
+        logWechat("正在生成密钥，请保持微信运行");
+        const result = await hoshi.wechatInit?.({
+          cliPath: text("wechatCliPath").trim(),
+          dbDir: text("wechatDbDir").trim()
+        });
+        logWechat(result?.log ?? "宿主未提供");
+      } else if (action === "sign" || action === "terminal") {
+        await hoshi.copyText?.(wechatLastCommand);
+        logWechat("命令已复制，去「终端」粘贴执行");
+      }
+    } catch (error) {
+      logWechat(error instanceof Error ? error.message : "操作失败");
+    } finally {
+      button.disabled = false;
+      await runWechatCheck(true);
+    }
+  }
+
+  wechatCheckBtn?.addEventListener("click", () => void runWechatCheck(true));
+  document.getElementById("wechat-copy-command")?.addEventListener("click", () => {
+    if (wechatLastCommand) {
+      void hoshi.copyText?.(wechatLastCommand);
+      logWechat("命令已复制，去「终端」粘贴执行");
+    }
+  });
+  const wechatProbeBtn = document.getElementById("wechat-probe") as HTMLButtonElement | null;
+  if (wechatProbeBtn) {
+    wechatProbeBtn.addEventListener("click", async () => {
+      logWechat("检测中");
+      try {
+        const result = await hoshi.wechatProbe?.(text("wechatCliPath").trim());
+        logWechat(result?.log ?? "宿主未提供");
+      } catch (error) {
+        logWechat(error instanceof Error ? error.message : "检测失败");
+      }
+    });
+  }
+  const wechatInstallBtn = document.getElementById("wechat-install") as HTMLButtonElement | null;
+  if (wechatInstallBtn) {
+    wechatInstallBtn.addEventListener("click", () => void runWechatAction("install", wechatInstallBtn));
+  }
+  const wechatPickBtn = document.getElementById("wechat-pick-dbdir") as HTMLButtonElement | null;
+  if (wechatPickBtn) {
+    wechatPickBtn.addEventListener("click", async () => {
+      try {
+        const picked = await hoshi.pickWechatDbDir?.();
+        if (picked) {
+          await setWechatDbDir(picked);
+          logWechat(`已选中：${picked}`);
+          await runWechatCheck(true);
+        }
+      } catch (error) {
+        logWechat(error instanceof Error ? error.message : "选择失败");
+      }
+    });
+  }
+  const wechatDetectBtn = document.getElementById("wechat-detect-dbdir") as HTMLButtonElement | null;
+  if (wechatDetectBtn) {
+    wechatDetectBtn.addEventListener("click", () => void runWechatAction("detect", wechatDetectBtn));
+  }
+  const wechatInitBtn = document.getElementById("wechat-init") as HTMLButtonElement | null;
+  if (wechatInitBtn) {
+    wechatInitBtn.addEventListener("click", () => void runWechatAction("init", wechatInitBtn));
+  }
+  const wechatWorkdirBtn = document.getElementById("wechat-open-workdir") as HTMLButtonElement | null;
+  if (wechatWorkdirBtn) {
+    wechatWorkdirBtn.addEventListener("click", async () => {
+      try {
+        await hoshi.openWechatWorkdir?.(text("wechatWorkdir").trim());
+      } catch (error) {
+        logWechat(error instanceof Error ? error.message : "打开失败");
+      }
+    });
+  }
+
   const testGsvBtn = document.getElementById("test-gsv") as HTMLButtonElement | null;
   if (testGsvBtn) {
     testGsvBtn.addEventListener("click", async () => {
@@ -814,6 +1341,10 @@ async function bootstrapSettings() {
       if (section === "character") {
         void refreshCharacterPanel?.();
       }
+      if (section === "wechat") {
+        void runWechatCheck(false);
+        void paintWechatSyncStatus();
+      }
     });
   });
 
@@ -852,16 +1383,16 @@ async function bootstrapSettings() {
       const target = event.target as HTMLElement;
       const deleteId = target.dataset.memoryDelete;
       const saveId = target.dataset.memorySave;
-      const restoreId = target.dataset.memoryRestore;
-      if (!deleteId && !saveId && !restoreId) {
+      if (!deleteId && !saveId) {
         return;
       }
       status.textContent = "";
       try {
         if (deleteId) {
+          if (!window.confirm("确定删除这条记忆？删除后无法恢复。")) {
+            return;
+          }
           await hoshi.deleteMemory(deleteId);
-        } else if (restoreId) {
-          await hoshi.restoreMemory(restoreId);
         } else if (saveId) {
           const input = document.querySelector(
             `[data-memory-text="${saveId}"]`
@@ -898,23 +1429,23 @@ async function bootstrapSettings() {
         wakeSensitivityRaw === "sensitive" || wakeSensitivityRaw === "strict" ? wakeSensitivityRaw : "standard";
       const wakeSilenceRaw = Number((document.getElementById("wakeSilence") as HTMLSelectElement | null)?.value);
       const wakeSilenceMs = [1000, 1200, 1500, 2000, 2500, 3000].includes(wakeSilenceRaw) ? wakeSilenceRaw : 1200;
+      const modelSlots = readModelSlots();
+      const activeProfile =
+        modelSlots.profiles.find((profile) => profile.id === modelSlots.active) ?? modelSlots.profiles[0];
       const payload: FormSettings = {
         model: {
-          apiKey: text("apiKey").trim(),
-          baseUrl: text("baseUrl").trim(),
-          model: text("model").trim()
+          apiKey: activeProfile.apiKey,
+          baseUrl: activeProfile.baseUrl,
+          model: activeProfile.model,
+          temperature: activeProfile.temperature
         },
+        modelProfiles: modelSlots.profiles,
+        activeModelProfile: modelSlots.active,
         vision: {
           enabled: checkbox("visionEnabled", lastSettings?.vision.enabled ?? true),
           baseUrl: text("visionBaseUrl").trim(),
           apiKey: text("visionApiKey").trim(),
           model: text("visionModel").trim()
-        },
-        expression: {
-          enabled: checkbox("expressionEnabled", lastSettings?.expression.enabled ?? false),
-          baseUrl: text("expressionBaseUrl").trim(),
-          apiKey: text("expressionApiKey").trim(),
-          model: text("expressionModel").trim()
         },
         chat: {
           contextBudget: num("contextBudget"),
@@ -933,7 +1464,8 @@ async function bootstrapSettings() {
           maxAssistantBubbles: num("maxAssistantBubbles"),
           fadeDelayMs: num("fadeDelayMs"),
           panelIdleCloseMs: num("panelIdleCloseMs"),
-          soundVolume: lastSettings?.presentation.soundVolume ?? 0.8
+          soundVolume: lastSettings?.presentation.soundVolume ?? 0.8,
+          showParenText: checkbox("showParenText", lastSettings?.presentation.showParenText ?? true)
         },
         plugins: readPluginSettings(lastSettings?.plugins ?? { enabled: [], configs: {} }),
         voice: {
@@ -991,6 +1523,16 @@ async function bootstrapSettings() {
         screen: {
           enabled: checkbox("screenEnabled", lastSettings?.screen.enabled ?? false)
         },
+        wechat: {
+          enabled: checkbox("wechatEnabled", lastSettings?.wechat.enabled ?? true),
+          cliPath: text("wechatCliPath").trim(),
+          dbDir: text("wechatDbDir").trim(),
+          workdir: text("wechatWorkdir").trim(),
+          autoSync: checkbox("wechatAutoSync", lastSettings?.wechat.autoSync ?? false),
+          notifyNewMessages: checkbox("wechatNotifyNew", lastSettings?.wechat.notifyNewMessages ?? true),
+          notifyChats: collectNotifyChats(),
+          syncIntervalMinutes: Number.parseInt(text("wechatSyncInterval").trim() || "", 10) || 60
+        },
         appearance: (await hoshi.getSettings()).appearance
       };
       const saved = await hoshi.saveSettings(payload);
@@ -1031,6 +1573,7 @@ async function bootstrapSettings() {
     void refreshWallpaperHistory();
   });
   bindWallpaper(hoshi, status, () => lastSettings);
+  bindModelSlots();
   bindAvatar(hoshi, status);
   bindCharacters(hoshi, status);
   document.getElementById("wallpaper-history")?.addEventListener("click", (event) => {

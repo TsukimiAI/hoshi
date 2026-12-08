@@ -19,27 +19,89 @@
         <button class="nav-btn" type="button" data-section="voice">默认语音</button>
         <button class="nav-btn" type="button" data-section="knowledge">知识库</button>
         <button class="nav-btn" type="button" data-section="screen">屏幕捕捉</button>
+        <button class="nav-btn" type="button" data-section="wechat">微信待办</button>
         <button class="nav-btn" type="button" data-section="plugins">插件市场</button>
       </aside>
       <section id="settings-main">
         <form id="settings-form">
           <div class="section" data-section="model">
             <h1>模型配置</h1>
-            <p class="section-lead">对话模型、识图模型与人设输出层分开配置</p>
+            <p class="section-lead">对话模型与识图模型分开配置</p>
             <div class="section-card">
               <p class="group-label">对话模型</p>
-              <label>API Key
-                <input id="apiKey" type="password" autocomplete="off" />
-                <span class="field-hint">模型密钥</span>
-              </label>
-              <label>Base URL
-                <input id="baseUrl" type="text" />
-                <span class="field-hint">OpenAI兼容接口地址</span>
-              </label>
-              <label>模型名
-                <input id="model" type="text" />
-                <span class="field-hint">多模态模型可以直接看图；纯文本模型由下面的识图模型代看</span>
-              </label>
+              <p class="field-hint">可保存三套配置，点开填写；打开哪个的开关，哪套就是当前对话模型</p>
+              <details class="model-slot" id="model-slot-1">
+                <summary>
+                  <span class="model-slot-title" id="model-slot-title-1">配置 1</span>
+                  <label class="model-slot-enable"><input id="modelSlotEnabled1" type="checkbox" />启用</label>
+                </summary>
+                <div class="model-slot-body">
+                  <label>API Key
+                    <input id="modelApiKey1" type="password" autocomplete="off" />
+                    <span class="field-hint">模型密钥</span>
+                  </label>
+                  <label>Base URL
+                    <input id="modelBaseUrl1" type="text" />
+                    <span class="field-hint">OpenAI兼容接口地址</span>
+                  </label>
+                  <label>模型名
+                    <input id="modelModel1" type="text" />
+                    <span class="field-hint">多模态模型可以直接看图；纯文本模型由下面的识图模型代看</span>
+                  </label>
+                  <label>采样温度
+                    <input id="modelTemperature1" type="number" step="0.1" min="0" max="2" placeholder="留空跟随服务端默认" />
+                    <span class="field-hint">留空跟随服务端默认；调低更稳定</span>
+                  </label>
+                </div>
+              </details>
+              <details class="model-slot" id="model-slot-2">
+                <summary>
+                  <span class="model-slot-title" id="model-slot-title-2">配置 2</span>
+                  <label class="model-slot-enable"><input id="modelSlotEnabled2" type="checkbox" />启用</label>
+                </summary>
+                <div class="model-slot-body">
+                  <label>API Key
+                    <input id="modelApiKey2" type="password" autocomplete="off" />
+                    <span class="field-hint">模型密钥</span>
+                  </label>
+                  <label>Base URL
+                    <input id="modelBaseUrl2" type="text" placeholder="https://api.openai.com/v1" />
+                    <span class="field-hint">OpenAI兼容接口地址</span>
+                  </label>
+                  <label>模型名
+                    <input id="modelModel2" type="text" />
+                    <span class="field-hint">填写后打开启用开关即可切换</span>
+                  </label>
+                  <label>采样温度
+                    <input id="modelTemperature2" type="number" step="0.1" min="0" max="2" placeholder="留空跟随服务端默认" />
+                    <span class="field-hint">留空跟随服务端默认；调低更稳定</span>
+                  </label>
+                </div>
+              </details>
+              <details class="model-slot" id="model-slot-3">
+                <summary>
+                  <span class="model-slot-title" id="model-slot-title-3">配置 3</span>
+                  <label class="model-slot-enable"><input id="modelSlotEnabled3" type="checkbox" />启用</label>
+                </summary>
+                <div class="model-slot-body">
+                  <label>API Key
+                    <input id="modelApiKey3" type="password" autocomplete="off" />
+                    <span class="field-hint">模型密钥</span>
+                  </label>
+                  <label>Base URL
+                    <input id="modelBaseUrl3" type="text" placeholder="https://api.openai.com/v1" />
+                    <span class="field-hint">OpenAI兼容接口地址</span>
+                  </label>
+                  <label>模型名
+                    <input id="modelModel3" type="text" />
+                    <span class="field-hint">填写后打开启用开关即可切换</span>
+                  </label>
+                  <label>采样温度
+                    <input id="modelTemperature3" type="number" step="0.1" min="0" max="2" placeholder="留空跟随服务端默认" />
+                    <span class="field-hint">留空跟随服务端默认；调低更稳定</span>
+                  </label>
+                </div>
+              </details>
             </div>
             <div class="section-card">
               <p class="group-label">识图模型</p>
@@ -56,23 +118,6 @@
               <label>模型名
                 <input id="visionModel" type="text" placeholder="例如 qwen3-vl-plus" />
                 <span class="field-hint">关闭开关或留空模型名都表示不启用识图；建议 qwen3-vl-plus。识图没把握时会按外观联网反查角色名（用对话配置里的联网搜索 Key）</span>
-              </label>
-            </div>
-            <div class="section-card">
-              <p class="group-label">人设输出层（仅桌宠）</p>
-              <label class="plugin-toggle"><input id="expressionEnabled" type="checkbox" />启用角色扮演改写层</label>
-              <p class="field-hint">对话模型照常决策与出稿，再由这一层单独把台词改成角色口吻；工作台不使用。每轮多几次模型调用，会增加延迟与费用</p>
-              <label>Base URL
-                <input id="expressionBaseUrl" type="text" placeholder="留空沿用对话 Base URL" />
-                <span class="field-hint">留空沿用对话 Base URL；跨供应商时务必填写</span>
-              </label>
-              <label>API Key
-                <input id="expressionApiKey" type="password" autocomplete="off" placeholder="留空沿用对话 API Key" />
-                <span class="field-hint">留空沿用对话 API Key</span>
-              </label>
-              <label>模型名
-                <input id="expressionModel" type="text" placeholder="例如填微调后的角色扮演模型" />
-                <span class="field-hint">关闭开关或留空模型名都表示不启用；只改说法不改事实，不达标会回退成对话模型的原文</span>
               </label>
             </div>
           </div>
@@ -169,6 +214,8 @@
                   <span class="field-hint">多久没操作就收起对话面板，毫秒</span>
                 </label>
               </div>
+              <label class="plugin-toggle"><input id="showParenText" type="checkbox" />显示括号描写</label>
+              <p class="field-hint">打开后气泡保留（动作、环境、旁白）内容；关闭只显示台词。语音是否念出括号内容仍由「默认语音」里的设置决定</p>
             </div>
           </div>
           <div class="section hidden" data-section="character">
@@ -544,6 +591,76 @@
                 <input id="kbRerankModel" type="text" placeholder="gte-rerank-v2" />
               </label>
             </div>
+          </div>
+          <div class="section hidden" data-section="wechat">
+            <h1>微信待办</h1>
+            <p class="section-lead">读取本机微信消息，整理今日待办与日期纪要；数据不出本机</p>
+            <div class="section-card">
+              <label class="plugin-toggle"><input id="wechatEnabled" type="checkbox" />启用微信读取</label>
+              <p class="field-hint">开启后星奈可以查会话、翻消息、写待办文件。只读，不会发消息</p>
+            </div>
+            <div class="section-card">
+              <label class="plugin-toggle"><input id="wechatNotifyNew" type="checkbox" />新消息用气泡提醒</label>
+              <p class="field-hint">只弹下面白名单里的会话；没勾就完全不弹</p>
+              <div class="wechat-status-head">
+                <p class="group-label">提醒白名单</p>
+                <button id="wechat-refresh-chats" class="ghost-btn" type="button">读取会话</button>
+              </div>
+              <div id="wechat-chat-picker" class="wechat-chat-picker">
+                <p class="field-hint">点「读取会话」列出最近会话</p>
+              </div>
+              <button id="wechat-more-chats" class="ghost-btn hidden" type="button">加载更多会话</button>
+            </div>
+            <div class="section-card">
+              <label class="plugin-toggle"><input id="wechatAutoSync" type="checkbox" />定时同步待办到应用</label>
+              <label>间隔（分钟）
+                <input id="wechatSyncInterval" type="number" min="15" max="240" step="5" />
+                <span class="field-hint">15–240 分钟；只在新消息出现时才调模型</span>
+              </label>
+              <p id="wechat-sync-status" class="field-hint">上次同步：还没同步过</p>
+            </div>
+            <div class="section-card">
+              <div class="wechat-status-head">
+                <p class="group-label">连接状态</p>
+                <button id="wechat-check" class="ghost-btn" type="button">重新检查</button>
+              </div>
+              <ul id="wechat-checks" class="wechat-checks">
+                <li class="field-hint">正在检查…</li>
+              </ul>
+              <div id="wechat-command-box" class="wechat-command hidden">
+                <p class="field-hint">打开「终端」，粘贴执行下面这条，完成后回来点「重新检查」</p>
+                <pre id="wechat-command" class="wechat-log"></pre>
+                <div class="plugin-actions">
+                  <button id="wechat-copy-command" type="button">复制命令</button>
+                </div>
+              </div>
+              <pre id="wechat-log" class="wechat-log hidden"></pre>
+            </div>
+            <details class="section-card wechat-advanced">
+              <summary>高级设置</summary>
+              <label>CLI 路径
+                <input id="wechatCliPath" type="text" placeholder="留空自动探测 ~/.wechat-cli/wxcli 或 PATH" />
+                <span class="field-hint">mac 可用 which wechat-cli 查；Windows 一般是 ~/.wechat-cli/wxcli.cmd</span>
+              </label>
+              <label>微信数据目录
+                <input id="wechatDbDir" type="text" placeholder="留空自动探测；探测失败时手动选一次" />
+                <span class="field-hint">要选到含 message / contact 的 db_storage 目录</span>
+              </label>
+              <div class="plugin-actions">
+                <button id="wechat-pick-dbdir" type="button">选择目录</button>
+                <button id="wechat-detect-dbdir" type="button">自动探测</button>
+                <button id="wechat-install" type="button">下载 CLI</button>
+                <button id="wechat-probe" type="button">测试连接</button>
+                <button id="wechat-init" type="button">重新生成密钥</button>
+              </div>
+              <label>待办存放目录
+                <input id="wechatWorkdir" type="text" placeholder="留空用 ~/hoshi-wechat-todo" />
+                <span class="field-hint">今日待办.md、待办总表.md、日期纪要/ 都写在这里</span>
+              </label>
+              <div class="plugin-actions">
+                <button id="wechat-open-workdir" type="button">打开目录</button>
+              </div>
+            </details>
           </div>
           <div class="section hidden" data-section="plugins">
             <h1>插件市场</h1>

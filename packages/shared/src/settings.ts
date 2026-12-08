@@ -2,18 +2,23 @@ export interface ModelSettings {
   apiKey: string;
   baseUrl: string;
   model: string;
+  /** 采样温度；null 表示不发送，跟随服务端默认。 */
+  temperature: number | null;
 }
+
+/** 对话模型配置槽；三套里启用一套，内容同步到 model。 */
+export interface ModelProfile {
+  id: string;
+  apiKey: string;
+  baseUrl: string;
+  model: string;
+  temperature: number | null;
+}
+
+export const MODEL_PROFILE_IDS = ["1", "2", "3"] as const;
 
 /** 识图服务商；enabled 关闭或 model 留空表示不启用，baseUrl/apiKey 留空沿用对话模型配置。 */
 export interface VisionSettings {
-  enabled: boolean;
-  baseUrl: string;
-  apiKey: string;
-  model: string;
-}
-
-/** 人设输出层；只给桌宠用，enabled 关闭或 model 留空表示不启用，baseUrl/apiKey 留空沿用对话模型配置。 */
-export interface ExpressionSettings {
   enabled: boolean;
   baseUrl: string;
   apiKey: string;
@@ -39,6 +44,8 @@ export interface PresentationSettings {
   fadeDelayMs: number;
   panelIdleCloseMs: number;
   soundVolume: number;
+  /** 气泡里是否显示括号里的动作/环境描写；关掉只留台词，语音侧另有 parenSpeech。 */
+  showParenText: boolean;
 }
 
 export interface PluginSettings {
@@ -124,6 +131,31 @@ export interface ScreenSettings {
   enabled: boolean;
 }
 
+/** 本机微信读取（wechat-cli）；cliPath 留空按平台自动探测。 */
+export interface WechatSettings {
+  enabled: boolean;
+  cliPath: string;
+  /** 微信 db_storage / 账号目录；留空让 CLI 自己探测。 */
+  dbDir: string;
+  workdir: string;
+  /** 定时把新消息整理成待办，同步到应用的「待办」。 */
+  autoSync: boolean;
+  /** 自动同步间隔（分钟），夹在 15–240。 */
+  syncIntervalMinutes: number;
+  /** 新消息出现时用桌宠气泡提醒，并把重要的记进待办。 */
+  notifyNewMessages: boolean;
+  /** 提醒白名单：只弹这些会话（填显示名或 wxid / chatroom id）。空表示不弹。 */
+  notifyChats: string[];
+}
+
+export const WECHAT_WATCH_TICK_MS = 60_000;
+/** 每次气泡提醒触发后，至少隔这么久才再跑一次模型，避免消息轰炸烧额度。 */
+export const WECHAT_NOTICE_LLM_GAP_MS = 5 * 60_000;
+
+export const WECHAT_SYNC_MIN_MINUTES = 15;
+export const WECHAT_SYNC_MAX_MINUTES = 240;
+export const WECHAT_SYNC_DEFAULT_MINUTES = 60;
+
 export type AvatarKind = "sprite" | "live2d";
 
 /** auto：按模型内容判定；其余值强制指定 */
@@ -166,8 +198,9 @@ export interface AppearanceSettings {
 
 export interface HoshiSettings {
   model: ModelSettings;
+  modelProfiles: ModelProfile[];
+  activeModelProfile: string;
   vision: VisionSettings;
-  expression: ExpressionSettings;
   chat: ChatSettings;
   presentation: PresentationSettings;
   plugins: PluginSettings;
@@ -175,6 +208,7 @@ export interface HoshiSettings {
   wake: WakeSettings;
   knowledge: KnowledgeSettings;
   screen: ScreenSettings;
+  wechat: WechatSettings;
   appearance: AppearanceSettings;
 }
 
@@ -182,16 +216,17 @@ export const DEFAULT_HOSHI_SETTINGS: HoshiSettings = {
   model: {
     apiKey: "",
     baseUrl: "https://api.openai.com/v1",
-    model: "gpt-4o-mini"
+    model: "gpt-4o-mini",
+    temperature: null
   },
+  modelProfiles: [
+    { id: "1", apiKey: "", baseUrl: "https://api.openai.com/v1", model: "gpt-4o-mini", temperature: null },
+    { id: "2", apiKey: "", baseUrl: "", model: "", temperature: null },
+    { id: "3", apiKey: "", baseUrl: "", model: "", temperature: null }
+  ],
+  activeModelProfile: "1",
   vision: {
     enabled: true,
-    baseUrl: "",
-    apiKey: "",
-    model: ""
-  },
-  expression: {
-    enabled: false,
     baseUrl: "",
     apiKey: "",
     model: ""
@@ -213,7 +248,8 @@ export const DEFAULT_HOSHI_SETTINGS: HoshiSettings = {
     maxAssistantBubbles: 3,
     fadeDelayMs: 4000,
     panelIdleCloseMs: 12000,
-    soundVolume: 0.8
+    soundVolume: 0.8,
+    showParenText: true
   },
   plugins: {
     enabled: [],
@@ -271,6 +307,16 @@ export const DEFAULT_HOSHI_SETTINGS: HoshiSettings = {
   screen: {
     enabled: false
   },
+  wechat: {
+    enabled: true,
+    cliPath: "",
+    dbDir: "",
+    workdir: "",
+    autoSync: false,
+    syncIntervalMinutes: WECHAT_SYNC_DEFAULT_MINUTES,
+    notifyNewMessages: true,
+    notifyChats: []
+  },
   appearance: {
     wallpaper: false,
     avatar: "sprite",
@@ -324,6 +370,46 @@ function readVolume(value: unknown, fallback: number): number {
   return Math.min(1, Math.max(0, n));
 }
 
+/** null 原样保留（表示不发送）；空串、非数字回落，其余 clamp 到 [0, max]。 */
+function readTemperature(value: unknown, fallback: number | null, max: number): number | null {
+  if (value === null) {
+    return null;
+  }
+  if (value === undefined || value === "") {
+    return fallback;
+  }
+  const n = typeof value === "number" ? value : Number(value);
+  if (!Number.isFinite(n)) {
+    return fallback;
+  }
+  return Math.min(max, Math.max(0, n));
+}
+
+/** 老配置没有 modelProfiles：第一槽承接原来的 model，其余留空。 */
+function readModelProfiles(value: unknown, legacy: ModelSettings): ModelProfile[] {
+  const list = Array.isArray(value) ? value : [];
+  return MODEL_PROFILE_IDS.map((id, index) => {
+    const raw = isRecord(list[index]) ? list[index] : {};
+    const fallback =
+      index === 0 && list.length === 0
+        ? legacy
+        : { apiKey: "", baseUrl: "", model: "", temperature: null };
+    return {
+      id,
+      apiKey: readString(raw.apiKey, fallback.apiKey).trim(),
+      baseUrl: readString(raw.baseUrl, fallback.baseUrl).trim(),
+      model: readString(raw.model, fallback.model).trim(),
+      temperature: readTemperature(raw.temperature, fallback.temperature, 2)
+    };
+  });
+}
+
+function readActiveModelProfile(value: unknown, profiles: ModelProfile[]): string {
+  return typeof value === "string" && profiles.some((profile) => profile.id === value)
+    ? value
+    : profiles[0].id;
+}
+
 export function resolveCosyVoicePair(
   model: string,
   voice: string
@@ -356,8 +442,9 @@ export function resolveCosyVoicePair(
 export function resolveHoshiSettings(stored: unknown): HoshiSettings {
   const seeded: HoshiSettings = {
     model: { ...DEFAULT_HOSHI_SETTINGS.model },
+    modelProfiles: DEFAULT_HOSHI_SETTINGS.modelProfiles.map((profile) => ({ ...profile })),
+    activeModelProfile: DEFAULT_HOSHI_SETTINGS.activeModelProfile,
     vision: { ...DEFAULT_HOSHI_SETTINGS.vision },
-    expression: { ...DEFAULT_HOSHI_SETTINGS.expression },
     chat: { ...DEFAULT_HOSHI_SETTINGS.chat },
     presentation: { ...DEFAULT_HOSHI_SETTINGS.presentation },
     plugins: {
@@ -373,6 +460,7 @@ export function resolveHoshiSettings(stored: unknown): HoshiSettings {
       rerank: { ...DEFAULT_HOSHI_SETTINGS.knowledge.rerank }
     },
     screen: { ...DEFAULT_HOSHI_SETTINGS.screen },
+    wechat: { ...DEFAULT_HOSHI_SETTINGS.wechat },
     appearance: { ...DEFAULT_HOSHI_SETTINGS.appearance }
   };
 
@@ -382,7 +470,6 @@ export function resolveHoshiSettings(stored: unknown): HoshiSettings {
 
   const model = isRecord(stored.model) ? stored.model : {};
   const vision = isRecord(stored.vision) ? stored.vision : {};
-  const expression = isRecord(stored.expression) ? stored.expression : {};
   const chat = isRecord(stored.chat) ? stored.chat : {};
   const presentation = isRecord(stored.presentation) ? stored.presentation : {};
   const plugins = isRecord(stored.plugins) ? stored.plugins : {};
@@ -390,6 +477,7 @@ export function resolveHoshiSettings(stored: unknown): HoshiSettings {
   const wake = isRecord(stored.wake) ? stored.wake : {};
   const knowledge = isRecord(stored.knowledge) ? stored.knowledge : {};
   const screen = isRecord(stored.screen) ? stored.screen : {};
+  const wechat = isRecord(stored.wechat) ? stored.wechat : {};
   const appearance = isRecord(stored.appearance) ? stored.appearance : {};
 
   const ttsBackendRaw = readString(voice.ttsBackend, seeded.voice.ttsBackend);
@@ -397,12 +485,18 @@ export function resolveHoshiSettings(stored: unknown): HoshiSettings {
   const asrBackendRaw = readString(voice.asrBackend, seeded.voice.asrBackend);
   const asrBackend: AsrBackend = asrBackendRaw === "whisper" ? "whisper" : "dashscope";
 
+  const resolvedModel: ModelSettings = {
+    apiKey: readString(model.apiKey, seeded.model.apiKey).trim() || seeded.model.apiKey,
+    baseUrl: readString(model.baseUrl, seeded.model.baseUrl).trim() || seeded.model.baseUrl,
+    model: readString(model.model, seeded.model.model).trim() || seeded.model.model,
+    temperature: readTemperature(model.temperature, seeded.model.temperature, 2)
+  };
+  const modelProfiles = readModelProfiles(stored.modelProfiles, resolvedModel);
+
   return {
-    model: {
-      apiKey: readString(model.apiKey, seeded.model.apiKey).trim() || seeded.model.apiKey,
-      baseUrl: readString(model.baseUrl, seeded.model.baseUrl).trim() || seeded.model.baseUrl,
-      model: readString(model.model, seeded.model.model).trim() || seeded.model.model
-    },
+    model: resolvedModel,
+    modelProfiles,
+    activeModelProfile: readActiveModelProfile(stored.activeModelProfile, modelProfiles),
     // 旧配置把识图模型名写在 model.visionModel 或 screen.visionModel；baseUrl/apiKey 留空时运行期沿用对话配置。
     vision: {
       enabled: readBoolean(vision.enabled, seeded.vision.enabled),
@@ -412,12 +506,6 @@ export function resolveHoshiSettings(stored: unknown): HoshiSettings {
         readString(vision.model, "").trim() ||
         readString(model.visionModel, "").trim() ||
         readString(screen.visionModel, "").trim()
-    },
-    expression: {
-      enabled: readBoolean(expression.enabled, seeded.expression.enabled),
-      baseUrl: readString(expression.baseUrl, "").trim(),
-      apiKey: readString(expression.apiKey, "").trim(),
-      model: readString(expression.model, "").trim()
     },
     chat: {
       contextBudget: readPositiveInt(chat.contextBudget, seeded.chat.contextBudget),
@@ -449,7 +537,8 @@ export function resolveHoshiSettings(stored: unknown): HoshiSettings {
         presentation.panelIdleCloseMs,
         seeded.presentation.panelIdleCloseMs
       ),
-      soundVolume: readVolume(presentation.soundVolume, seeded.presentation.soundVolume)
+      soundVolume: readVolume(presentation.soundVolume, seeded.presentation.soundVolume),
+      showParenText: readBoolean(presentation.showParenText, seeded.presentation.showParenText)
     },
     plugins: {
       enabled: readEnabled(plugins.enabled),
@@ -486,6 +575,22 @@ export function resolveHoshiSettings(stored: unknown): HoshiSettings {
     knowledge: resolveKnowledge(knowledge, seeded.knowledge),
     screen: {
       enabled: readBoolean(screen.enabled, seeded.screen.enabled)
+    },
+    wechat: {
+      enabled: readBoolean(wechat.enabled, seeded.wechat.enabled),
+      cliPath: readString(wechat.cliPath, "").trim(),
+      dbDir: readString(wechat.dbDir, "").trim(),
+      workdir: readString(wechat.workdir, "").trim(),
+      autoSync: readBoolean(wechat.autoSync, seeded.wechat.autoSync),
+      notifyNewMessages: readBoolean(wechat.notifyNewMessages, seeded.wechat.notifyNewMessages),
+      notifyChats: readUniqueStrings(wechat.notifyChats),
+      syncIntervalMinutes: Math.min(
+        WECHAT_SYNC_MAX_MINUTES,
+        Math.max(
+          WECHAT_SYNC_MIN_MINUTES,
+          readPositiveInt(wechat.syncIntervalMinutes, seeded.wechat.syncIntervalMinutes)
+        )
+      )
     },
     appearance: resolveAppearance(appearance, seeded.appearance)
   };
@@ -683,6 +788,26 @@ function readStringMap(value: unknown): Record<string, string> {
     }
   }
   return result;
+}
+
+function readUniqueStrings(value: unknown): string[] {
+  if (!Array.isArray(value)) {
+    return [];
+  }
+  const seen = new Set<string>();
+  const out: string[] = [];
+  for (const item of value) {
+    if (typeof item !== "string") {
+      continue;
+    }
+    const text = item.trim();
+    if (!text || seen.has(text)) {
+      continue;
+    }
+    seen.add(text);
+    out.push(text);
+  }
+  return out;
 }
 
 function mergePluginConfigs(value: unknown): Record<string, Record<string, string>> {

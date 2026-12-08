@@ -23,10 +23,10 @@ import type { LlmTool, PluginHost } from "./plugins/types";
 import { buildMemoryAckPrompt, buildMemoryInjectPrompt, type MemoryInjectLine } from "./memory/inject";
 import { buildSearchSitesPrompt, parseSiteLines, EMOTION_USAGE_PROMPT, EMOTION_STATE_PROMPT, PET_ANSWER_PROMPT } from "./searchPrompt";
 import { buildEmotionStatePrompt, type EmotionStateSnapshot } from "./emotionState";
-import { buildDeskCanvasGuide, buildIntegratePrompt, classifyDeskTurn, imageTurnRetrieval, knowledgeHitLooksEmpty, knowledgeRoute, looksLikeKnowledgeIntent, looksLikeLocalKnowledgeQuery, type DeskCanvasChoice } from "./retrieval/plan";
+import { buildDeskCanvasGuide, buildIntegratePrompt, classifyDeskTurn, imageTurnRetrieval, knowledgeHitLooksEmpty, knowledgeRoute, looksLikeKnowledgeIntent, looksLikeLocalKnowledgeQuery, petKeepsWebTools, type DeskCanvasChoice } from "./retrieval/plan";
 import { updateCanvasTurn } from "./canvas/tool";
 import { runDeskWeb } from "./runtimeWeb";
-import { chooseDeskForm, emitText, reviewCanvas, streamSentences, type SentenceRewriter } from "./runtimeSpeak";
+import { chooseDeskForm, emitText, reviewCanvas, streamSentences } from "./runtimeSpeak";
 import {
   deskContextText,
   doneEvent,
@@ -41,7 +41,6 @@ import { formatSearchActivity, humanizeSearchNotes, looksLikeReadableProse } fro
 import { stripFetchPrefix } from "./web/deskRetrieve";
 import { VISION_OBSERVATION_PREFIX } from "./vision/service";
 import type { VisionPort } from "./vision/types";
-import type { ExpressionPort } from "./expression";
 
 export type { PluginHost } from "./plugins/types";
 
@@ -54,6 +53,17 @@ const VISION_BOUNDARY_PROMPT =
 
 const VISION_TOOL_HINT =
   "需要再确认画面细节时，调用一次 look_at_image 并写清要找什么；每轮最多一次。";
+
+/** 气泡开了括号描写时才追加：光是不删括号，模型并不会自己写。 */
+const PAREN_STYLE_PROMPT = [
+  "老师打开了气泡的括号描写。这只是气泡的显示格式，不算人设里禁止的舞台化描写，可以放心用。",
+  "写法：把（）写在台词前面或嵌在句子中间，例如「（把碎发别到耳后）老师今天好晚。」；不要写成「老师今天好晚。（把碎发别到耳后）」，也不要让括号单独占一行。",
+  "一轮一到两处就够，相邻两个气泡不要都带括号，也不要重复上一轮用过的动作。",
+  "用第一人称直接写动作，不要用「她」「星奈」做主语；可以对老师用「你」，例如（捏了捏你的手）。",
+  "括号里只写老师看得见、感觉得到的动作、距离、触碰、神态，或者极短的语气音量提示（小声、笑着）；不超过十二个字，不写环境天气、内心活动，不写「开心」「难过」这类情绪标签，也不要堆形容词。",
+  "动作要和这一句的 ⟦emotion⟧ 一致，难过的时候不要写笑。",
+  "不需要就正常说话，不要为了凑括号硬加。"
+].join("");
 
 const LOOK_AT_IMAGE_TOOL: LlmTool = {
   type: "function",
@@ -93,7 +103,7 @@ export interface LlmClient {
   streamChat(
     messages: LlmMessage[],
     signal?: AbortSignal,
-    options?: Pick<LlmCallOptions, "purpose" | "sessionId" | "enableSearch">
+    options?: Pick<LlmCallOptions, "purpose" | "sessionId" | "enableSearch" | "temperature">
   ): AsyncGenerator<StreamChatPart>;
   /** 当前模型名；用来记住哪些模型不吃图。 */
   snapshot?(): { model: string };
@@ -158,10 +168,12 @@ export interface AgentRuntimeConfig {
   plugins?: PluginHost;
   /** 识图 provider；没有配置识图模型时 available() 为 false。 */
   vision?: VisionPort;
-  /** 人设输出层；只在桌宠普通对话里改写措辞，工作台与兜底句不走。 */
-  expression?: ExpressionPort;
+  /** 对话采样温度；null 表示不发送，跟随服务端默认。 */
+  getTemperature?: () => number | null;
   referenceSites?: string;
   pluginTimeoutMs?: number;
+  /** 气泡是否保留括号里的动作/环境描写；语音侧另有 parenSpeech。 */
+  showParenText?: boolean;
 }
 
 /**
@@ -182,17 +194,28 @@ function termNoteMessages(persona: PersonaConfig): ChatMessage[] {
 
 export class AgentRuntime {
   private referenceSites: string;
+  private showParenText: boolean;
 
   constructor(private readonly config: AgentRuntimeConfig) {
     this.referenceSites = config.referenceSites ?? "";
+    this.showParenText = config.showParenText ?? true;
   }
 
   private pluginTimeoutMs(): number {
     return this.config.pluginTimeoutMs ?? 15000;
   }
 
+  /** 现读设置：设置页改了温度不用重启即生效。 */
+  private temperature(): number | undefined {
+    return this.config.getTemperature?.() ?? undefined;
+  }
+
   setReferenceSites(referenceSites: string): void {
     this.referenceSites = referenceSites;
+  }
+
+  setShowParenText(show: boolean): void {
+    this.showParenText = show;
   }
 
   setPersona(persona: PersonaConfig): void {
@@ -295,9 +318,6 @@ export class AgentRuntime {
     );
     const webTools = tools.some((tool) => tool.function.name === "web_search");
     const desk = body.workspace === "desk";
-    /** 人设输出层只挂桌宠；工作台与兜底句一律原样出口。 */
-    const rewriter: SentenceRewriter | undefined =
-      !desk && this.config.expression?.available() ? this.config.expression : undefined;
     let turnUsage: LlmUsage | undefined;
     let assessment: EmotionAssessment | null = null;
     const captureEmotion = (value: EmotionAssessment | null): void => {
@@ -321,7 +341,8 @@ export class AgentRuntime {
       ? false
       : imageRetrieval
         ? !desk && imageRetrieval.web && webTools
-        : !visualOnly && !desk && !chitchat && !noteQuestion && webTools;
+        : !visualOnly && !desk && !noteQuestion && webTools && petKeepsWebTools(message);
+    const petWechat = !desk && /微信|未读|wxid/i.test(message);
     const web = wantsLocalFile || glance
       ? false
       : imageRetrieval
@@ -345,6 +366,9 @@ export class AgentRuntime {
       : tools.filter((tool) => {
           const name = tool.function.name;
           if (name === "search_knowledge") {
+            return false;
+          }
+          if (name === "wechat_digest" || (name.startsWith("wechat_") && !petWechat)) {
             return false;
           }
           if ((name === "web_search" || name === "web_fetch") && !petCanSearch) {
@@ -511,6 +535,9 @@ export class AgentRuntime {
         noteQuestion
       }) }
     ];
+    if (this.showParenText && !desk) {
+      promptMessages.push({ role: "system", content: PAREN_STYLE_PROMPT });
+    }
     if (petCanSearch) {
       promptMessages.push({ role: "system", content: PET_ANSWER_PROMPT });
     }
@@ -653,7 +680,7 @@ export class AgentRuntime {
           mcpReadRetry = false;
           canvasFailed = false;
           canvasFailDetail = "";
-          const planTimeoutMs = desk ? 0 : 18000;
+          const planTimeoutMs = desk ? 0 : 30000;
           let complete: Awaited<ReturnType<LlmClient["completeChat"]>>;
           try {
             complete = await withTimeout(
@@ -738,8 +765,7 @@ export class AgentRuntime {
                   this.config.persona,
                   complete.content,
                   captureEmotion,
-                  rewriter,
-                  extra?.signal
+                  this.showParenText
                 );
                 yield doneEvent(turnUsage, assessment ?? undefined);
                 return;
@@ -856,6 +882,18 @@ export class AgentRuntime {
           event: "progress",
           data: { phase: "tool_done", name: "plan", detail: message, ok: false }
         };
+        // 规划就超时了，后面再补答只会让老师干等；直接给短句收尾。
+        if (isAbortTimeout(error) || /超时/.test(message)) {
+          for await (const event of emitText(
+            this.config.persona,
+            timeoutSpeakFallback(webBody),
+            captureEmotion
+          )) {
+            yield event;
+          }
+          yield doneEvent(turnUsage, assessment ?? undefined);
+          return;
+        }
       }
     }
     if (
@@ -1061,7 +1099,13 @@ export class AgentRuntime {
                 }
               ],
               [],
-              { timeoutMs: 18000, enableSearch: false, purpose: "chat", sessionId }
+              {
+                timeoutMs: 18000,
+                enableSearch: false,
+                purpose: "chat",
+                sessionId,
+                temperature: this.temperature()
+              }
             ),
             20000,
             "补答超时"
@@ -1076,8 +1120,7 @@ export class AgentRuntime {
               this.config.persona,
               text,
               captureEmotion,
-              rewriter,
-              extra?.signal
+              this.showParenText
             )) {
               spoke += 1;
               yield event;
@@ -1099,7 +1142,8 @@ export class AgentRuntime {
             false,
             speakTimeoutMs,
             captureEmotion,
-            rewriter
+            this.showParenText,
+            this.temperature()
           )) {
             if (event.event === "sentence") {
               spoke += 1;
@@ -1134,7 +1178,8 @@ export class AgentRuntime {
               timeoutMs: desk ? 45000 : 18000,
               enableSearch: false,
               purpose: "chat",
-              sessionId
+              sessionId,
+              temperature: this.temperature()
             }),
             desk ? 50000 : 20000,
             "补答超时"
@@ -1149,8 +1194,7 @@ export class AgentRuntime {
               this.config.persona,
               text,
               captureEmotion,
-              rewriter,
-              extra?.signal
+              this.showParenText
             )) {
               spoke += 1;
               yield event;

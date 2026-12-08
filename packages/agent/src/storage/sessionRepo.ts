@@ -221,25 +221,26 @@ export class SessionRepo {
   async listSessions(
     limit = 30,
     kind: SessionKind = "chat",
-    opts?: { characterId?: string | null }
+    opts?: { characterId?: string | null; offset?: number }
   ): Promise<SessionItem[]> {
     const safeLimit = Math.max(1, Math.min(limit, 100));
+    const safeOffset = Math.max(0, Math.floor(opts?.offset ?? 0));
     const sessionKind: SessionKind = kind === "desk" ? "desk" : "chat";
     const characterId = opts?.characterId;
     if (characterId === null) {
       const rows = this.db
         .prepare(
-          `SELECT * FROM sessions WHERE kind = ? ORDER BY COALESCE(last_message_at, updated_at) DESC LIMIT ?`
+          `SELECT * FROM sessions WHERE kind = ? ORDER BY COALESCE(last_message_at, updated_at) DESC LIMIT ? OFFSET ?`
         )
-        .all(sessionKind, safeLimit) as unknown as Record<string, unknown>[];
+        .all(sessionKind, safeLimit, safeOffset) as unknown as Record<string, unknown>[];
       return rows.map((row) => mapSessionRow(row));
     }
     const owner = (characterId ?? BUILTIN_CHARACTER_ID).trim() || BUILTIN_CHARACTER_ID;
     const rows = this.db
       .prepare(
-        `SELECT * FROM sessions WHERE kind = ? AND character_id = ? ORDER BY COALESCE(last_message_at, updated_at) DESC LIMIT ?`
+        `SELECT * FROM sessions WHERE kind = ? AND character_id = ? ORDER BY COALESCE(last_message_at, updated_at) DESC LIMIT ? OFFSET ?`
       )
-      .all(sessionKind, owner, safeLimit) as unknown as Record<string, unknown>[];
+      .all(sessionKind, owner, safeLimit, safeOffset) as unknown as Record<string, unknown>[];
     return rows.map((row) => mapSessionRow(row));
   }
 
@@ -250,6 +251,19 @@ export class SessionRepo {
       .prepare(`SELECT id FROM sessions WHERE character_id = ?`)
       .all(owner) as unknown as Array<{ id?: string }>;
     return rows.map((row) => String(row.id)).filter(Boolean);
+  }
+
+  /** 会话回放用：不设条数上限，返回该会话全部消息。 */
+  async listAllMessages(sessionId: string): Promise<SessionMessage[]> {
+    const rows = this.db
+      .prepare(
+        `SELECT m.*, (
+           SELECT COUNT(*) FROM message_images i WHERE i.message_id = m.id
+         ) AS image_count
+         FROM messages m WHERE m.session_id = ? ORDER BY m.created_at ASC, m.id ASC`
+      )
+      .all(sessionId) as unknown as Record<string, unknown>[];
+    return rows.map((row) => mapMessageRow(row));
   }
 
   async listMessages(sessionId: string, limit = 120): Promise<SessionMessage[]> {    const safeLimit = Math.max(1, Math.min(limit, 400));

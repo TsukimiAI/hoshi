@@ -26,6 +26,8 @@ export function loadPersona(personaPath: string): PersonaConfig {
     thinkingEmotion: string;
     emotions: string[];
     sprites: Record<string, string>;
+    /** 额外提示词文件名（可选）；留空或不写则不拼接。 */
+    extraPrompt?: string;
   };
 
   if (!isEmotion(raw.defaultEmotion)) {
@@ -60,10 +62,15 @@ export function loadPersona(personaPath: string): PersonaConfig {
     sprites[emotion] = absPath;
   }
 
+  const extraFile = raw.extraPrompt?.trim();
+  const extraPath = extraFile ? resolve(baseDir, extraFile) : null;
+  const extraPrompt = extraPath && existsSync(extraPath) ? readFileSync(extraPath, "utf8").trim() : "";
+  const systemPrompt = extraPrompt ? `${raw.systemPrompt}\n\n${extraPrompt}` : raw.systemPrompt;
+
   return {
     id: raw.id,
     name: raw.name,
-    systemPrompt: raw.systemPrompt,
+    systemPrompt,
     defaultEmotion: raw.defaultEmotion,
     thinkingEmotion: raw.thinkingEmotion,
     emotions,

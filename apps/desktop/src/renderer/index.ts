@@ -266,11 +266,14 @@ async function bootstrap() {
   } catch {
     ttsEnabled = true;
   }
+  const SESSION_PAGE_SIZE = 30;
   const sessionsState = {
     items: [] as SessionItem[],
     activeId: "" as string,
     scope: "character" as "character" | "all",
-    readonly: false
+    readonly: false,
+    hasMore: false,
+    loadingMore: false
   };
   const spriteCache = new Map<Emotion, string>();
   const FADE_ANIMATION_MS = 1800;
@@ -321,7 +324,7 @@ async function bootstrap() {
     if (first) {
       bubble.classList.remove("reply-enter");
     }
-    bubble.textContent = text;
+    setBubbleText(bubble, text);
     replies.scrollTop = replies.scrollHeight;
     await setPetEmotion(hoshi, pet, emotion, spriteCache);
   };
@@ -776,16 +779,44 @@ async function bootstrap() {
       const detail = await hoshi.listSessionMessages(sessionId);
       sessionsState.readonly = sessionsState.scope === "all" || detail.readonly === true;
       applyReadonlyState();
-      const lastAssistant = detail.messages
-        .filter((msg) => msg.role === "assistant")
-        .slice(-3);
-      for (const message of lastAssistant) {
-        appendStaticBubble(replies, stripVisibleEmotionMarks(message.content));
+      for (const message of detail.messages) {
+        if (message.role !== "user" && message.role !== "assistant") {
+          continue;
+        }
+        appendHistoryBubble(replies, message.content, message.role);
       }
+      replies.scrollTop = replies.scrollHeight;
       status.textContent = sessionsState.readonly ? "只读会话" : "就绪";
       showChatPanel();
     } catch {
       status.textContent = "错误: 会话读取失败";
+    }
+  };
+  const loadMoreSessions = async (): Promise<void> => {
+    if (sessionsState.loadingMore || !sessionsState.hasMore) {
+      return;
+    }
+    sessionsState.loadingMore = true;
+    renderSessions();
+    try {
+      const more = await hoshi.listSessions(
+        "chat",
+        sessionsState.scope,
+        sessionsState.items.length,
+        SESSION_PAGE_SIZE
+      );
+      const known = new Set(sessionsState.items.map((item) => item.id));
+      for (const session of more) {
+        if (!known.has(session.id)) {
+          sessionsState.items.push(session);
+        }
+      }
+      sessionsState.hasMore = more.length >= SESSION_PAGE_SIZE;
+    } catch {
+      status.textContent = "错误: 会话列表读取失败";
+    } finally {
+      sessionsState.loadingMore = false;
+      renderSessions();
     }
   };
   const renderSessions = (): void => {
@@ -834,9 +865,22 @@ async function bootstrap() {
         })
       );
     }
+    if (sessionsState.hasMore) {
+      const more = document.createElement("button");
+      more.type = "button";
+      more.className = "session-more";
+      more.textContent = sessionsState.loadingMore ? "加载中…" : "加载更多";
+      more.disabled = sessionsState.loadingMore;
+      more.addEventListener("click", () => {
+        void loadMoreSessions();
+      });
+      sessionsList.appendChild(more);
+    }
   };
   const refreshSessions = async (): Promise<void> => {
-    sessionsState.items = await hoshi.listSessions("chat", sessionsState.scope);
+    sessionsState.loadingMore = false;
+    sessionsState.items = await hoshi.listSessions("chat", sessionsState.scope, 0, SESSION_PAGE_SIZE);
+    sessionsState.hasMore = sessionsState.items.length >= SESSION_PAGE_SIZE;
     if (!sessionsState.activeId && sessionsState.items.length > 0) {
       sessionsState.activeId = sessionsState.items[0].id;
     }

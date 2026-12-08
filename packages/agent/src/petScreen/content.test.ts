@@ -34,6 +34,20 @@ describe("matchGlanceInterval", () => {
     ).toBe("interval-1");
   });
 
+  it("附和和纯指代算接话，带内容的短句不算", () => {
+    expect(continuesGlance("嗯")).toBe(true);
+    expect(continuesGlance("继续")).toBe(true);
+    expect(continuesGlance("所以呢")).toBe(true);
+    expect(continuesGlance("是吗")).toBe(true);
+    expect(continuesGlance("好的")).toBe(true);
+    expect(continuesGlance("这个呢")).toBe(true);
+    expect(continuesGlance("刚才那个")).toBe(true);
+    expect(continuesGlance("你晚饭吃了吗")).toBe(false);
+    expect(continuesGlance("我们去吃饭好不好")).toBe(false);
+    expect(continuesGlance("你好")).toBe(false);
+    expect(continuesGlance("那里呢")).toBe(false);
+  });
+
   it("屏幕关闭、别的会话、旧区间和普通话题都不进入", () => {
     expect(continuesGlance("今天吃什么")).toBe(false);
     expect(continuesGlance("帮我解释一下")).toBe(false);

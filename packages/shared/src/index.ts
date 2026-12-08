@@ -11,3 +11,4 @@ export * from "./canvas";
 export * from "./knowledge";
 export * from "./petScreen";
 export * from "./voice";
+export * from "./wechat";

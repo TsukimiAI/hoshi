@@ -22,18 +22,74 @@ export function isScreenTurn(message: string): boolean {
   return SCREEN_TURN_RE.test(message);
 }
 
+const GLANCE_VETO_RE = /帮我|解释|是什么|为什么|怎么/;
+
+const GLANCE_PUNCT_RE = /[。！？!?，,~～]+$/u;
+
+const GLANCE_PARTICLE_RE = /[吗吧呢啊呀]+$/u;
+
+const GLANCE_WHITELIST = new Set([
+  "嗯",
+  "嗯嗯",
+  "啊",
+  "哦",
+  "噢",
+  "好",
+  "好的",
+  "行",
+  "是",
+  "是的",
+  "对",
+  "继续",
+  "然后",
+  "懂了",
+  "然后呢",
+  "所以呢",
+  "接着说",
+  "说下去",
+  "真的",
+  "真的吗",
+  "真的假的",
+  "你又懂了",
+  "你说得对",
+  "你说的对"
+]);
+
+const GLANCE_TOKENS = ["刚才", "这个", "那个", "这样", "那样", "说的", "你", "这", "那", "的", "啊", "呀", "呢", "吧", "吗", "哦"];
+
+function isPureGlance(text: string): boolean {
+  if (text.length > 8) {
+    return false;
+  }
+  let index = 0;
+  while (index < text.length) {
+    const rest = text.slice(index);
+    const token = GLANCE_TOKENS.find((item) => rest.startsWith(item));
+    if (!token) {
+      return false;
+    }
+    index += token.length;
+  }
+  return true;
+}
+
 export function continuesGlance(message: string): boolean {
   const text = message.replace(/\s+/g, "").trim();
   if (!text || text.length > 24) {
     return false;
   }
-  if (/帮我|解释|是什么|为什么|怎么/.test(text)) {
+  if (GLANCE_VETO_RE.test(text) || SCREEN_TURN_RE.test(text)) {
     return false;
   }
-  if (SCREEN_TURN_RE.test(text)) {
-    return false;
+  const punctuated = text.replace(GLANCE_PUNCT_RE, "");
+  if (GLANCE_WHITELIST.has(punctuated)) {
+    return true;
   }
-  return /你|这|那|刚才|真的|吗|吧|呢|懂/.test(text);
+  const core = punctuated.replace(GLANCE_PARTICLE_RE, "");
+  if (core && GLANCE_WHITELIST.has(core)) {
+    return true;
+  }
+  return isPureGlance(text);
 }
 
 export function matchGlanceInterval(input: {

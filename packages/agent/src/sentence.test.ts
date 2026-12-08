@@ -27,6 +27,12 @@ describe("SentenceSplitter", () => {
     expect(splitter.push('好呀。#emotion_state#{"user":{"label":"happy"}}')).toEqual(["好呀。"]);
   });
 
+  it("丢掉 think 块，不进句子", () => {
+    const splitter = new SentenceSplitter();
+    expect(splitter.push("前面。<think>先想称呼</think>老师好。")).toEqual(["前面。"]);
+    expect(splitter.flush()).toEqual(["老师好。"]);
+  });
+
   it("丢弃 tool_call 块且不把残段当句子", () => {
     const splitter = new SentenceSplitter();
     expect(splitter.push("前面。")).toEqual([]);
@@ -69,6 +75,36 @@ describe("SentenceSplitter", () => {
       "大概在15~20°C之间浮动，老师出门前再看一眼。"
     ]);
     expect(range.flush()).toEqual(["下一句。"]);
+  });
+
+  it("括号内的句号不切句", () => {
+    const splitter = new SentenceSplitter(true);
+    expect(splitter.push("（她把书合上。看向窗外。）老师好。下一句。")).toEqual([
+      "（她把书合上。看向窗外。）老师好。"
+    ]);
+    expect(splitter.flush()).toEqual(["下一句。"]);
+  });
+
+  it("括号被 chunk 切开时也不切句", () => {
+    const splitter = new SentenceSplitter(true);
+    expect(splitter.push("（她把书合上。")).toEqual([]);
+    expect(splitter.push("看向窗外。）老师好。下一句。")).toEqual([
+      "（她把书合上。看向窗外。）老师好。"
+    ]);
+  });
+
+  it("未闭合括号在 flush 时照常吐出", () => {
+    const splitter = new SentenceSplitter(true);
+    expect(splitter.push("（她把书合上。")).toEqual([]);
+    expect(splitter.flush()).toEqual(["（她把书合上。"]);
+  });
+
+  it("默认不开启，括号内句号照旧切句", () => {
+    const splitter = new SentenceSplitter();
+    expect(splitter.push("（她把书合上。看向窗外。）老师好。")).toEqual([
+      "（她把书合上。",
+      "看向窗外。"
+    ]);
   });
 
   it("不把版本号小数点当句号", () => {

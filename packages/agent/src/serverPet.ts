@@ -147,7 +147,11 @@ export async function handlePet(
             vision: ctx.vision,
             signal: glanceAbort.signal,
             slot: ctx.petSlot,
-            completeChat: (messages) => ctx.llm.completeChat(messages, [], { timeoutMs: 60_000 }),
+            completeChat: (messages) =>
+              ctx.llm.completeChat(messages, [], {
+                timeoutMs: 60_000,
+                temperature: settings.model.temperature ?? undefined
+              }),
             appendMessage: (row) => ctx.repo.appendMessage(row)
           });
           for (const event of events) {

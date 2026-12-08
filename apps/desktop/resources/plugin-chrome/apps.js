@@ -123,6 +123,8 @@ function openApp(item) {
         window.mountHoshiMusic(view);
       } else if (info.template === "schedule") {
         window.mountHoshiSchedule(view);
+      } else if (info.template === "todo") {
+        window.mountHoshiTodo(view);
       } else {
         window.mountHoshiPlayer(view);
       }

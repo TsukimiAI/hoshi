@@ -7,10 +7,10 @@ import type {
 } from "@hoshi/shared";
 import { isAbortTimeout, mergeTimeoutSignal, type LlmMessage } from "./llm/openai";
 import { resolveSentenceEmotion } from "./emotion";
-import { EMOTION_STATE_MARKER, EmotionStateCollector } from "./emotionState";
+import { EmotionStateCollector } from "./emotionState";
 import type { PersonaConfig } from "./persona";
 import { DESK_CRITIC_PROMPT, DESK_FORM_PROMPT, parseDeskCanvasChoice, parseDeskCritic, type DeskCanvasChoice } from "./retrieval/plan";
-import { EMOTION_MARK_RE, hasSpeechContent, SentenceSplitter } from "./sentence";
+import { hasSpeechContent, SentenceSplitter } from "./sentence";
 import type { LlmClient } from "./runtime";
 import { looksLikeInternalCanvasTalk, withTimeout } from "./runtimeFormat";
 import { stripParenText } from "./voice/ttsText";
@@ -90,156 +90,149 @@ export async function reviewCanvas(
   }
 }
 
-/** 人设输出层接口；实现方失败时返回 null，句子层回落原文。 */
-export interface SentenceRewriter {
-  rewrite(text: string, signal?: AbortSignal): Promise<string | null>;
-}
-
-export interface ResolvedSentence {
+interface ResolvedSentence {
   text: string;
   emotion: Emotion;
 }
 
 /** 去掉括号动作、空白与内部口播；不达标返回 null。 */
-function sanitizeSpoken(text: string): string | null {
-  // 角色常用（）写动作神态；气泡和语音都不该带上，术语/译名括号保留。
-  const cleaned = stripParenText(text, "auto").replace(/[ \t]{2,}/g, " ").trim();
+function sanitizeSpoken(text: string, keepParenText: boolean): string | null {
+  // 角色常用（）写动作神态；气泡按设置决定留不留，语音侧由 stripParenText 单独处理。
+  const kept = keepParenText ? text : stripParenText(text, "auto");
+  const cleaned = kept.replace(/[ \t]{2,}/g, " ").trim();
   if (!cleaned || !hasSpeechContent(cleaned) || looksLikeInternalCanvasTalk(cleaned)) {
     return null;
   }
   return cleaned;
 }
 
-/**
- * 改写层可能会自己追加情绪标记（人设里写过 ⟦emotion⟧ 约定）或复述 #emotion_state#。
- * 情绪只认原文，这里把标记整段削掉，别让它们进气泡和语音。
- */
-function stripMarks(text: string): string {
-  const cut = text.indexOf(EMOTION_STATE_MARKER);
-  const body = cut >= 0 ? text.slice(0, cut) : text;
-  return body.replace(EMOTION_MARK_RE, "").replace(/[ \t]{2,}/g, " ");
-}
-
-function resolveSentence(persona: PersonaConfig, sentence: string): ResolvedSentence | null {
+function resolveSentence(persona: PersonaConfig, sentence: string, keepParenText: boolean): ResolvedSentence | null {
   const parsed = resolveSentenceEmotion(sentence, persona.defaultEmotion);
-  const text = sanitizeSpoken(parsed.text);
-  return text ? { text, emotion: parsed.emotion } : null;
+  const text = sanitizeSpoken(parsed.text, keepParenText);
+  if (!text) {
+    return null;
+  }
+  // 只有动作没有台词时不出气泡；关掉括号描写时这类句子本来就被剥空了。
+  if (keepParenText && !hasSpeechContent(text.replace(/[（(][^（）()]*[）)]/g, ""))) {
+    return null;
+  }
+  return { text, emotion: parsed.emotion };
 }
 
 function sentenceEvent(text: string, emotion: Emotion, index: number): SentenceEvent {
   return { event: "sentence", data: { text, emotion, index } };
 }
 
-function toSentence(persona: PersonaConfig, sentence: string, index: number): SentenceEvent | null {
-  const item = resolveSentence(persona, sentence);
-  return item ? sentenceEvent(item.text, item.emotion, index) : null;
+const REASONING_CUE =
+  /the user is saying|let me (?:think|draft|reconsider|keep)|emotion tags?|emotion state|bracket description|first sentence|second sentence|text_recent_context|companion_inference|user_explicit|playful tease|should react|flustered|teasing me about|need to check|after body|last line flips|that fits the character|labels available|embarrassment|indignant|\bpout\b|embarrassed by|keep it \d|spoken tone|first person|adjacent sentences|marker format|称呼一轮|思维过程|情绪标记|maybe\s*[（(]|something\s*[:：]|bracket\s*[:：]|^emotion\b|^format\s*[:：]|^hmm[,，]|^wait[,，]|^actually\b|\bis \d+ characters\b|[（(][^）)]{1,24}[）)]\s*or\s*[（(]/i;
+
+function cjkCount(text: string): number {
+  return text.match(/[\u4e00-\u9fff]/g)?.length ?? 0;
 }
 
-/** 按情绪一致、句数与字数上限把已解析句子聚成段，供改写层逐段调用。 */
-export function packSentences(
-  items: ResolvedSentence[],
-  maxSentences = 2,
-  maxChars = 100
-): ResolvedSentence[][] {
-  const groups: ResolvedSentence[][] = [];
-  let current: ResolvedSentence[] = [];
-  let chars = 0;
-  for (const item of items) {
-    const emotionBreak = current.length > 0 && current[0].emotion !== item.emotion;
-    const overflow = current.length >= maxSentences || chars + item.text.length > maxChars;
-    if (current.length > 0 && (emotionBreak || overflow)) {
-      groups.push(current);
-      current = [];
-      chars = 0;
-    }
-    current.push(item);
-    chars += item.text.length;
-  }
-  if (current.length > 0) {
-    groups.push(current);
-  }
-  return groups;
+function latinCount(text: string): number {
+  return text.match(/[A-Za-z]/g)?.length ?? 0;
 }
 
-const EXPRESSION_BATCH_CHARS = 100;
+function peelReasoningLead(text: string): string {
+  const match = text.match(/^([^（(\u4e00-\u9fff]{1,180})(?=[（(\u4e00-\u9fff])/);
+  if (!match) {
+    return text;
+  }
+  const lead = match[1];
+  if (latinCount(lead) < 4 || !REASONING_CUE.test(text.slice(0, lead.length + 1))) {
+    return text;
+  }
+  return text.slice(lead.length).trim();
+}
 
-/**
- * 改写层驱动器：保留原句情绪，逐段串行改写。
- * 第一段只放一句压首字延迟；改写不达标就整段回落原文。
- */
-class ExpressionSpeaker {
-  private buffer: ResolvedSentence[] = [];
-  private flushed = 0;
+function isReasoningSentence(text: string, inLeak: boolean): boolean {
+  const cjk = cjkCount(text);
+  const latin = latinCount(text);
+  if (REASONING_CUE.test(text) && !(cjk >= 8 && cjk >= latin)) {
+    return true;
+  }
+  return inLeak && cjk === 0 && latin > 0;
+}
 
-  constructor(
-    private readonly persona: PersonaConfig,
-    private readonly rewriter: SentenceRewriter,
-    private readonly signal: AbortSignal | undefined,
-    private readonly nextIndex: () => number
-  ) {}
+/** 模型把写回复的草稿漏进正文时，只留最后一段台词。正常中文回复原样往下送。 */
+class ReasoningLeakGate {
+  private seen = false;
+  private current: string[] = [];
+  private candidate: string[] = [];
 
-  async push(raw: string): Promise<SentenceEvent[]> {
-    const item = resolveSentence(this.persona, raw);
-    if (!item) {
+  push(raw: string): string[] {
+    const trimmed = raw.trim();
+    if (!trimmed) {
       return [];
     }
-    this.buffer.push(item);
-    const limit = this.flushed === 0 ? 1 : 2;
-    const groups = packSentences(this.buffer, limit, EXPRESSION_BATCH_CHARS);
-    if (groups.length < 2) {
+    const text = peelReasoningLead(trimmed);
+    if (!text) {
       return [];
     }
-    const ready = groups[0];
-    this.buffer = groups.slice(1).flat();
-    return this.speak(ready);
-  }
-
-  async flush(): Promise<SentenceEvent[]> {
-    const ready = this.buffer;
-    this.buffer = [];
-    return ready.length > 0 ? this.speak(ready) : [];
-  }
-
-  /** 单句收尾（情绪标记之后残留的正文），不参与聚段。 */
-  async settle(raw: string): Promise<SentenceEvent[]> {
-    const item = resolveSentence(this.persona, raw);
-    return item ? this.speak([item]) : [];
-  }
-
-  private async speak(items: ResolvedSentence[]): Promise<SentenceEvent[]> {
-    const draft = items.map((item) => item.text).join("");
-    const emotion = items[0].emotion;
-    this.flushed += items.length;
-    const rewritten = await this.attempt(draft);
-    const target = rewritten ?? draft;
-    const splitter = new SentenceSplitter();
-    const out: SentenceEvent[] = [];
-    for (const piece of [...splitter.push(target), ...splitter.flush()]) {
-      const cleaned = sanitizeSpoken(stripMarks(piece));
-      if (cleaned) {
-        out.push(sentenceEvent(cleaned, emotion, this.nextIndex()));
-      }
+    const fromLead = text !== trimmed;
+    if (fromLead && !isReasoningSentence(text, true)) {
+      this.seen = true;
+      this.current.push(text);
+      return [];
     }
-    if (out.length === 0) {
-      // 改写结果出不了句（例如只剩动作描写），回落原文。
-      for (const item of items) {
-        out.push(sentenceEvent(item.text, emotion, this.nextIndex()));
+    if (fromLead || isReasoningSentence(text, this.seen)) {
+      this.seen = true;
+      if (this.current.length > 0) {
+        this.candidate = this.current;
+        this.current = [];
       }
+      return [];
     }
+    if (!this.seen) {
+      return [text];
+    }
+    this.current.push(text);
+    return [];
+  }
+
+  flush(): string[] {
+    if (!this.seen) {
+      return [];
+    }
+    const out = this.current.length > 0 ? this.current : this.candidate;
+    this.current = [];
+    this.candidate = [];
+    this.seen = false;
     return out;
   }
+}
 
-  /** 改写层任何异常都不该打断这一轮，一律当没改写。 */
-  private async attempt(draft: string): Promise<string | null> {
-    if (this.signal?.aborted) {
-      return null;
-    }
-    try {
-      return await this.rewriter.rewrite(draft, this.signal);
-    } catch {
-      return null;
-    }
+function* gateSentences(
+  gate: ReasoningLeakGate,
+  persona: PersonaConfig,
+  pieces: string[],
+  indexRef: { index: number },
+  keepParenText: boolean,
+  flush: boolean
+): Generator<AgentEvent> {
+  const texts = pieces.flatMap((piece) => gate.push(piece));
+  if (flush) {
+    texts.push(...gate.flush());
   }
+  for (const text of texts) {
+    const event = toSentence(persona, text, indexRef.index, keepParenText);
+    if (!event) {
+      continue;
+    }
+    indexRef.index += 1;
+    yield event;
+  }
+}
+
+function toSentence(
+  persona: PersonaConfig,
+  sentence: string,
+  index: number,
+  keepParenText: boolean
+): SentenceEvent | null {
+  const item = resolveSentence(persona, sentence, keepParenText);
+  return item ? sentenceEvent(item.text, item.emotion, index) : null;
 }
 
 export async function* streamSentences(
@@ -252,23 +245,21 @@ export async function* streamSentences(
   enableSearch = true,
   timeoutMs = 90000,
   onEmotionState?: (assessment: EmotionAssessment | null) => void,
-  rewriter?: SentenceRewriter
+  keepParenText = false,
+  temperature?: number
 ): AsyncGenerator<AgentEvent> {
-  const splitter = new SentenceSplitter();
+  const splitter = new SentenceSplitter(keepParenText);
   const collector = new EmotionStateCollector();
-  let index = 0;
-  const speaker = rewriter
-    ? new ExpressionSpeaker(persona, rewriter, signal, () => {
-        const current = index;
-        index += 1;
-        return current;
-      })
-    : null;
+  const gate = new ReasoningLeakGate();
+  const indexRef = { index: 0 };
+  const take = (pieces: string[], flush: boolean): Generator<AgentEvent> =>
+    gateSentences(gate, persona, pieces, indexRef, keepParenText, flush);
   try {
     for await (const part of llm.streamChat(messages, mergeTimeoutSignal(timeoutMs, signal), {
       purpose: "chat",
       sessionId,
-      enableSearch
+      enableSearch,
+      temperature
     })) {
       if (signal?.aborted) {
         // 用户打断：已收到的句子照常收尾，情绪标记不能丢。
@@ -279,16 +270,9 @@ export async function* streamSentences(
         continue;
       }
       for (const sentence of splitter.push(part.text)) {
-        if (speaker) {
-          for (const event of await speaker.push(collector.feed(sentence))) {
-            yield event;
-          }
-          continue;
-        }
-        const event = toSentence(persona, collector.feed(sentence), index);
-        if (event) {
-          index += 1;
-          yield event;
+        const spoken = collector.feed(sentence).trim();
+        if (spoken) {
+          yield* take([spoken], false);
         }
       }
     }
@@ -301,34 +285,18 @@ export async function* streamSentences(
       throw error;
     }
   }
+  const pending: string[] = [];
   for (const sentence of splitter.flush()) {
-    if (speaker) {
-      for (const event of await speaker.push(collector.feed(sentence))) {
-        yield event;
-      }
-      continue;
-    }
-    const event = toSentence(persona, collector.feed(sentence), index);
-    if (event) {
-      index += 1;
-      yield event;
+    const spoken = collector.feed(sentence).trim();
+    if (spoken) {
+      pending.push(spoken);
     }
   }
   const tail = collector.finish();
-  if (speaker) {
-    for (const event of await speaker.flush()) {
-      yield event;
-    }
-    for (const event of await speaker.settle(tail.speech)) {
-      yield event;
-    }
-  } else {
-    const tailEvent = toSentence(persona, tail.speech, index);
-    if (tailEvent) {
-      index += 1;
-      yield tailEvent;
-    }
+  if (tail.speech.trim()) {
+    pending.push(tail.speech.trim());
   }
+  yield* take(pending, true);
   onEmotionState?.(tail.assessment);
 }
 
@@ -336,59 +304,24 @@ export async function* emitText(
   persona: PersonaConfig,
   text: string,
   onEmotionState?: (assessment: EmotionAssessment | null) => void,
-  rewriter?: SentenceRewriter,
-  signal?: AbortSignal
+  keepParenText = false
 ): AsyncGenerator<AgentEvent> {
-  const splitter = new SentenceSplitter();
+  const splitter = new SentenceSplitter(keepParenText);
   const collector = new EmotionStateCollector();
-  let index = 0;
-  const speaker = rewriter
-    ? new ExpressionSpeaker(persona, rewriter, signal, () => {
-        const current = index;
-        index += 1;
-        return current;
-      })
-    : null;
-  for (const sentence of splitter.push(collector.feed(text))) {
-    if (speaker) {
-      for (const event of await speaker.push(sentence)) {
-        yield event;
-      }
-      continue;
-    }
-    const event = toSentence(persona, sentence, index);
-    if (event) {
-      index += 1;
-      yield event;
-    }
-  }
-  for (const sentence of splitter.flush()) {
-    if (speaker) {
-      for (const event of await speaker.push(sentence)) {
-        yield event;
-      }
-      continue;
-    }
-    const event = toSentence(persona, sentence, index);
-    if (event) {
-      index += 1;
-      yield event;
+  const gate = new ReasoningLeakGate();
+  const indexRef = { index: 0 };
+  const pending: string[] = [];
+  const spoken = collector.feed(text);
+  for (const sentence of [...splitter.push(spoken), ...splitter.flush()]) {
+    const piece = sentence.trim();
+    if (piece) {
+      pending.push(piece);
     }
   }
   const tail = collector.finish();
-  if (speaker) {
-    for (const event of await speaker.flush()) {
-      yield event;
-    }
-    for (const event of await speaker.settle(tail.speech)) {
-      yield event;
-    }
-  } else {
-    const tailEvent = toSentence(persona, tail.speech, index);
-    if (tailEvent) {
-      index += 1;
-      yield tailEvent;
-    }
+  if (tail.speech.trim()) {
+    pending.push(tail.speech.trim());
   }
+  yield* gateSentences(gate, persona, pending, indexRef, keepParenText, true);
   onEmotionState?.(tail.assessment);
 }

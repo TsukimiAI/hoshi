@@ -311,6 +311,76 @@
     .app-view #list button { display: block; width: 100%; text-align: left; margin: 0 0 6px; }
     .app-view #deco { position: absolute; inset: 0; pointer-events: none; overflow: hidden; }
     .app-view #deco img, .app-view #deco span { position: absolute; pointer-events: none; }
+    .todo-app {
+      position: absolute; inset: 0; display: flex; flex-direction: column;
+      background: #f5f5f7; color: #1d1d1f; overflow: hidden;
+    }
+    .todo-tabs {
+      display: flex; align-items: center; gap: 6px; padding: 8px 12px 6px; flex-shrink: 0;
+      background: #f5f5f7; border-bottom: 1px solid rgba(0,0,0,0.06);
+    }
+    .todo-tab {
+      border: none; background: transparent; color: #8e8e93; cursor: pointer;
+      font-size: 13px; font-weight: 600; padding: 4px 8px; border-radius: 8px;
+    }
+    .todo-tab.is-on { color: #1d1d1f; background: rgba(0,0,0,0.06); }
+    .todo-tabs-spacer { flex: 1; }
+    .app-view .todo-sync {
+      border: none; border-radius: 8px; padding: 5px 12px; font-size: 12px; font-weight: 600;
+      background: #34c759; color: #fff; cursor: pointer;
+    }
+    .app-view .todo-sync:disabled { opacity: 0.6; cursor: default; }
+    .todo-page { flex: 1; min-height: 0; display: flex; flex-direction: column; padding: 8px 12px; }
+    .todo-page[hidden] { display: none !important; }
+    .todo-meta { font-size: 11px; color: #8e8e93; margin: 0 2px 8px; flex-shrink: 0; }
+    .todo-meta.is-error { color: #ff3b30; }
+    .todo-list { flex: 1; min-height: 0; overflow: auto; display: flex; flex-direction: column; gap: 6px; }
+    .todo-row {
+      display: flex; gap: 8px; align-items: flex-start; background: #fff;
+      border-radius: 10px; padding: 9px 10px; cursor: pointer;
+    }
+    .todo-row input { margin: 2px 0 0; accent-color: #34c759; flex-shrink: 0; }
+    .todo-row-body { display: flex; flex-direction: column; gap: 2px; min-width: 0; flex: 1; }
+    .todo-row-title { font-size: 13px; line-height: 1.35; word-break: break-word; }
+    .todo-row.is-done .todo-row-title { color: #8e8e93; text-decoration: line-through; }
+    .todo-row.is-high { box-shadow: inset 3px 0 0 #ff3b30; }
+    .todo-row-hint { font-size: 11px; color: #8e8e93; }
+    .todo-section { font-size: 12px; font-weight: 600; color: #8e8e93; margin: 10px 2px 0; }
+    .todo-day { font-size: 11px; color: #8e8e93; margin: 6px 2px 0; }
+    .todo-empty {
+      flex: 1; display: flex; flex-direction: column; align-items: center; justify-content: center;
+      color: #8e8e93; font-size: 13px; gap: 4px; text-align: center; line-height: 1.5;
+    }
+    .todo-empty[hidden] { display: none !important; }
+    .todo-empty span { font-size: 11px; }
+    .todo-search { display: flex; align-items: center; gap: 8px; flex-shrink: 0; margin-bottom: 8px; }
+    .todo-search-input {
+      flex: 1; min-width: 0; border: none; border-radius: 9px; padding: 6px 10px;
+      font-size: 12px; background: #fff; color: #1d1d1f;
+    }
+    .todo-scope { font-size: 11px; color: #8e8e93; display: flex; align-items: center; gap: 4px; flex-shrink: 0; }
+    .todo-chat-list, .todo-msg-list {
+      flex: 1; min-height: 0; overflow: auto; display: flex; flex-direction: column; gap: 5px;
+    }
+    .todo-chat-list[hidden], .todo-msg-list[hidden] { display: none !important; }
+    .todo-chat {
+      display: grid; grid-template-columns: 1fr auto; gap: 2px 8px; text-align: left;
+      border: none; border-radius: 10px; padding: 8px 10px; background: #fff; cursor: pointer;
+      color: inherit; width: 100%;
+    }
+    .todo-chat-name { font-size: 13px; font-weight: 600; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+    .todo-chat-last { grid-column: 1 / -1; font-size: 11px; color: #8e8e93; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+    .todo-chat-time { font-size: 11px; color: #8e8e93; }
+    .app-view .todo-more {
+      flex-shrink: 0; margin-top: 6px; border: none; border-radius: 9px; padding: 6px 10px;
+      font-size: 12px; color: #007aff; background: #fff; cursor: pointer;
+    }
+    .app-view .todo-more[hidden] { display: none !important; }
+    .app-view .todo-more:disabled { opacity: 0.6; cursor: default; }
+    .todo-msg {
+      background: #fff; border-radius: 9px; padding: 7px 9px; font-size: 12px; line-height: 1.45;
+      word-break: break-word; white-space: pre-wrap;
+    }
   </style>
 </head>
 <body>
@@ -333,6 +403,7 @@
   <script src="launcher.js"></script>
   <script src="music.js"></script>
   <script src="schedule.js"></script>
+  <script src="todo.js"></script>
   <script src="apps.js"></script>
 </body>
 </html>

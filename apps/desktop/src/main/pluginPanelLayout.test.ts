@@ -5,6 +5,7 @@ import {
   APPS_MINI_H,
   APPS_PANEL_H,
   APPS_SCHEDULE_H,
+  APPS_TODO_H,
   PANEL_MAX_H,
   PANEL_MIN_H,
   PET_SLOT,
@@ -63,6 +64,7 @@ describe("appsTemplateSize", () => {
     expect(appsTemplateSize("music")).toEqual({ width: APPS_BOX_W, height: APPS_PANEL_H });
     expect(appsTemplateSize("schedule")).toEqual({ width: APPS_BOX_W, height: APPS_SCHEDULE_H });
     expect(appsTemplateSize("launcher")).toEqual({ width: APPS_BOX_W, height: APPS_LAUNCHER_H });
+    expect(appsTemplateSize("todo")).toEqual({ width: APPS_BOX_W, height: APPS_TODO_H });
   });
 });
 

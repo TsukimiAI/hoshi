@@ -39,6 +39,7 @@ import { serveLocalMedia } from "./mediaFile";
 
 export const HOST_MUSIC_ID = "hoshi_music";
 export const HOST_SCHEDULE_ID = "hoshi_schedule";
+export const HOST_TODO_ID = "hoshi_todo";
 const MUSIC_FILTERS = [{ name: "音频", extensions: ["mp3", "m4a", "flac", "wav", "aac", "ogg"] }];
 
 const REL_SEG = /^[A-Za-z0-9._-]+$/;
@@ -619,8 +620,54 @@ function pluginSlotsOf(pluginId: string): {
   }
 }
 
-function ensureKvIpc(): void {
-  if (kvIpc) {
+let wechatAppApi: {
+  baseUrl: string;
+  token: string;
+  sync: (force: boolean) => Promise<unknown>;
+} | null = null;
+let wechatAppIpc = false;
+
+/** agent server 起来后才能拿到 baseUrl/token，这里晚绑定。 */
+export function configureWechatAppApi(input: {
+  baseUrl: string;
+  token: string;
+  sync: (force: boolean) => Promise<unknown>;
+}): void {
+  wechatAppApi = input;
+  if (!wechatAppIpc) {
+    wechatAppIpc = true;
+    ensureWechatAppIpc();
+  }
+}
+
+function ensureWechatAppIpc(): void {
+  ipcMain.handle("hoshi:wechat-app-request", async (event, path: unknown, init: unknown) => {
+    const id = pluginIdOf(event.sender);
+    if (id !== HOST_TODO_ID || !wechatAppApi) {
+      throw new Error("forbidden");
+    }
+    const route = String(path ?? "");
+    if (!route.startsWith("/v1/wechat/")) {
+      throw new Error("forbidden");
+    }
+    const opts = init && typeof init === "object" ? (init as Record<string, unknown>) : {};
+    const method = opts.method === "POST" ? "POST" : "GET";
+    const body = opts.body && typeof opts.body === "object" ? (opts.body as Record<string, unknown>) : {};
+    if (route === "/v1/wechat/sync" && method === "POST") {
+      return wechatAppApi.sync(body.force === true);
+    }
+    const response = await fetch(`${wechatAppApi.baseUrl}${route}`, {
+      method,
+      headers: {
+        "Content-Type": "application/json",
+        Authorization: `Bearer ${wechatAppApi.token}`
+      }
+    });
+    return (await response.json()) as unknown;
+  });
+}
+
+function ensureKvIpc(): void {  if (kvIpc) {
     return;
   }
   kvIpc = true;
@@ -736,6 +783,10 @@ function ensureKvIpc(): void {
     if (id === HOST_SCHEDULE_ID) {
       bindHostContents(event.sender, id);
       return { pluginId: id, template: "schedule" as const, size: appsTemplateSize("schedule") };
+    }
+    if (id === HOST_TODO_ID) {
+      bindHostContents(event.sender, id);
+      return { pluginId: id, template: "todo" as const, size: appsTemplateSize("todo") };
     }
     const plugin = enabledPlugins(getPluginsDir(), getEnabled()).find((item) => item.id === id);
     if (!plugin) {
@@ -873,7 +924,8 @@ export function listPluginFanActions(pluginsDir: string, enabled: string[]): Plu
 export function listPluginApps(pluginsDir: string, enabled: string[]): PluginAppItem[] {
   const out: PluginAppItem[] = [
     { pluginId: HOST_MUSIC_ID, title: "音乐", template: "music", icon: "music" },
-    { pluginId: HOST_SCHEDULE_ID, title: "日程", template: "schedule", icon: "schedule" }
+    { pluginId: HOST_SCHEDULE_ID, title: "日程", template: "schedule", icon: "schedule" },
+    { pluginId: HOST_TODO_ID, title: "待办", template: "todo", icon: "todo" }
   ];
   for (const plugin of enabledPlugins(pluginsDir, enabled)) {
     const tpl = pluginTemplateOf(plugin.dir);
@@ -1051,7 +1103,7 @@ export function openPluginWindow(
 }
 
 export function closePluginRuntime(pluginId: string): void {
-  if (pluginId === HOST_MUSIC_ID || pluginId === HOST_SCHEDULE_ID) {
+  if (pluginId === HOST_MUSIC_ID || pluginId === HOST_SCHEDULE_ID || pluginId === HOST_TODO_ID) {
     return;
   }
   disposePluginCaps(pluginId);

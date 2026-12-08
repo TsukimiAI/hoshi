@@ -74,11 +74,14 @@ export interface PluginFanAction {
   kind?: "panel";
 }
 
+export type PluginAppTemplate = "panel" | "launcher" | "music" | "schedule" | "todo";
+export type PluginAppIcon = "music" | "panel" | "launcher" | "schedule" | "todo";
+
 export interface PluginAppItem {
   pluginId: string;
   title: string;
-  template: "panel" | "launcher" | "music" | "schedule";
-  icon: "music" | "panel" | "launcher" | "schedule";
+  template: PluginAppTemplate;
+  icon: PluginAppIcon;
 }
 
 function isRecord(value: unknown): value is Record<string, unknown> {
