@@ -34,6 +34,7 @@
   "dependencies": {
     "@hoshi/agent": "workspace:*",
     "@hoshi/shared": "workspace:*",
+    "@hoshi/telemetry": "workspace:*",
     "mammoth": "^1.12.3",
     "pdfjs-dist": "3.11.174",
     "pinyin-pro": "3.29.4",

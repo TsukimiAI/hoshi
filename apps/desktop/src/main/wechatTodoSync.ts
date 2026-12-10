@@ -7,10 +7,13 @@ import type {
 } from "@hoshi/shared";
 import { WECHAT_NOTICE_LLM_GAP_MS, WECHAT_WATCH_TICK_MS } from "@hoshi/shared";
 import { pluginKvGet, pluginKvSet } from "@hoshi/agent";
+import { recordFeature } from "@hoshi/telemetry";
 import { HOST_TODO_ID, notifyPluginKv } from "./pluginContrib";
 
 const KV_TODOS = "todos";
 const KV_META = "meta";
+const KV_SEEN = "seen";
+const SEEN_CAP = 800;
 const WATCH_TICK_MS = WECHAT_WATCH_TICK_MS;
 const NOTICE_TTL_MS = 15_000;
 
@@ -77,6 +80,23 @@ function readStoredTodos(): WechatTodoItem[] {
   return decode<WechatTodoItem[]>(raw, []);
 }
 
+function readSeenKeys(): string[] {
+  const raw = deps ? pluginKvGet(deps.storageDir, HOST_TODO_ID, KV_SEEN) : null;
+  const list = decode<unknown>(raw, []);
+  if (!Array.isArray(list)) {
+    return [];
+  }
+  return list.filter((item): item is string => typeof item === "string" && item.length > 0).slice(-SEEN_CAP);
+}
+
+function writeSeenKeys(keys: string[]): void {
+  if (!deps) {
+    return;
+  }
+  const next = keys.filter((item) => item.length > 0).slice(-SEEN_CAP);
+  pluginKvSet(deps.storageDir, HOST_TODO_ID, KV_SEEN, next);
+}
+
 function normTitle(title: string): string {
   return title
     .replace(/（[^）]*）|\([^)]*\)/g, "")
@@ -108,9 +128,20 @@ function titleScore(left: string, right: string): number {
   return union > 0 ? inter / union : 0;
 }
 
+function sourceOverlap(a: string, b: string): boolean {
+  const left = normTitle(a);
+  const right = normTitle(b);
+  if (left.length < 8 || right.length < 8) {
+    return false;
+  }
+  const short = left.length <= right.length ? left : right;
+  const long = left.length <= right.length ? right : left;
+  return long.includes(short) || titleScore(left, right) >= 0.5;
+}
+
 function sameTodo(
-  a: { title: string; chat: string; done?: boolean },
-  b: { title: string; chat: string; done?: boolean }
+  a: { title: string; chat: string; done?: boolean; source?: string },
+  b: { title: string; chat: string; done?: boolean; source?: string }
 ): boolean {
   const left = normTitle(a.title);
   const right = normTitle(b.title);
@@ -123,6 +154,9 @@ function sameTodo(
   const chatA = a.chat.trim();
   const chatB = b.chat.trim();
   const chatLoose = !chatA || !chatB || chatA === chatB;
+  if (chatLoose && sourceOverlap(a.source ?? "", b.source ?? "")) {
+    return true;
+  }
   const short = left.length <= right.length ? left : right;
   const long = left.length <= right.length ? right : left;
   const contained = short.length >= 6 && long.includes(short);
@@ -254,6 +288,11 @@ function isHighPriority(todo: WechatTodoItem): boolean {
   return todo.priority === "high";
 }
 
+/** 列表里已有的（含已划掉）不再当新待办提醒。 */
+export function unstoredTodos(incoming: WechatTodoItem[], stored: WechatTodoItem[]): WechatTodoItem[] {
+  return incoming.filter((todo) => !stored.some((existing) => sameTodo(existing, todo)));
+}
+
 async function watchTick(): Promise<void> {
   if (!deps || watching) {
     return;
@@ -281,6 +320,7 @@ async function watchTick(): Promise<void> {
       })
     });
     const result = (await response.json()) as WechatWatchResult;
+    recordFeature("wechat_watch", result.ok);
     if (!result.ok || !result.changed) {
       return;
     }
@@ -302,12 +342,14 @@ async function watchTick(): Promise<void> {
       return;
     }
     lastNoticeLlmAt = Date.now();
+    const stored = readStoredTodos();
     const synced = await syncWechatTodosNow(false);
     if (!synced.ok || synced.skipped || !synced.todos?.length) {
       return;
     }
-    const high = synced.todos.filter(isHighPriority);
-    const picked = high.length ? high[0] : synced.todos[0];
+    const fresh = unstoredTodos(synced.todos, stored);
+    const high = fresh.filter(isHighPriority);
+    const picked = high.length ? high[0] : fresh[0];
     if (!picked) {
       return;
     }
@@ -355,11 +397,14 @@ async function syncNow(force: boolean): Promise<WechatSyncResult> {
       body: JSON.stringify({
         force,
         knownSessionsFingerprint: meta.sessionsFingerprint,
-        knownFingerprint: meta.fingerprint
+        knownFingerprint: meta.fingerprint,
+        seenKeys: readSeenKeys(),
+        existingTitles: readStoredTodos().map((item) => item.title)
       }),
       signal: AbortSignal.timeout(180_000)
     });
     const result = (await response.json()) as WechatSyncResult;
+    recordFeature("wechat_sync", result.ok);
     if (!result.ok) {
       const message = result.error || syncReasonText(result.reason) || "同步失败";
       if (message !== lastError) {
@@ -369,6 +414,9 @@ async function syncNow(force: boolean): Promise<WechatSyncResult> {
       return result;
     }
     lastError = "";
+    if (result.seenKeys?.length) {
+      writeSeenKeys(result.seenKeys);
+    }
     const stored = readStoredTodos();
     const merged = !result.skipped && result.todos ? mergeTodos(result.todos, stored) : dedupeTodos(stored);
     if (JSON.stringify(merged) !== JSON.stringify(stored)) {
@@ -395,6 +443,7 @@ async function syncNow(force: boolean): Promise<WechatSyncResult> {
       lastError = message;
       patchMeta({ lastError: message });
     }
+    recordFeature("wechat_sync", false);
     return { ok: false, error: message };
   } finally {
     inFlight = false;

@@ -20,6 +20,7 @@
         <button class="nav-btn" type="button" data-section="knowledge">知识库</button>
         <button class="nav-btn" type="button" data-section="screen">屏幕捕捉</button>
         <button class="nav-btn" type="button" data-section="wechat">微信待办</button>
+        <button class="nav-btn" type="button" data-section="telemetry">上报</button>
         <button class="nav-btn" type="button" data-section="plugins">插件市场</button>
       </aside>
       <section id="settings-main">
@@ -661,6 +662,16 @@
                 <button id="wechat-open-workdir" type="button">打开目录</button>
               </div>
             </details>
+          </div>
+          <div class="section hidden" data-section="telemetry">
+            <h1>上报</h1>
+            <p class="section-lead">用于统计版本、故障和调用耗时。</p>
+            <div class="section-card">
+              <label class="plugin-toggle"><input id="telemetryEnabled" type="checkbox" />发送启动、崩溃、功能和模型成败</label>
+              <p class="field-hint">包含设备号、版本、系统、开关状态、调用耗时和用量。不含对话正文。</p>
+              <label class="plugin-toggle"><input id="telemetryShareScenes" type="checkbox" />附带场景</label>
+              <p class="field-hint">打开后会上报该轮的用户原话、回复、模型输入输出、工具参数和检索片段。模型输入里包含当时的系统提示、记忆、知识库切片，以及已经放进提示词的微信内容。</p>
+            </div>
           </div>
           <div class="section hidden" data-section="plugins">
             <h1>插件市场</h1>

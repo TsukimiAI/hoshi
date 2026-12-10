@@ -1,6 +1,7 @@
 import { describe, expect, it } from "vitest";
 import {
   digestFingerprint,
+  messageKey,
   parseWechatHistory,
   parseWechatSessions,
   pickActiveSessions,
@@ -8,6 +9,7 @@ import {
   selectDigestSessions,
   sessionsFingerprint,
   shouldSkipWechatHistory,
+  withoutSeenMessages,
   type WechatSessionSummary
 } from "./digest";
 
@@ -128,6 +130,28 @@ describe("selectDigestSessions", () => {
       { maxChats: 8, hours: 24, now, fallback: false }
     );
     expect(picked).toEqual([]);
+  });
+});
+
+describe("withoutSeenMessages", () => {
+  it("已总结过的消息不再进入摘录", () => {
+    const chats = [
+      {
+        chat: "工作",
+        isGroup: false,
+        unread: 1,
+        messages: [
+          { time: "15:11", sender: "甲", text: "周五前交周报" },
+          { time: "15:20", sender: "甲", text: "顺便把表发我" }
+        ]
+      }
+    ];
+    const seen = new Set([messageKey("工作", chats[0].messages[0])]);
+    const split = withoutSeenMessages(chats, seen);
+    expect(split.keys).toHaveLength(2);
+    expect(split.chats).toHaveLength(1);
+    expect(split.chats[0].messages.map((item) => item.text)).toEqual(["顺便把表发我"]);
+    expect(renderDigest(split.chats, "fp")).not.toContain("周五前交周报");
   });
 });
 

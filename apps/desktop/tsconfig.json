@@ -9,13 +9,15 @@
     "baseUrl": "../..",
     "paths": {
       "@hoshi/shared": ["packages/shared/src/index.ts"],
-      "@hoshi/agent": ["packages/agent/src/index.ts"]
+      "@hoshi/agent": ["packages/agent/src/index.ts"],
+      "@hoshi/telemetry": ["packages/telemetry/src/index.ts"]
     }
   },
   "include": ["src"],
-    "references": [
+  "references": [
     { "path": "../../packages/shared" },
-    { "path": "../../packages/agent" }
+    { "path": "../../packages/agent" },
+    { "path": "../../packages/telemetry" }
   ],
   "exclude": ["src/**/*.test.ts", "src/renderer/workbench"]
 }

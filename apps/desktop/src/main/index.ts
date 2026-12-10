@@ -2,6 +2,7 @@ import "./registerMediaScheme";
 import { registerMainIpc } from "./ipcHandlers";
 import { app, BrowserWindow, dialog, ipcMain, nativeImage, session, shell, type WebContents } from "electron";
 import { mkdirSync, readFileSync, writeFileSync, existsSync, readdirSync, statSync, renameSync, copyFileSync } from "node:fs";
+import { release } from "node:os";
 import { extname, join, resolve } from "node:path";
 import {
   createAgentServer,
@@ -13,6 +14,8 @@ import {
   type McpServerConfig
 } from "@hoshi/agent";
 import { PET_SCREEN, petScreenIntervalMs, petScreenUnchanged, mergeVoice, resolveHoshiSettings, type CharacterProfile, type HoshiSettings } from "@hoshi/shared";
+import { createTelemetry, scrubStack, setTelemetrySink } from "@hoshi/telemetry";
+import { TELEMETRY_ENDPOINT, TELEMETRY_TOKEN } from "./telemetryRelease";
 import { CharacterStore } from "./characters";
 import { downloadWhisperModel, resolveWhisperVoice } from "./whisperAssets";
 import { WakeService } from "./wake/service";
@@ -103,6 +106,8 @@ let workbenchWindow: BrowserWindow | null = null;
 const WINDOW_SIZE = petWindowSize(1);
 const SETTINGS_WINDOW_SIZE = { width: 760, height: 520 };
 const WORKBENCH_WINDOW_SIZE = { width: 1100, height: 720 };
+const bootAt = Date.now();
+let telemetry: ReturnType<typeof createTelemetry> | null = null;
 
 async function bootstrap() {
   const repoRoot = resolve(__dirname, "../../../..");
@@ -114,6 +119,29 @@ async function bootstrap() {
   const userDataDir = app.getPath("userData");
   const databasePath = join(userDataDir, "hoshi.db");
   let settings = loadHoshiSettings(userDataDir);
+  telemetry = createTelemetry({
+    dir: userDataDir,
+    version: app.getVersion(),
+    os: `${process.platform} ${release()}`,
+    arch: process.arch,
+    locale: app.getLocale(),
+    getSettings: () => ({
+      enabled: settings.telemetry.enabled,
+      shareScenes: settings.telemetry.shareScenes,
+      endpoint: TELEMETRY_ENDPOINT,
+      token: TELEMETRY_TOKEN
+    })
+  });
+  setTelemetrySink(telemetry.sink);
+  telemetry.start();
+  telemetry.recordAppStart({
+    voice: settings.voice.ttsEnabled,
+    knowledge: settings.knowledge.enabled,
+    screen: settings.screen.enabled,
+    wechat: settings.wechat.enabled,
+    wake: settings.wake.enabled,
+    pluginCount: settings.plugins.enabled.length
+  });
   setPetScreenExcluded(settings.screen.enabled);
   const pluginsDir = join(userDataDir, "plugins");
   const pluginStorageRoot = join(userDataDir, "plugin-storage");
@@ -573,6 +601,28 @@ function applyAppIcon(): void {
 app.whenReady().then(() => {
   applyAppIcon();
   void bootstrap();
+});
+
+app.on("before-quit", () => {
+  telemetry?.recordExit(Date.now() - bootAt);
+  void telemetry?.flush();
+});
+
+app.on("render-process-gone", (_event, _contents, details) => {
+  const reason = details.reason === "oom" ? "oom" : details.reason === "killed" ? "killed" : "crashed";
+  telemetry?.recordCrash({
+    process: "renderer",
+    reason,
+    stack: scrubStack(`${details.reason}\n${details.exitCode}`)
+  });
+});
+
+process.on("uncaughtException", (error) => {
+  telemetry?.recordCrash({
+    process: "main",
+    reason: "exception",
+    stack: scrubStack(error.stack || error.message)
+  });
 });
 
 app.on("window-all-closed", () => {

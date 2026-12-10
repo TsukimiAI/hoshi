@@ -85,6 +85,10 @@ type FormSettings = {
     notifyNewMessages: boolean;
     notifyChats: string[];
   };
+  telemetry: {
+    enabled: boolean;
+    shareScenes: boolean;
+  };
   appearance: {
     wallpaper: boolean;
     avatar: "sprite" | "live2d";
@@ -662,6 +666,14 @@ async function bootstrapSettings() {
     const wechatSyncInterval = document.getElementById("wechatSyncInterval") as HTMLInputElement | null;
     if (wechatSyncInterval) {
       wechatSyncInterval.value = String(settings.wechat.syncIntervalMinutes);
+    }
+    const telemetryEnabled = document.getElementById("telemetryEnabled") as HTMLInputElement | null;
+    if (telemetryEnabled) {
+      telemetryEnabled.checked = settings.telemetry.enabled !== false;
+    }
+    const telemetryShareScenes = document.getElementById("telemetryShareScenes") as HTMLInputElement | null;
+    if (telemetryShareScenes) {
+      telemetryShareScenes.checked = settings.telemetry.shareScenes === true;
     }
     setText("wechatCliPath", settings.wechat.cliPath);
     setText("wechatDbDir", settings.wechat.dbDir);
@@ -1532,6 +1544,10 @@ async function bootstrapSettings() {
           notifyNewMessages: checkbox("wechatNotifyNew", lastSettings?.wechat.notifyNewMessages ?? true),
           notifyChats: collectNotifyChats(),
           syncIntervalMinutes: Number.parseInt(text("wechatSyncInterval").trim() || "", 10) || 60
+        },
+        telemetry: {
+          enabled: checkbox("telemetryEnabled", lastSettings?.telemetry.enabled ?? true),
+          shareScenes: checkbox("telemetryShareScenes", lastSettings?.telemetry.shareScenes ?? false)
         },
         appearance: (await hoshi.getSettings()).appearance
       };

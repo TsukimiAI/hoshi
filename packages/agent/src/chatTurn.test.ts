@@ -155,13 +155,31 @@ describe("runSessionChat abort", () => {
       message: "hi",
       history: [],
       workspace: "desk",
-      commitCanvas: () => ({ items: [], validationError: "「气温」labels 为空" })
+      commitCanvas: () => ({
+        items: [
+          {
+            id: "bad-chart",
+            kind: "chart" as const,
+            title: "气温",
+            payload: { chartType: "line" as const, labels: [], series: [] },
+            x: 0,
+            y: 0,
+            w: 1,
+            h: 1,
+            z: 1,
+            sourceSessionId: "s",
+            createdAt: "",
+            updatedAt: ""
+          }
+        ],
+        validationError: "「气温」labels 为空"
+      })
     })) {
       events.push(event);
     }
     const canvas = events.find((item) => item.event === "canvas");
     expect(canvas?.data?.validationError).toBe("「气温」labels 为空");
-    expect(canvas?.data?.items).toEqual([]);
+    expect(canvas?.data?.items?.map((item) => item.title)).toEqual(["气温"]);
   });
 
   it("done 前发出 canvas 快照", async () => {

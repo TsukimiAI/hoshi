@@ -2,6 +2,7 @@ import type { IncomingMessage, ServerResponse } from "node:http";
 import { canvasItemIdFromPath } from "./canvas/id";
 import type { AgentRouteCtx } from "./serverHttp";
 import { readBody, writeJson } from "./serverHttp";
+import { recordFeature } from "@hoshi/telemetry";
 
 export async function handleCanvas(
   ctx: AgentRouteCtx,
@@ -67,6 +68,7 @@ export async function handleCanvas(
       writeJson(res, 404, { error: "snapshot_not_found" });
       return true;
     }
+    recordFeature("canvas_write", true);
     writeJson(res, 200, { items });
     return true;
   }
@@ -90,6 +92,7 @@ export async function handleCanvas(
       writeJson(res, 403, { error: "session_readonly" });
       return true;
     }
+    recordFeature("canvas_write", true);
     writeJson(res, 200, { items: ctx.canvasRepo.reorder(sessionId, ids) });
     return true;
   }
@@ -114,6 +117,7 @@ export async function handleCanvas(
       writeJson(res, 404, { error: "canvas_not_found" });
       return true;
     }
+    recordFeature("canvas_write", true);
     writeJson(res, 200, item);
     return true;
   }
@@ -132,6 +136,7 @@ export async function handleCanvas(
       writeJson(res, 404, { error: "canvas_not_found" });
       return true;
     }
+    recordFeature("canvas_write", true);
     writeJson(res, 200, { ok: true });
     return true;
   }

@@ -35,6 +35,7 @@ describe("CanvasToolHost", () => {
         items: [{ kind: "note", title: "真昼", body: "轻小说女主角。" }]
       });
       expect(result).toContain("已更新画布");
+      host.publish();
       expect(repo.list(sessionId)).toHaveLength(1);
     });
   });
@@ -149,6 +150,7 @@ describe("CanvasToolHost", () => {
       labels: ["一", "二"],
       series: [{ name: "最高", values: [20, 22] }]
     });
+    host.publish();
     expect(repo.list(sessionId)).toHaveLength(1);
     const chart = repo.list(sessionId)[0]?.payload as { labels?: string[] };
     expect(chart.labels).toEqual(["一", "二"]);
@@ -157,11 +159,16 @@ describe("CanvasToolHost", () => {
   it("活板已有卡时 put 新主题被拒绝", async () => {
     const { host, sessionId, repo } = await makeHost();
     await host.execute("canvas_put", { kind: "note", title: "旧卡", body: "a" });
+    host.publish();
     const denied = await host.execute("canvas_put", { kind: "note", title: "新卡", body: "b" });
     expect(denied).toContain("canvas_set");
     expect(repo.list(sessionId)).toHaveLength(1);
+    const rejected = host.publish();
+    expect(rejected.validationError).toContain("canvas_set");
+    expect(repo.list(sessionId)[0]?.payload).toMatchObject({ body: "a" });
     const covered = await host.execute("canvas_put", { kind: "note", title: "旧卡", body: "updated" });
     expect(covered).toContain("已放到画布");
+    host.publish();
     expect(repo.list(sessionId)[0]?.payload).toMatchObject({ body: "updated" });
   });
 
@@ -209,6 +216,7 @@ describe("CanvasToolHost", () => {
       title: "仅A",
       body: "hello"
     });
+    hostA.publish();
     expect(repo.list(a.id)).toHaveLength(1);
     expect(repo.list(b.id)).toHaveLength(0);
   });
@@ -259,6 +267,7 @@ describe("CanvasToolHost", () => {
       ]
     });
     expect(result).toContain("已更新画布：2");
+    host.publish();
     const items = repo.list(sessionId);
     expect(items.map((item) => item.kind).sort()).toEqual(["markdown", "table"]);
     expect(items.some((item) => item.title === "旧卡")).toBe(false);
@@ -277,6 +286,7 @@ describe("CanvasToolHost", () => {
       ]
     });
     expect(result).toContain("已更新画布：1");
+    host.publish();
     expect(repo.list(sessionId)[0]?.title).toBe("今汐");
   });
 
@@ -290,6 +300,7 @@ describe("CanvasToolHost", () => {
       ]
     });
     expect(result).toContain("已更新画布：2");
+    host.publish();
     expect(repo.list(sessionId).map((item) => item.title)).toEqual(["椎名真昼", "爱弥斯"]);
   });
 
@@ -354,7 +365,7 @@ describe("CanvasToolHost", () => {
       body: "相对论。",
       tags: ["物理"]
     });
-    const written = repo.list(session.id)[0];
+    const written = host.takeChanges()[0];
     expect(written?.payload).toMatchObject({
       body: "相对论。",
       kicker: "物理学家",
@@ -363,6 +374,7 @@ describe("CanvasToolHost", () => {
     });
     expect((written?.payload as { portraitUrl?: string }).portraitUrl).toBeUndefined();
     await host.flushPortraits(session.id);
+    host.publish();
     expect(repo.list(session.id)[0]?.payload).toMatchObject({
       body: "相对论。",
       kicker: "物理学家",
@@ -391,6 +403,7 @@ describe("CanvasToolHost", () => {
       body: "轻小说女主角。"
     });
     await host.flushPortraits(session.id);
+    host.publish();
     expect(names).toEqual(["椎名真昼"]);
     expect(repo.list(session.id)[0]?.payload).toMatchObject({
       portraitUrl: "https://img.moegirl.org.cn/m.jpg"
@@ -412,8 +425,9 @@ describe("CanvasToolHost", () => {
       body: "轻小说女主角。",
       portraitUrl: "https://zh.moegirl.org.cn/椎名真昼"
     });
-    expect((repo.list(session.id)[0]?.payload as { portraitUrl?: string }).portraitUrl).toBeUndefined();
+    expect((host.takeChanges()[0]?.payload as { portraitUrl?: string }).portraitUrl).toBeUndefined();
     await host.flushPortraits(session.id);
+    host.publish();
     expect(repo.list(session.id)[0]?.payload).toMatchObject({
       portraitUrl: "https://storage.moegirl.org.cn/moegirl/commons/x.PNG"
     });
@@ -451,6 +465,7 @@ describe("CanvasToolHost", () => {
       body: "相对论。",
       portraitUrl: "https://upload.wikimedia.org/e.jpg"
     });
+    host.publish();
     expect(repo.list(session.id)[0]?.payload).toMatchObject({
       portraitUrl: "https://upload.wikimedia.org/e.jpg"
     });
@@ -483,6 +498,7 @@ describe("CanvasToolHost", () => {
       body: "第一遍。"
     });
     await host.flushPortraits(session.id);
+    host.publish();
     expect((repo.list(session.id)[0]?.payload as { portraitUrl?: string }).portraitUrl).toBeUndefined();
     await host.execute("canvas_put", {
       kind: "card",
@@ -490,6 +506,7 @@ describe("CanvasToolHost", () => {
       body: "第二遍。"
     });
     await host.flushPortraits(session.id);
+    host.publish();
     expect(names).toEqual(["爱因斯坦", "爱因斯坦"]);
     expect(repo.list(session.id)[0]?.payload).toMatchObject({
       body: "第二遍。",
@@ -501,6 +518,7 @@ describe("CanvasToolHost", () => {
       body: "第三遍。"
     });
     await host.flushPortraits(session.id);
+    host.publish();
     expect(names).toEqual(["爱因斯坦", "爱因斯坦"]);
     expect(repo.list(session.id)[0]?.payload).toMatchObject({
       body: "第三遍。",
@@ -546,6 +564,7 @@ describe("CanvasToolHost", () => {
       ]
     });
     await host.flushPortraits(session.id);
+    host.publish();
     expect(names).toEqual(["邻家天使 椎名真昼", "白圣女 塞西莉亚"]);
     expect((repo.list(session.id)[0]?.payload as { portraitUrl?: string }).portraitUrl).toContain("upload.wikimedia.org");
   });
@@ -560,6 +579,7 @@ describe("CanvasToolHost", () => {
       ]
     });
     expect(result).toContain("已更新画布：2");
+    host.publish();
     expect(repo.list(sessionId).map((item) => item.title)).toEqual(["椎名真昼", "塞西莉亚"]);
   });
 
@@ -583,6 +603,7 @@ describe("CanvasToolHost", () => {
       body: "乐队题材。"
     });
     await host.flushPortraits(session.id);
+    host.publish();
     expect(names).toEqual(["孤独摇滚"]);
     expect(repo.list(session.id)[0]?.payload).toMatchObject({
       portraitUrl: "https://upload.wikimedia.org/cover.jpg"
@@ -612,8 +633,9 @@ describe("CanvasToolHost", () => {
         }
       ]
     });
-    expect(repo.list(session.id)[0]?.payload).toMatchObject({ portraitPending: true });
+    expect(host.takeChanges()[0]?.payload).toMatchObject({ portraitPending: true });
     await host.flushPortraits(session.id);
+    host.publish();
     expect(names).toEqual(["鸣潮 心"]);
     expect((repo.list(session.id)[0]?.payload as { portraitPending?: boolean }).portraitPending).toBeUndefined();
     expect((repo.list(session.id)[0]?.payload as { portraitUrl?: string }).portraitUrl).toBeUndefined();
@@ -644,9 +666,21 @@ describe("CanvasToolHost", () => {
     expect(repo.list(sessionId)).toHaveLength(0);
   });
 
+  it("同一轮先写成后失败时不发布草稿", async () => {
+    const { host, sessionId, repo } = await makeHost();
+    await host.execute("canvas_put", { kind: "note", title: "草稿", body: "还没发布" });
+    await host.execute("canvas_set", {
+      items: [{ kind: "chart", title: "坏图", chartType: "line" }]
+    });
+    const failed = host.publish();
+    expect(failed.validationError).toContain("坏图");
+    expect(repo.list(sessionId)).toHaveLength(0);
+  });
+
   it("缺 labels 的图表整页不写入", async () => {
     const { host, sessionId, repo } = await makeHost();
     await host.execute("canvas_put", { kind: "note", title: "旧", body: "留着" });
+    host.publish();
     const result = await host.execute("canvas_set", {
       items: [
         {
@@ -659,9 +693,11 @@ describe("CanvasToolHost", () => {
     });
     expect(result).toContain("上海气温");
     expect(result).toContain("labels");
+    const failed = host.publish();
+    expect(failed.validationError).toContain("labels");
+    expect(failed.items[0]?.title).toBe("上海气温");
     expect(repo.list(sessionId)).toHaveLength(1);
     expect(repo.list(sessionId)[0]?.title).toBe("旧");
-    expect(host.takeValidationError()).toContain("labels");
   });
 
   it("只有 columns 没有行的表拒绝", async () => {
@@ -766,6 +802,7 @@ describe("CanvasToolHost", () => {
       ]
     });
     expect(result).toContain("已更新画布：2");
+    host.publish();
     expect(repo.list(sessionId).map((item) => item.title)).toEqual(["甲", "乙"]);
   });
 
@@ -795,6 +832,7 @@ describe("CanvasToolHost", () => {
       })
     );
     await host.flushPortraits(session.id);
+    host.publish();
     expect(names).toEqual(["椎名真昼"]);
     expect((repo.list(session.id)[0]?.payload as { portraitUrl?: string }).portraitUrl).toBe(
       "https://img.moegirl.org.cn/a.jpg"
@@ -817,6 +855,7 @@ describe("CanvasToolHost", () => {
       host.execute("canvas_put", { kind: "card", title: "爱因斯坦", kicker: "物理学家", body: "相对论。" })
     );
     await host.flushPortraits(session.id);
+    host.publish();
     expect(names).toEqual([]);
     expect((repo.list(session.id)[0]?.payload as { portraitPending?: boolean }).portraitPending).toBeUndefined();
   });

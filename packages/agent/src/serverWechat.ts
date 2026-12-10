@@ -19,6 +19,7 @@ import {
 } from "./wechat/digest";
 import { readTodo, resolveTodoTarget, writeTodo } from "./wechat/todo";
 import { checkWechatWatch } from "./wechat/watch";
+import { enterTrace, recordSpan } from "@hoshi/telemetry";
 
 function parseMaybeJson(raw: string): unknown {
   const text = raw.trim();
@@ -54,7 +55,17 @@ const SYNC_SYSTEM_PROMPT = `你是微信消息整理助手。只根据给出的�
 - 闲聊、广告、公众号推送、表情、链接分享不算待办。
 - 时间以摘录里的消息时间为准，今天是 recency 参考。
 - 最多 12 条，没有就返回空数组。
+- 「已有待办」里的事项不要再输出，换种说法也算重复。只提取这次摘录里新出现的事项。
 只返回 JSON：{"summary":"一句话概括这批消息","todos":[{"title":"","due":"","priority":"normal","chat":"","source":""}]}`;
+
+function syncUserContent(existingTitles: string[], digestText: string): string {
+  const today = `今天：${new Date().toISOString().slice(0, 10)}`;
+  if (!existingTitles.length) {
+    return `${today}\n\n${digestText}`;
+  }
+  const listed = existingTitles.map((title) => `- ${title}`).join("\n");
+  return `${today}\n\n已有待办（不要再输出，换种说法也不要）：\n${listed}\n\n${digestText}`;
+}
 
 function todoId(title: string, chat: string): string {
   return createHash("sha1").update(`${chat}\u0000${title}`).digest("hex").slice(0, 12);
@@ -328,7 +339,10 @@ export async function handleWechat(
     const chats = Array.isArray(body.chats)
       ? body.chats.filter((item): item is string => typeof item === "string")
       : [];
+    enterTrace("wechat");
+    const watchStarted = Date.now();
     const result = await checkWechatWatch(cfg, ctx.wechatPathEnv, known, chats);
+    recordSpan({ name: "wechat_read", startedAt: watchStarted, ok: result.ok });
     writeJson(res, 200, result);
     return true;
   }
@@ -362,13 +376,17 @@ async function runWechatSync(
     return { ok: false, reason: "no_model" };
   }
   syncInFlight = true;
+  enterTrace("wechat");
+  const readStarted = Date.now();
   try {
     const loaded = await loadWechatSessions(cfg, ctx.wechatPathEnv);
     if (!loaded.ok) {
+      recordSpan({ name: "wechat_read", startedAt: readStarted, ok: false, error: loaded.error });
       return { ok: false, reason: "cli", error: loaded.error };
     }
     const sessionFp = sessionsFingerprint(loaded.sessions);
     if (shouldSkipWechatHistory(body.force === true, body.knownSessionsFingerprint, sessionFp)) {
+      recordSpan({ name: "wechat_read", startedAt: readStarted, ok: true });
       return {
         ok: true,
         skipped: true,
@@ -377,17 +395,27 @@ async function runWechatSync(
         scanned: { sessions: loaded.sessions.length, chats: 0, messages: 0 }
       };
     }
+    const seenKeys = (Array.isArray(body.seenKeys) ? body.seenKeys : [])
+      .filter((item): item is string => typeof item === "string" && item.length > 0)
+      .slice(0, 800);
+    const existingTitles = (Array.isArray(body.existingTitles) ? body.existingTitles : [])
+      .filter((item): item is string => typeof item === "string" && item.trim().length > 0)
+      .map((item) => item.replace(/\s+/g, " ").trim().slice(0, 120))
+      .slice(0, 40);
     const digestResult = await collectWechatDigest(cfg, ctx.wechatPathEnv, {
       maxChats: 8,
       hours: 24,
       fallback: false,
-      sessions: loaded.sessions
+      sessions: loaded.sessions,
+      seenKeys
     });
     if (!digestResult.ok) {
+      recordSpan({ name: "wechat_read", startedAt: readStarted, ok: false, error: digestResult.error });
       return { ok: false, reason: "cli", error: digestResult.error };
     }
     const digest = digestResult.digest;
     if (!body.force && body.knownSessionsFingerprint === digest.sessionsFingerprint) {
+      recordSpan({ name: "wechat_read", startedAt: readStarted, ok: true });
       return {
         ok: true,
         skipped: true,
@@ -397,24 +425,30 @@ async function runWechatSync(
       };
     }
     if (!digest.text.trim()) {
+      recordSpan({ name: "wechat_read", startedAt: readStarted, ok: true });
       return {
         ok: true,
         skipped: true,
         fingerprint: digest.fingerprint,
         sessionsFingerprint: digest.sessionsFingerprint,
-        scanned: digest.scanned
+        scanned: digest.scanned,
+        ...(digest.messageKeys.length ? { seenKeys: digest.messageKeys } : {})
       };
     }
     if (!body.force && body.knownFingerprint === digest.fingerprint) {
+      recordSpan({ name: "wechat_read", startedAt: readStarted, ok: true });
       return {
         ok: true,
         skipped: true,
         fingerprint: digest.fingerprint,
         sessionsFingerprint: digest.sessionsFingerprint,
-        scanned: digest.scanned
+        scanned: digest.scanned,
+        ...(digest.messageKeys.length ? { seenKeys: digest.messageKeys } : {})
       };
     }
 
+    recordSpan({ name: "wechat_read", startedAt: readStarted, ok: true });
+    const modelStarted = Date.now();
     let content = "";
     try {
       const completion = await ctx.llm.completeChat(
@@ -422,14 +456,16 @@ async function runWechatSync(
           { role: "system", content: SYNC_SYSTEM_PROMPT },
           {
             role: "user",
-            content: `今天：${new Date().toISOString().slice(0, 10)}\n\n${digest.text}`
+            content: syncUserContent(existingTitles, digest.text)
           }
         ],
         [],
         { jsonObject: true, enableSearch: false, temperature: 0.2, timeoutMs: 60_000, purpose: "sync" }
       );
       content = completion.content;
+      recordSpan({ name: "wechat_model", startedAt: modelStarted, ok: true });
     } catch (error) {
+      recordSpan({ name: "wechat_model", startedAt: modelStarted, ok: false });
       return {
         ok: false,
         reason: "parse",
@@ -484,7 +520,8 @@ async function runWechatSync(
       fingerprint: digest.fingerprint,
       sessionsFingerprint: digest.sessionsFingerprint,
       written,
-      scanned: digest.scanned
+      scanned: digest.scanned,
+      ...(digest.messageKeys.length ? { seenKeys: digest.messageKeys } : {})
     };
   } finally {
     syncInFlight = false;

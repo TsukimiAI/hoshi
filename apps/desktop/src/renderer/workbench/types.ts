@@ -119,6 +119,7 @@ export type DeskTurn = {
   imageCount?: number;
   previews?: string[];
   canvasItems?: DeskCanvasItem[];
+  validationError?: string;
 };
 export type LayoutNode = {
   id: string;
@@ -292,7 +293,7 @@ export type WorkbenchApi = {
     snapshots: Array<{
       turnId: string;
       userMessageId: string;
-      document: { items: DeskCanvasItem[] };
+      document: { items: DeskCanvasItem[]; validationError?: string };
     }>;
     activity?: Array<{
       turnId: string;

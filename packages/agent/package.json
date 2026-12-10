@@ -10,6 +10,7 @@
   },
   "dependencies": {
     "@hoshi/shared": "workspace:*",
+    "@hoshi/telemetry": "workspace:*",
     "sqlite-vec": "^0.1.9",
     "ws": "^8.21.3"
   },

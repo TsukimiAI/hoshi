@@ -21,6 +21,7 @@ import type { MemoryRepo } from "./storage/memoryRepo";
 import type { SessionRepo } from "./storage/sessionRepo";
 import type { ChatImagePayload } from "./chatImages";
 import { screenForTurn, type PetTurnScreen } from "./petScreen/content";
+import { captureTrace, enterTrace, recordFeature, recordReplay, recordScene, recordSpan, shareScenes } from "@hoshi/telemetry";
 
 let extractQueue: Promise<void> = Promise.resolve();
 
@@ -70,6 +71,9 @@ export async function* runSessionChat(input: {
     (input.message ?? "").trim() || (images.length > 0 ? imageOnlyUserText(images.length) : "");
   const turnId = randomUUID();
   const chatStarted = Date.now();
+  enterTrace(sessionId);
+  let turnOk = true;
+  let firstSentenceAt: number | null = null;
   const runtimeBody: ChatRequestBody = {
     message,
     history,
@@ -90,6 +94,7 @@ export async function* runSessionChat(input: {
     } catch {
       await repo.deleteMessage(userMessageId);
       yield { event: "error", data: { message: "图片没有保存下来" } };
+      recordSpan({ name: "turn", startedAt: chatStarted, ok: false });
       return;
     }
   }
@@ -142,8 +147,9 @@ export async function* runSessionChat(input: {
   }
 
   if (extractPending) {
-    const extractStarted = Date.now();
+    const extractTrace = captureTrace();
     const runExtract = async (): Promise<void> => {
+      const extractStarted = Date.now();
       try {
         const ops = await extractLongTermOps({
           userText: message,
@@ -196,6 +202,13 @@ export async function* runSessionChat(input: {
           n: writes.length,
           ms: Date.now() - extractStarted
         });
+        recordSpan({
+          name: "memory_extract",
+          startedAt: extractStarted,
+          ok: true,
+          n: writes.length,
+          bound: extractTrace
+        });
       } catch {
         logMemoryTurn({
           phase: "extract",
@@ -205,6 +218,7 @@ export async function* runSessionChat(input: {
           n: 0,
           ms: Date.now() - extractStarted
         });
+        recordSpan({ name: "memory_extract", startedAt: extractStarted, ok: false, bound: extractTrace });
       }
     };
     const queued = extractQueue.then(runExtract);
@@ -215,11 +229,21 @@ export async function* runSessionChat(input: {
   }
 
   if (await finishIfAborted()) {
+    recordSpan({ name: "turn", startedAt: chatStarted, ok: false });
     return;
   }
 
   const unacked = await memoryRepo.listUnacked(2);
+  const retrieveStarted = Date.now();
   const injectItems = await memoryRepo.retrieveForInject(message);
+  recordSpan({ name: "memory_retrieve", startedAt: retrieveStarted, ok: true, n: injectItems.length });
+  if (shareScenes() && injectItems.length > 0) {
+    recordReplay({
+      kind: "retrieval",
+      source: "memory",
+      text: injectItems.map((item) => item.text).join("\n")
+    });
+  }
   const injectTexts = injectItems.map((item) => item.text);
   const userTitle = input.userTitle?.trim() || "老师";
   const renderedMemories: MemoryInjectLine[] = injectItems.map((item) => ({
@@ -248,6 +272,10 @@ export async function* runSessionChat(input: {
         break;
       }
       if (event.event === "sentence") {
+        if (firstSentenceAt == null) {
+          firstSentenceAt = Date.now();
+          recordSpan({ name: "first_sentence", startedAt: chatStarted, ok: true });
+        }
         assistantFull = appendSpoken(assistantFull, event.data.text);
         lastEmotion = event.data.emotion;
       }
@@ -278,12 +306,15 @@ export async function* runSessionChat(input: {
       }
       if (event.event === "done") {
         if (input.commitCanvas && userMessageId) {
+          const canvasStarted = Date.now();
           const committed = await input.commitCanvas({
             turnId,
             sessionId,
             userMessageId,
             steps: activitySteps
           });
+          recordSpan({ name: "canvas", startedAt: canvasStarted, ok: !committed.validationError });
+          recordFeature("canvas_write", !committed.validationError);
           yield {
             event: "canvas",
             data: {
@@ -309,12 +340,15 @@ export async function* runSessionChat(input: {
       yield event;
     }
   } catch (error) {
+    turnOk = false;
     if (!signal?.aborted) {
       await persistPartial();
+      recordSpan({ name: "turn", startedAt: chatStarted, ok: false });
       throw error;
     }
   }
   if (await finishIfAborted()) {
+    recordSpan({ name: "turn", startedAt: chatStarted, ok: false });
     return;
   }
   const ackedIds =
@@ -330,6 +364,13 @@ export async function* runSessionChat(input: {
     ack: ackedIds.length,
     extract: extractPending ? "pending" : "skip",
     ms: Date.now() - chatStarted
+  });
+  recordSpan({ name: "turn", startedAt: chatStarted, ok: turnOk && !signal?.aborted });
+  recordScene({
+    user: message,
+    reply: assistantFull,
+    purpose: input.workspace === "desk" ? "desk" : "chat",
+    ok: turnOk && Boolean(assistantFull.trim())
   });
   if (!assistantFull.trim()) {
     return;

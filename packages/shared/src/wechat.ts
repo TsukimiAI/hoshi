@@ -58,6 +58,10 @@ export interface WechatSyncRequest {
   force?: boolean;
   knownSessionsFingerprint?: string;
   knownFingerprint?: string;
+  /** 已经总结过的消息键，服务端从摘录里去掉。 */
+  seenKeys?: string[];
+  /** 列表里已有的待办标题，模型不要再输出。 */
+  existingTitles?: string[];
 }
 
 export interface WechatSyncResult {
@@ -71,6 +75,8 @@ export interface WechatSyncResult {
   sessionsFingerprint?: string;
   written?: string;
   scanned?: { sessions: number; chats: number; messages: number };
+  /** 这一窗里出现过的消息键。成功或没有新消息时回写，失败不回写。 */
+  seenKeys?: string[];
 }
 
 export type WechatCheckStatus = "ok" | "warn" | "fail" | "skip";

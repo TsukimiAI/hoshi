@@ -166,9 +166,9 @@ export function paintDeskActivity(): void {
     }
     head.addEventListener("click", () => {
       turn.open = !turn.open;
-      if (turn.canvasItems && turn.canvasItems.length > 0) {
+      if (turn.validationError || (turn.canvasItems && turn.canvasItems.length > 0)) {
         s.deskViewingTurnId = turn.id;
-        showDeskBoard(turn.canvasItems, true);
+        showDeskBoard(turn.canvasItems ?? [], true);
       } else {
         s.deskViewingTurnId = null;
         showDeskBoard(s.deskLiveItems, s.deskSending || s.deskReadonly);
@@ -221,7 +221,7 @@ export function paintDeskActivity(): void {
       }
       body.appendChild(row);
     }
-    if (s.deskViewingTurnId === turn.id && !turn.id.startsWith("live-")) {
+    if (s.deskViewingTurnId === turn.id && !turn.id.startsWith("live-") && !turn.validationError) {
       const actions = document.createElement("div");
       actions.className = "desk-turn-actions";
       const restoreBtn = document.createElement("button");
@@ -246,7 +246,11 @@ export function paintDeskActivity(): void {
 
 function turnsFromMessages(
   messages: DeskMessage[],
-  snapshots: Array<{ turnId: string; userMessageId: string; document: { items: DeskCanvasItem[] } }> = [],
+  snapshots: Array<{
+    turnId: string;
+    userMessageId: string;
+    document: { items: DeskCanvasItem[]; validationError?: string };
+  }> = [],
   activity: Array<{ userMessageId: string; steps: DeskStep[] }> = []
 ): DeskTurn[] {
   const byUser = new Map(snapshots.map((item) => [item.userMessageId, item]));
@@ -262,7 +266,8 @@ function turnsFromMessages(
         imageCount: message.imageCount ?? 0,
         open: true,
         steps: [...(stepsByUser.get(message.id) ?? [])],
-        canvasItems: snap?.document.items
+        canvasItems: snap?.document.items,
+        validationError: snap?.document.validationError
       });
     } else if (message.role === "assistant" && turns.length) {
       turns[turns.length - 1].steps.push({ kind: "reply", detail: message.content });
@@ -276,7 +281,11 @@ function turnsFromMessages(
 
 function paintDeskHistory(
   messages: DeskMessage[],
-  snapshots: Array<{ turnId: string; userMessageId: string; document: { items: DeskCanvasItem[] } }> = [],
+  snapshots: Array<{
+    turnId: string;
+    userMessageId: string;
+    document: { items: DeskCanvasItem[]; validationError?: string };
+  }> = [],
   activity: Array<{ userMessageId: string; steps: DeskStep[] }> = []
 ): void {
   s.deskTurns = turnsFromMessages(messages, snapshots, activity);
@@ -926,19 +935,6 @@ function isAbortError(error: unknown): boolean {
   );
 }
 
-async function pullDeskLiveBoard(): Promise<void> {
-  if (!wb || !s.deskSessionId) return;
-  try {
-    const data = await wb.listCanvas(s.deskSessionId);
-    s.deskLiveItems = data.items;
-    if (s.deskViewingTurnId == null) {
-      showDeskBoard(s.deskLiveItems, s.deskSending);
-    }
-  } catch {
-    /* 生成中刷新失败不打断 */
-  }
-}
-
 export async function sendDeskChat(): Promise<void> {
   if (!wb || s.deskSending) return;
   if (s.deskReadonly) {
@@ -1000,14 +996,6 @@ export async function sendDeskChat(): Promise<void> {
             if (event.data.detail) pending.detail = event.data.detail;
             if (event.data.ok === false) pending.ok = false;
           }
-          if (
-            event.data.ok !== false &&
-            (event.data.name === "canvas_put" ||
-              event.data.name === "canvas_set" ||
-              event.data.name === "canvas_remove")
-          ) {
-            void pullDeskLiveBoard();
-          }
         }
         paintDeskActivity();
       }
@@ -1028,12 +1016,16 @@ export async function sendDeskChat(): Promise<void> {
       }
       if (event.event === "canvas") {
         turn.canvasItems = event.data.items;
-        s.deskLiveItems = event.data.items;
+        turn.validationError = event.data.validationError;
         if (event.data.validationError) {
           deskStatus.textContent = event.data.validationError;
+          s.deskViewingTurnId = turn.id;
+          showDeskBoard(event.data.items, true);
+        } else {
+          s.deskLiveItems = event.data.items;
+          s.deskViewingTurnId = null;
+          showDeskBoard(event.data.items, false);
         }
-        s.deskViewingTurnId = null;
-        showDeskBoard(event.data.items, false);
         paintDeskActivity();
       }
       if (event.event === "citation") {

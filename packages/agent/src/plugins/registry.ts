@@ -4,6 +4,7 @@ import type { HoshiSettings, PluginMarketItem, PluginSettings } from "@hoshi/sha
 import { parsePluginContributes, parsePluginUi } from "@hoshi/shared";
 import { pluginKvGet, pluginKvSet, kvEncode } from "./kvStore";
 import type { HostAppInfo, LlmTool, LoadedPlugin, PluginExecute, PluginManifest, PluginPickOpts } from "./types";
+import { recordFeature, recordSpan } from "@hoshi/telemetry";
 
 function isRecord(value: unknown): value is Record<string, unknown> {
   return typeof value === "object" && value !== null && !Array.isArray(value);
@@ -263,14 +264,26 @@ export class PluginRegistry {
       return `工具不可用：${pluginId}`;
     }
     if (this.isolatedRun && plugin.mainPath) {
-      return this.isolatedRun(pluginId, plugin.mainPath, args, this.settings.configs[pluginId] ?? {});
+      const started = Date.now();
+      try {
+        const result = await this.isolatedRun(pluginId, plugin.mainPath, args, this.settings.configs[pluginId] ?? {});
+        recordFeature("plugin_run", !result.startsWith("工具不可用"), { pluginId });
+        recordSpan({ name: "tool", startedAt: started, ok: !result.startsWith("工具不可用"), tool: pluginId });
+        return result;
+      } catch (error) {
+        recordFeature("plugin_run", false, { pluginId });
+        recordSpan({ name: "tool", startedAt: started, ok: false, tool: pluginId, error });
+        throw error;
+      }
     }
     if (!plugin.execute) {
       return `工具不可用：${pluginId}`;
     }
     const storageDir = this.storageDir;
     const onKvSet = this.onKvSet;
-    return plugin.execute(args, {
+    const started = Date.now();
+    try {
+    const result = await plugin.execute(args, {
       config: this.settings.configs[pluginId] ?? {},
       storage: {
         get: (key: string) => (storageDir ? pluginKvGet(storageDir, pluginId, key) : null),
@@ -296,5 +309,13 @@ export class PluginRegistry {
         throw new Error("ctx 禁止 pick");
       }
     });
+    recordFeature("plugin_run", true, { pluginId });
+    recordSpan({ name: "tool", startedAt: started, ok: true, tool: pluginId });
+    return result;
+    } catch (error) {
+      recordFeature("plugin_run", false, { pluginId });
+      recordSpan({ name: "tool", startedAt: started, ok: false, tool: pluginId, error });
+      throw error;
+    }
   }
 }

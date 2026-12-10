@@ -13,7 +13,8 @@
     "baseUrl": ".",
     "paths": {
       "@hoshi/shared": ["packages/shared/src/index.ts"],
-      "@hoshi/agent": ["packages/agent/src/index.ts"]
+      "@hoshi/agent": ["packages/agent/src/index.ts"],
+      "@hoshi/telemetry": ["packages/telemetry/src/index.ts"]
     }
   }
 }
