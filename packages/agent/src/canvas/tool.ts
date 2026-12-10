@@ -1,7 +1,8 @@
 import type { CanvasCardPayload, CanvasImagePayload, CanvasItem, CanvasKind, CanvasPayload } from "@hoshi/shared";
 import { AsyncLocalStorage } from "node:async_hooks";
+import { randomUUID } from "node:crypto";
 import type { LlmTool, PluginHost } from "../plugins/types";
-import type { CanvasRepo } from "../storage/canvasRepo";
+import { normalizeCanvasTitle, type CanvasRepo } from "../storage/canvasRepo";
 import { canonicalizeCanvasImageUrl, lookupPortraitUrl, type PortraitFetcher } from "./portrait";
 import {
   looksLikeChitchat,
@@ -35,6 +36,39 @@ export function updateCanvasTurn(patch: Partial<Pick<CanvasTurnCtx, "hint" | "po
 }
 
 const KINDS: CanvasKind[] = ["chart", "card", "image", "note", "table", "markdown"];
+
+type DraftSpec = {
+  id?: string;
+  kind: CanvasKind;
+  title: string;
+  payload: CanvasPayload;
+};
+
+type DraftBoard = {
+  sessionId: string;
+  items: CanvasItem[];
+  dirty: boolean;
+};
+
+function clonePayload<T>(value: T): T {
+  return JSON.parse(JSON.stringify(value)) as T;
+}
+
+function cloneItem(item: CanvasItem): CanvasItem {
+  return { ...item, payload: clonePayload(item.payload) };
+}
+
+function canvasBox(kind: CanvasKind, index: number): { x: number; y: number; w: number; h: number; z: number } {
+  const col = index % 3;
+  const row = Math.floor(index / 3);
+  return {
+    x: 24 + col * 340,
+    y: 24 + row * 420,
+    w: kind === "chart" ? 620 : kind === "table" ? 520 : kind === "card" ? 280 : 320,
+    h: kind === "chart" ? 460 : kind === "table" ? 280 : kind === "card" ? 200 : 240,
+    z: index + 1
+  };
+}
 
 function asCanvasSetItems(args: Record<string, unknown>): unknown[] {
   const bags: Record<string, unknown>[] = [args];
@@ -355,6 +389,8 @@ export class CanvasToolHost implements PluginHost {
   private turnHint = "";
   private changes: CanvasItem[] = [];
   private validationError: string | null = null;
+  private draft: DraftBoard | null = null;
+  private rejectedItems: CanvasItem[] = [];
   private readonly foundPortraits = new Map<string, string>();
   private readonly inflightPortraits = new Map<string, Promise<string | null>>();
   private readonly portraitJobs = new Map<string, Promise<void>[]>();
@@ -367,25 +403,175 @@ export class CanvasToolHost implements PluginHost {
   setEnabled(enabled: boolean, sessionId?: string): void {
     this.enabled = enabled;
     this.sessionId = sessionId ?? (enabled ? this.sessionId : null);
+    this.draft = null;
+    this.rejectedItems = [];
+    this.validationError = null;
     if (!enabled) {
       this.changes = [];
       this.turnHint = "";
-      this.validationError = null;
     }
   }
 
   setTurnHint(message: string): void {
     this.turnHint = message.trim();
     this.validationError = null;
+    this.rejectedItems = [];
   }
 
   private noteCanvasWrite(): void {
     this.validationError = null;
+    this.rejectedItems = [];
   }
 
-  private noteCanvasFailure(error: string): string {
+  private noteCanvasFailure(error: string, specs?: DraftSpec[]): string {
     this.validationError = error;
+    const sessionId = this.turn()?.sessionId ?? this.sessionId ?? "";
+    this.rejectedItems = specs && sessionId ? this.previewItems(sessionId, specs) : [];
     return error;
+  }
+
+  private ensureDraft(sessionId: string): DraftBoard {
+    if (this.draft?.sessionId === sessionId) {
+      return this.draft;
+    }
+    this.draft = {
+      sessionId,
+      items: this.repo.list(sessionId).map(cloneItem),
+      dirty: false
+    };
+    return this.draft;
+  }
+
+  private matchDraftItem(items: CanvasItem[], spec: DraftSpec): CanvasItem | undefined {
+    const requested = spec.id?.trim();
+    if (requested) {
+      const byId = items.find((item) => item.id === requested);
+      if (byId) {
+        return byId;
+      }
+    }
+    const key = normalizeCanvasTitle(spec.title);
+    if (!key) {
+      return undefined;
+    }
+    return items.find((item) => normalizeCanvasTitle(item.title) === key);
+  }
+
+  private itemFromSpec(sessionId: string, spec: DraftSpec, index: number, prev?: CanvasItem): CanvasItem {
+    const now = new Date().toISOString();
+    const box = canvasBox(spec.kind, index);
+    if (prev) {
+      return {
+        ...prev,
+        kind: spec.kind,
+        title: spec.title,
+        payload: clonePayload(spec.payload),
+        updatedAt: now
+      };
+    }
+    return {
+      id: spec.id?.trim() || randomUUID(),
+      kind: spec.kind,
+      title: spec.title,
+      payload: clonePayload(spec.payload),
+      x: box.x,
+      y: box.y,
+      w: box.w,
+      h: box.h,
+      z: box.z,
+      sourceSessionId: sessionId,
+      createdAt: now,
+      updatedAt: now
+    };
+  }
+
+  private previewItems(sessionId: string, specs: DraftSpec[]): CanvasItem[] {
+    const prev = this.ensureDraft(sessionId).items;
+    return specs.map((spec, index) => this.itemFromSpec(sessionId, spec, index, this.matchDraftItem(prev, spec)));
+  }
+
+  private draftReplace(sessionId: string, specs: DraftSpec[]): CanvasItem[] {
+    const board = this.ensureDraft(sessionId);
+    const next = specs.map((spec, index) =>
+      this.itemFromSpec(sessionId, spec, index, this.matchDraftItem(board.items, spec))
+    );
+    next.forEach((item, index) => {
+      item.z = index + 1;
+    });
+    board.items = next;
+    board.dirty = true;
+    return next;
+  }
+
+  private draftUpsert(sessionId: string, spec: DraftSpec): CanvasItem {
+    const board = this.ensureDraft(sessionId);
+    const prev = this.matchDraftItem(board.items, spec);
+    const index = prev ? board.items.findIndex((item) => item.id === prev.id) : -1;
+    const item = this.itemFromSpec(sessionId, spec, index >= 0 ? index : board.items.length, prev);
+    if (index >= 0) {
+      board.items[index] = item;
+    } else {
+      board.items.push(item);
+    }
+    board.dirty = true;
+    return item;
+  }
+
+  private draftRemove(sessionId: string, id: string): boolean {
+    const board = this.ensureDraft(sessionId);
+    const index = board.items.findIndex((item) => item.id === id);
+    if (index < 0) {
+      return false;
+    }
+    board.items.splice(index, 1);
+    board.dirty = true;
+    return true;
+  }
+
+  private summarizeDraft(sessionId: string): string {
+    const items = this.ensureDraft(sessionId).items.slice(0, 24);
+    if (items.length === 0) {
+      return "当前会话画布是空的。";
+    }
+    return items
+      .map((item) => {
+        const extra =
+          item.kind === "chart"
+            ? `图:${(item.payload as { chartType?: string }).chartType ?? "bar"}`
+            : item.kind === "image"
+              ? String((item.payload as { url?: string }).url ?? "").slice(0, 80)
+              : "";
+        return `- ${item.kind} id=${item.id} 「${item.title}」${extra ? ` ${extra}` : ""}`;
+      })
+      .join("\n");
+  }
+
+  publish(): { items: CanvasItem[]; validationError?: string } {
+    const error = this.validationError ?? undefined;
+    const rejected = this.rejectedItems;
+    this.validationError = null;
+    this.rejectedItems = [];
+    if (error) {
+      return { items: rejected, validationError: error };
+    }
+    const sessionId = this.draft?.sessionId ?? this.turn()?.sessionId ?? this.sessionId;
+    if (!sessionId) {
+      return { items: [] };
+    }
+    if (this.draft?.dirty && this.draft.sessionId === sessionId) {
+      const items = this.repo.replaceSession(
+        sessionId,
+        this.draft.items.map((item) => ({
+          id: item.id,
+          kind: item.kind,
+          title: item.title,
+          payload: item.payload
+        }))
+      );
+      this.draft = { sessionId, items: items.map(cloneItem), dirty: false };
+      return { items };
+    }
+    return { items: this.repo.list(sessionId) };
   }
 
   takeValidationError(): string | undefined {
@@ -472,7 +658,7 @@ export class CanvasToolHost implements PluginHost {
   }
 
   private applyCardPortrait(sessionId: string, itemId: string, url: string | null): void {
-    const item = this.repo.get(itemId, sessionId);
+    const item = this.ensureDraft(sessionId).items.find((entry) => entry.id === itemId);
     if (!item || item.kind !== "card") {
       return;
     }
@@ -481,13 +667,10 @@ export class CanvasToolHost implements PluginHost {
     if (!payload.portraitUrl && url) {
       payload.portraitUrl = url;
     }
-    this.repo.upsert({
-      sessionId,
-      id: itemId,
-      kind: item.kind,
-      title: item.title,
-      payload
-    });
+    item.payload = payload;
+    if (this.draft) {
+      this.draft.dirty = true;
+    }
   }
 
   private scheduleCardPortrait(sessionId: string, itemId: string, query: string): void {
@@ -498,7 +681,7 @@ export class CanvasToolHost implements PluginHost {
   }
 
   private clearLeftoverPending(sessionId: string): void {
-    for (const item of this.repo.list(sessionId)) {
+    for (const item of this.ensureDraft(sessionId).items) {
       if (item.kind !== "card") {
         continue;
       }
@@ -582,13 +765,13 @@ export class CanvasToolHost implements PluginHost {
       if (!id) {
         return "删除失败：缺少 id";
       }
-      const ok = this.repo.remove(id, sessionId);
+      const ok = this.draftRemove(sessionId, id);
       return ok ? `已从画布移除 ${id}` : `画布上没有 ${id}`;
     }
     if (name === "canvas_set") {
       const rawItems = asCanvasSetItems(args);
       if (rawItems.length === 0) {
-        return this.noteCanvasFailure("canvas_set 需要至少一张卡片");
+        return this.noteCanvasFailure("canvas_set 需要至少一张卡片", []);
       }
       const specs: Array<{
         id?: string;
@@ -603,6 +786,7 @@ export class CanvasToolHost implements PluginHost {
         const parsed = parseItemArgs(rec);
         if (typeof parsed === "string") {
           parseErrors.push(`「${title}」${parsed}`);
+          specs.push({ kind: "note", title, payload: { body: parsed } });
           continue;
         }
         specs.push({
@@ -613,26 +797,27 @@ export class CanvasToolHost implements PluginHost {
         });
       }
       if (parseErrors.length > 0) {
-        return this.noteCanvasFailure(parseErrors.join("；"));
+        return this.noteCanvasFailure(parseErrors.join("；"), specs);
       }
       const page = specs;
       if (page.length === 0) {
         return this.noteCanvasFailure(
-          "这是新人物或新主题：canvas_set 只提交本轮卡片，不要把上一回合的卡再画一遍。"
+          "这是新人物或新主题：canvas_set 只提交本轮卡片，不要把上一回合的卡再画一遍。",
+          []
         );
       }
       const pageError = validateCanvasPage(page, turnHint);
       if (pageError) {
-        return this.noteCanvasFailure(pageError);
+        return this.noteCanvasFailure(pageError, page);
       }
       for (const spec of page) {
         const mediaError = await this.fillImageMedia(spec);
         if (mediaError) {
-          return this.noteCanvasFailure(`「${spec.title}」${mediaError}`);
+          return this.noteCanvasFailure(`「${spec.title}」${mediaError}`, page);
         }
         this.prepareCardPortrait(spec);
       }
-      const items = this.repo.replaceSession(sessionId, page);
+      const items = this.draftReplace(sessionId, page);
       this.noteCanvasWrite();
       this.changes.push(...items);
       this.queueWrittenPortraits(sessionId, items);
@@ -646,34 +831,36 @@ export class CanvasToolHost implements PluginHost {
     if (typeof parsed === "string") {
       return this.noteCanvasFailure(`「${title}」${parsed}`);
     }
+    const draftItems = this.ensureDraft(sessionId).items;
     const id =
-      (parsed.requestedId && this.repo.get(parsed.requestedId, sessionId)?.id) ||
-      this.repo.findIdByTitle(sessionId, parsed.title) ||
+      (parsed.requestedId && draftItems.find((item) => item.id === parsed.requestedId)?.id) ||
+      draftItems.find((item) => normalizeCanvasTitle(item.title) === normalizeCanvasTitle(parsed.title))?.id ||
       undefined;
     const overwrite = Boolean(id);
-    const boardCount = this.repo.list(sessionId).length;
+    const boardCount = draftItems.length;
     const wantNewPage = PAGE_REPLACE.test(turnHint);
-    if (!overwrite && (boardCount > 0 || wantNewPage)) {
-      return this.noteCanvasFailure(
-        "活板上已有卡片或本轮要换页：新增/整页请用 canvas_set 提交全部卡片并带上要保留的 id；单卡覆盖请带 id 或相同标题。"
-      );
-    }
-    const pageError = validateCanvasPage([parsed], turnHint);
-    if (pageError) {
-      return this.noteCanvasFailure(pageError);
-    }
-    const mediaError = await this.fillImageMedia(parsed);
-    if (mediaError) {
-      return this.noteCanvasFailure(`「${parsed.title}」${mediaError}`);
-    }
-    this.prepareCardPortrait(parsed);
-    const item = this.repo.upsert({
-      sessionId,
+    const putSpec: DraftSpec = {
       id: id || parsed.requestedId || undefined,
       kind: parsed.kind,
       title: parsed.title,
       payload: parsed.payload
-    });
+    };
+    if (!overwrite && (boardCount > 0 || wantNewPage)) {
+      return this.noteCanvasFailure(
+        "活板上已有卡片或本轮要换页：新增/整页请用 canvas_set 提交全部卡片并带上要保留的 id；单卡覆盖请带 id 或相同标题。",
+        [putSpec]
+      );
+    }
+    const pageError = validateCanvasPage([parsed], turnHint);
+    if (pageError) {
+      return this.noteCanvasFailure(pageError, [putSpec]);
+    }
+    const mediaError = await this.fillImageMedia(parsed);
+    if (mediaError) {
+      return this.noteCanvasFailure(`「${parsed.title}」${mediaError}`, [putSpec]);
+    }
+    this.prepareCardPortrait(parsed);
+    const item = this.draftUpsert(sessionId, putSpec);
     this.noteCanvasWrite();
     this.changes.push(item);
     this.queueWrittenPortraits(sessionId, [item]);
@@ -691,6 +878,6 @@ export class CanvasToolHost implements PluginHost {
     if (!sessionId) {
       return null;
     }
-    return `当前会话只有一块活板，动态里点回合只是看当时快照。新人物/新主题用 canvas_set 只交本轮卡片，不要重画上一回合。当前卡片：\n${this.repo.summarizeForPrompt(sessionId)}`;
+    return `当前会话只有一块活板，动态里点回合只是看当时快照。新人物/新主题用 canvas_set 只交本轮卡片，不要重画上一回合。当前卡片：\n${this.summarizeDraft(sessionId)}`;
   }
 }

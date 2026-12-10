@@ -28,6 +28,8 @@ export interface WechatDigest {
   sessionsFingerprint: string;
   fingerprint: string;
   text: string;
+  /** 这一窗全部消息的键，含已见过的。 */
+  messageKeys: string[];
   scanned: { sessions: number; chats: number; messages: number };
   sessions: WechatSessionSummary[];
 }
@@ -171,6 +173,33 @@ export function sessionsFingerprint(sessions: WechatSessionSummary[]): string {
   return sha1(parts);
 }
 
+export function messageKey(chat: string, msg: WechatDigestMessage): string {
+  return sha1(`${chat}\n${msg.time}\n${msg.sender}\n${msg.text}`);
+}
+
+/** 丢掉已经总结过的消息。键按原窗口顺序返回，供客户端整窗替换。 */
+export function withoutSeenMessages(
+  chats: WechatDigestChat[],
+  seen: ReadonlySet<string>
+): { chats: WechatDigestChat[]; keys: string[] } {
+  const keys: string[] = [];
+  const fresh: WechatDigestChat[] = [];
+  for (const chat of chats) {
+    const messages: WechatDigestMessage[] = [];
+    for (const msg of chat.messages) {
+      const key = messageKey(chat.chat, msg);
+      keys.push(key);
+      if (!seen.has(key)) {
+        messages.push(msg);
+      }
+    }
+    if (messages.length) {
+      fresh.push({ ...chat, messages });
+    }
+  }
+  return { chats: fresh, keys };
+}
+
 export function digestFingerprint(sessionFp: string, chats: WechatDigestChat[]): string {
   const body = chats
     .map((chat) => `${chat.chat}|${chat.messages.map((msg) => `${msg.time}:${msg.text}`).join(";")}`)
@@ -248,6 +277,8 @@ export interface CollectDigestOptions {
   fallback?: boolean;
   /** 已经拉过的会话列表，避免再付一次 CLI。 */
   sessions?: WechatSessionSummary[];
+  /** 这些消息不再写进摘录。指纹仍按整窗计算。 */
+  seenKeys?: string[];
 }
 
 export async function loadWechatSessions(
@@ -328,12 +359,15 @@ export async function collectWechatDigest(
   }
 
   const messageCount = chats.reduce((sum, chat) => sum + chat.messages.length, 0);
+  const seen = new Set((options.seenKeys ?? []).filter((item) => item.length > 0));
+  const visible = withoutSeenMessages(chats, seen);
   return {
     ok: true,
     digest: {
       sessionsFingerprint: sessionFp,
       fingerprint: digestFingerprint(sessionFp, chats),
-      text: renderDigest(chats, sessionFp),
+      text: renderDigest(visible.chats, sessionFp),
+      messageKeys: visible.keys,
       scanned: { sessions: sessions.length, chats: chats.length, messages: messageCount },
       sessions
     }

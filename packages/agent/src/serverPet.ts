@@ -5,6 +5,7 @@ import { runPetGlance } from "./petScreen/glance";
 import { mainModelSeesImages } from "./runtime";
 import type { AgentRouteCtx } from "./serverHttp";
 import { readBody, writeJson, writeSse } from "./serverHttp";
+import { enterTrace, recordFeature, recordSpan } from "@hoshi/telemetry";
 
 export async function handlePet(
   ctx: AgentRouteCtx,
@@ -133,6 +134,9 @@ export async function handlePet(
           const recentSpeeches = (await ctx.repo.listMessages(sessionId, 40))
             .filter((item) => item.role === "assistant" && item.intervalId)
             .map((item) => item.content);
+          enterTrace(sessionId);
+          const glanceStarted = Date.now();
+          let glanceOk = true;
           const events = await runPetGlance({
             sessionId,
             sessionKind: session.kind,
@@ -150,16 +154,25 @@ export async function handlePet(
             completeChat: (messages) =>
               ctx.llm.completeChat(messages, [], {
                 timeoutMs: 60_000,
-                temperature: settings.model.temperature ?? undefined
+                temperature: settings.model.temperature ?? undefined,
+                purpose: "vision",
+                sessionId,
+                enableSearch: false
               }),
             appendMessage: (row) => ctx.repo.appendMessage(row)
           });
           for (const event of events) {
+            if (event.event === "error") {
+              glanceOk = false;
+            }
             writeSse(res, event);
           }
+          recordFeature("screen_glance", glanceOk);
+          recordSpan({ name: "vision", startedAt: glanceStarted, ok: glanceOk });
         }
       }
     } catch (error) {
+      recordFeature("screen_glance", false);
       const message = error instanceof Error ? error.message : "看桌面失败";
       writeSse(res, { event: "error", data: { message } });
     }

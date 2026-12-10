@@ -196,6 +196,11 @@ export interface AppearanceSettings {
   live2dAuto: Record<string, Live2dAutoToggles>;
 }
 
+export interface TelemetrySettings {
+  enabled: boolean;
+  shareScenes: boolean;
+}
+
 export interface HoshiSettings {
   model: ModelSettings;
   modelProfiles: ModelProfile[];
@@ -209,6 +214,7 @@ export interface HoshiSettings {
   knowledge: KnowledgeSettings;
   screen: ScreenSettings;
   wechat: WechatSettings;
+  telemetry: TelemetrySettings;
   appearance: AppearanceSettings;
 }
 
@@ -316,6 +322,10 @@ export const DEFAULT_HOSHI_SETTINGS: HoshiSettings = {
     syncIntervalMinutes: WECHAT_SYNC_DEFAULT_MINUTES,
     notifyNewMessages: true,
     notifyChats: []
+  },
+  telemetry: {
+    enabled: true,
+    shareScenes: false
   },
   appearance: {
     wallpaper: false,
@@ -461,6 +471,7 @@ export function resolveHoshiSettings(stored: unknown): HoshiSettings {
     },
     screen: { ...DEFAULT_HOSHI_SETTINGS.screen },
     wechat: { ...DEFAULT_HOSHI_SETTINGS.wechat },
+    telemetry: { ...DEFAULT_HOSHI_SETTINGS.telemetry },
     appearance: { ...DEFAULT_HOSHI_SETTINGS.appearance }
   };
 
@@ -478,6 +489,7 @@ export function resolveHoshiSettings(stored: unknown): HoshiSettings {
   const knowledge = isRecord(stored.knowledge) ? stored.knowledge : {};
   const screen = isRecord(stored.screen) ? stored.screen : {};
   const wechat = isRecord(stored.wechat) ? stored.wechat : {};
+  const telemetry = isRecord(stored.telemetry) ? stored.telemetry : {};
   const appearance = isRecord(stored.appearance) ? stored.appearance : {};
 
   const ttsBackendRaw = readString(voice.ttsBackend, seeded.voice.ttsBackend);
@@ -591,6 +603,10 @@ export function resolveHoshiSettings(stored: unknown): HoshiSettings {
           readPositiveInt(wechat.syncIntervalMinutes, seeded.wechat.syncIntervalMinutes)
         )
       )
+    },
+    telemetry: {
+      enabled: readBoolean(telemetry.enabled, seeded.telemetry.enabled),
+      shareScenes: readBoolean(telemetry.shareScenes, seeded.telemetry.shareScenes)
     },
     appearance: resolveAppearance(appearance, seeded.appearance)
   };

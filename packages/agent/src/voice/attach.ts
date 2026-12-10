@@ -14,6 +14,7 @@ import {
 import type { SessionContext } from "../sessionContext";
 import { WebSocket, WebSocketServer } from "ws";
 import { runSessionChat } from "../chatTurn";
+import { enterTrace, recordFeature, recordSpan } from "@hoshi/telemetry";
 import type { OpenAiCompatClient } from "../llm/openai";
 import type { AgentRuntime } from "../runtime";
 import type { MemoryRepo } from "../storage/memoryRepo";
@@ -91,6 +92,8 @@ class VoiceSession {
   private lastRate = 22050;
   private helloDone: Promise<void> = Promise.resolve();
   private pcmQueue: Buffer[] = [];
+  private asrListenAt: number | null = null;
+  private ttsFirstAt: number | null = null;
   private readonly startedAt = Date.now();
 
   constructor(
@@ -105,6 +108,9 @@ class VoiceSession {
           this.sendAudio("audio_begin", index, sampleRate);
         },
         pcm: (pcm) => {
+          if (this.ttsFirstAt == null && this.turnBusy) {
+            this.ttsFirstAt = Date.now();
+          }
           this.pcmBytes += pcm.length;
           if (!this.closed && this.ws.readyState === WebSocket.OPEN) {
             this.ws.send(pcm, { binary: true, compress: false });
@@ -130,6 +136,9 @@ class VoiceSession {
           return;
         }
         const pcm = Buffer.from(raw as Buffer);
+        if (this.asrListenAt == null && !this.turnBusy) {
+          this.asrListenAt = Date.now();
+        }
         if (this.asr) {
           this.asr.sendPcm(pcm);
         } else if (this.live) {
@@ -243,6 +252,7 @@ class VoiceSession {
     this.asrFeed = true;
     this.pendingFinals = [];
     this.pendingWakeKeyword = "";
+    this.asrListenAt = null;
     this.clearPlaybackWait();
     this.ttsPlaying = false;
     this.awaitingDrain = false;
@@ -269,6 +279,7 @@ class VoiceSession {
       text = stripWakeKeyword(text, keyword);
     }
     if (!hasSpeechContent(text)) {
+      this.asrListenAt = null;
       return;
     }
     const decision = decideAsrFinal({
@@ -348,6 +359,13 @@ class VoiceSession {
     this.chatAbort?.abort();
     this.chatAbort = new AbortController();
     const signal = this.chatAbort.signal;
+    enterTrace(this.sessionId);
+    if (this.asrListenAt != null) {
+      recordSpan({ name: "asr", startedAt: this.asrListenAt, ok: true });
+      this.asrListenAt = null;
+    }
+    const voiceStarted = Date.now();
+    this.ttsFirstAt = null;
     this.pcmBytes = 0;
     this.awaitingDrain = false;
     this.send({ type: "final", text, scope });
@@ -441,6 +459,7 @@ class VoiceSession {
         this.send({ type: "error", message, scope });
         logVoice({ phase: "chat", ok: false, ms: Date.now() - this.startedAt });
       }
+      recordFeature("voice_session", false);
       this.send({ type: "turn_done", scope, reason: "error" });
       if (this.current(scope)) {
         this.ttsPlaying = false;
@@ -452,6 +471,16 @@ class VoiceSession {
       return;
     }
     logVoice({ phase: "turn", ok: true, ms: Date.now() - this.startedAt, generation: scope.generation });
+    recordFeature("voice_session", true);
+    if (speakOn) {
+      recordSpan({
+        name: "tts",
+        startedAt: voiceStarted,
+        ok: true,
+        ttsFirstMs: this.ttsFirstAt == null ? Date.now() - voiceStarted : this.ttsFirstAt - voiceStarted,
+        ttsTotalMs: Date.now() - voiceStarted
+      });
+    }
     this.send({ type: "turn_done", scope, reason: "done" });
     this.ttsPlaying = false;
     if (speakOn && this.pcmBytes > 0) {

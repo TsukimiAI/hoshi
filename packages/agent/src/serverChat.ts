@@ -10,6 +10,7 @@ import { composeTurnHint } from "./retrieval/plan";
 import { SessionRepo } from "./storage/sessionRepo";
 import type { AgentRouteCtx } from "./serverHttp";
 import { readBody, resolveChatDeskMode, writeJson, writeSse } from "./serverHttp";
+import { enterTrace, recordSpan } from "@hoshi/telemetry";
 
 const TRANSCRIBE_BODY_LIMIT = Math.floor(2.5 * 1024 * 1024);
 
@@ -31,6 +32,8 @@ export async function handleChat(
       return;
     }
     const started = Date.now();
+    const sessionId = body.sessionId?.trim() || "transcribe";
+    enterTrace(sessionId);
     try {
       const voice = ctx.getVoiceSettings();
       const text = await transcribeOnce({
@@ -47,6 +50,7 @@ export async function handleChat(
           ms: Date.now() - started
         })
       );
+      recordSpan({ name: "asr", startedAt: started, ok: true });
       if (!res.headersSent) {
         writeJson(res, 200, { text });
       }
@@ -62,6 +66,7 @@ export async function handleChat(
           ...(statusMatch ? { status: Number(statusMatch[1]) } : {})
         })
       );
+      recordSpan({ name: "asr", startedAt: started, ok: false });
       if (!res.headersSent) {
         writeJson(res, 502, { error: "transcribe_failed", message });
       }
@@ -134,6 +139,7 @@ export async function handleChat(
     webAcquired = true;
     ctx.canvasHost.setTurnHint(hint);
     const runTurn = async (): Promise<void> => {
+      enterTrace(sessionId);
       const images = sanitizeChatImages(body.images);
       const chatSettings = ctx.getChatSettings();
       const { history, compactUsage, lookback, messageIds } = await buildSessionContext(
@@ -204,14 +210,13 @@ export async function handleChat(
                 userMessageId,
                 steps: steps ?? []
               });
-              const validationError = ctx.canvasHost.takeValidationError();
-              const items = validationError ? [] : ctx.canvasRepo.list(sid);
+              const published = ctx.canvasHost.publish();
               const document = {
                 version: 1 as const,
                 turnId,
                 sessionId: sid,
-                items,
-                ...(validationError ? { validationError } : {})
+                items: published.items,
+                ...(published.validationError ? { validationError: published.validationError } : {})
               };
               ctx.canvasRepo.saveSnapshot({
                 turnId,
@@ -220,7 +225,9 @@ export async function handleChat(
                 document
               });
               ctx.canvasHost.takeChanges();
-              return validationError ? { items, validationError } : { items };
+              return published.validationError
+                ? { items: published.items, validationError: published.validationError }
+                : { items: published.items };
             }
           : undefined
       })) {

@@ -1,5 +1,6 @@
 import type { ChatMessage, ChatSettings, LlmUsage } from "@hoshi/shared";
 import type { OpenAiCompatClient } from "./llm/openai";
+import { recordSpan } from "@hoshi/telemetry";
 import { findImageLookback, type ImageLookback } from "./chatImages";
 import { estimateTokenCount, SessionRepo } from "./storage/sessionRepo";
 
@@ -105,6 +106,7 @@ export async function buildSessionContext(
   let triedCompact = false;
   if (shouldCompact && chatMessages.length > chat.compactKeepRecent) {
     triedCompact = true;
+    const compactStarted = Date.now();
     const compactable = chatMessages.slice(0, chatMessages.length - chat.compactKeepRecent);
     const keep = chatMessages.slice(chatMessages.length - chat.compactKeepRecent);
     const compactLines = compactable.map((message) => {
@@ -128,6 +130,7 @@ export async function buildSessionContext(
       firstCompactedMessageId: compactable[0]?.id ?? null,
       lastCompactedMessageId: compactable[compactable.length - 1]?.id ?? null
     });
+    recordSpan({ name: "compact", startedAt: compactStarted, ok: Boolean(compacted) });
     if (!compacted) {
       compactUsage = undefined;
     }

@@ -36,6 +36,9 @@ importers:
       '@hoshi/shared':
         specifier: workspace:*
         version: link:../../packages/shared
+      '@hoshi/telemetry':
+        specifier: workspace:*
+        version: link:../../packages/telemetry
       mammoth:
         specifier: ^1.12.3
         version: 1.12.3
@@ -67,6 +70,9 @@ importers:
       '@hoshi/shared':
         specifier: workspace:*
         version: link:../shared
+      '@hoshi/telemetry':
+        specifier: workspace:*
+        version: link:../telemetry
       sqlite-vec:
         specifier: ^0.1.9
         version: 0.1.9
@@ -79,6 +85,12 @@ importers:
         version: 8.18.1
 
   packages/shared: {}
+
+  packages/telemetry:
+    dependencies:
+      '@hoshi/shared':
+        specifier: workspace:*
+        version: link:../shared
 
 packages:
 

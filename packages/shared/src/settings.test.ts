@@ -238,6 +238,20 @@ describe("resolveHoshiSettings", () => {
     );
   });
 
+  it("旧配置没有上报字段时使用默认开关", () => {
+    expect(resolveHoshiSettings({ model: { model: "qwen" } }).telemetry).toEqual(
+      DEFAULT_HOSHI_SETTINGS.telemetry
+    );
+    expect(
+      resolveHoshiSettings({
+        telemetry: { enabled: false, shareScenes: true }
+      }).telemetry
+    ).toEqual({
+      enabled: false,
+      shareScenes: true
+    });
+  });
+
   it("可关闭记忆自动写入", () => {
     expect(resolveHoshiSettings({ chat: { memoryAutoWrite: false } }).chat.memoryAutoWrite).toBe(
       false

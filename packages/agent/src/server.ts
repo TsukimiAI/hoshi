@@ -170,7 +170,7 @@ export function createAgentServer(config: AgentServerConfig) {
   const rewriteQueryFn = (query: string, mode: "rewrite" | "multi"): Promise<string[]> =>
     rewriteQuery(
       (messages) =>
-        llm.completeChat(messages, [], { timeoutMs: 15000, enableSearch: false }).then((r) => r.content),
+        llm.completeChat(messages, [], { timeoutMs: 15000, enableSearch: false, purpose: "tool" }).then((r) => r.content),
       query,
       mode
     );

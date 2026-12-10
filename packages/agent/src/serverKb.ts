@@ -10,6 +10,7 @@ import type {
 } from "./knowledge/types";
 import type { AgentRouteCtx } from "./serverHttp";
 import { readBody, writeJson } from "./serverHttp";
+import { recordFeature } from "@hoshi/telemetry";
 
 export async function handleKb(
   ctx: AgentRouteCtx,
@@ -89,13 +90,19 @@ export async function handleKb(
         writeJson(res, 413, { error: "text_too_large", message: `文本超过上限 ${MAX_TEXT_CHARS} 字符` });
         return true;
       }
-      const result = await ctx.knowledgeService.ingestDocument({
-        collectionId: docsMatch[1],
-        title: body.title?.trim() || "未命名文档",
-        sourceName: body.sourceName ?? "",
-        mime: body.mime ?? "text/plain",
-        text
-      });
+      let result: Awaited<ReturnType<typeof ctx.knowledgeService.ingestDocument>>;
+      try {
+        result = await ctx.knowledgeService.ingestDocument({
+          collectionId: docsMatch[1],
+          title: body.title?.trim() || "未命名文档",
+          sourceName: body.sourceName ?? "",
+          mime: body.mime ?? "text/plain",
+          text
+        });
+      } catch (error) {
+        recordFeature("knowledge_ingest", false);
+        throw error;
+      }
       console.error(
         JSON.stringify({
           src: "hoshi.kb",
@@ -105,6 +112,7 @@ export async function handleKb(
           action: result.action
         })
       );
+      recordFeature("knowledge_ingest", true);
       writeJson(res, 200, result);
       return true;
     }
@@ -112,11 +120,18 @@ export async function handleKb(
 
   const docRetryMatch = url.pathname.match(/^\/v1\/kb\/documents\/([0-9a-fA-F-]+)\/retry$/);
   if (docRetryMatch && method === "POST") {
-    const doc = await ctx.knowledgeService.retryDocument(docRetryMatch[1]);
+    let doc: Awaited<ReturnType<typeof ctx.knowledgeService.retryDocument>>;
+    try {
+      doc = await ctx.knowledgeService.retryDocument(docRetryMatch[1]);
+    } catch (error) {
+      recordFeature("knowledge_ingest", false);
+      throw error;
+    }
     if (!doc) {
       writeJson(res, 404, { error: "document_not_found_or_no_source" });
       return true;
     }
+    recordFeature("knowledge_ingest", true);
     writeJson(res, 200, doc);
     return true;
   }
@@ -201,20 +216,27 @@ export async function handleKb(
       writeJson(res, 400, { error: "query_required" });
       return true;
     }
-    if (body.includeTrace) {
-      const { hits, trace } = await ctx.knowledgeService.searchWithTrace(query, {
-        collectionIds: body.collectionIds,
-        topK: body.topK
-      });
-      const data: KnowledgeSearchTraceResponse = { hits, trace };
-      writeJson(res, 200, data);
-    } else {
-      const hits = await ctx.knowledgeService.search(query, {
-        collectionIds: body.collectionIds,
-        topK: body.topK
-      });
-      const data: KnowledgeSearchResponse = { hits };
-      writeJson(res, 200, data);
+    try {
+      if (body.includeTrace) {
+        const { hits, trace } = await ctx.knowledgeService.searchWithTrace(query, {
+          collectionIds: body.collectionIds,
+          topK: body.topK
+        });
+        recordFeature("knowledge_search", true, { n: hits.length });
+        const data: KnowledgeSearchTraceResponse = { hits, trace };
+        writeJson(res, 200, data);
+      } else {
+        const hits = await ctx.knowledgeService.search(query, {
+          collectionIds: body.collectionIds,
+          topK: body.topK
+        });
+        recordFeature("knowledge_search", true, { n: hits.length });
+        const data: KnowledgeSearchResponse = { hits };
+        writeJson(res, 200, data);
+      }
+    } catch (error) {
+      recordFeature("knowledge_search", false);
+      throw error;
     }
     return true;
   }
@@ -222,8 +244,10 @@ export async function handleKb(
   if (method === "POST" && url.pathname === "/v1/kb/reindex-all") {
     try {
       const result = await ctx.knowledgeService.reindexAll();
+      recordFeature("knowledge_ingest", true);
       writeJson(res, 200, result);
     } catch (error) {
+      recordFeature("knowledge_ingest", false);
       writeJson(res, 500, { error: "reindex_failed", message: error instanceof Error ? error.message : "unknown" });
     }
     return true;

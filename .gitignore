@@ -24,6 +24,7 @@ apps/desktop/vendor/whisper/**
 apps/desktop/vendor/live2d/**
 example-live2d/
 otherAgent/
+hoshimi/
 .electron-cache
 packages/agent/eval-runs/
 

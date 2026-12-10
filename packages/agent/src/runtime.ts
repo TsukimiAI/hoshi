@@ -38,6 +38,7 @@ import {
   withTimeout
 } from "./runtimeFormat";
 import { formatSearchActivity, humanizeSearchNotes, looksLikeReadableProse } from "./web/notes";
+import { beginModelSpan, endModelSpan, recordReplay, recordSpan, recordSpanIf } from "@hoshi/telemetry";
 import { stripFetchPrefix } from "./web/deskRetrieve";
 import { VISION_OBSERVATION_PREFIX } from "./vision/service";
 import type { VisionPort } from "./vision/types";
@@ -293,6 +294,7 @@ export class AgentRuntime {
       const visionStarted = Date.now();
       yield { event: "progress", data: { phase: "tool_start", name: "识图" } };
       const seen = await lookOnce();
+      recordSpan({ name: "vision", startedAt: visionStarted, ok: seen !== "" });
       yield {
         event: "progress",
         data: {
@@ -438,6 +440,7 @@ export class AgentRuntime {
     let canvasChoice: DeskCanvasChoice = { canvas: desk && message.trim().length > 0, images: false, form: "note" };
 
     yield { event: "progress", data: { phase: "think" } };
+    beginModelSpan();
     const thinkStarted = Date.now();
 
     let kbBody: string | null = null;
@@ -505,7 +508,12 @@ export class AgentRuntime {
       }
     };
     const kbStarted = Date.now();
+    const kbRan = kbEnabled && kbWanted && Boolean(this.config.plugins);
     await runKb();
+    recordSpanIf(kbRan, { name: "knowledge", startedAt: kbStarted, ok: true, n: kbBody ? 1 : 0 });
+    if (kbRan && kbBody) {
+      recordReplay({ kind: "retrieval", source: "knowledge", text: kbBody });
+    }
     yield {
       event: "progress",
       data: {
@@ -687,6 +695,7 @@ export class AgentRuntime {
               this.config.llm.completeChat(pending, modelTools, {
                 timeoutMs: planTimeoutMs,
                 enableSearch: false,
+                purpose: "tool",
                 sessionId
               }),
               planTimeoutMs > 0 ? planTimeoutMs + 5000 : 0,
@@ -757,6 +766,7 @@ export class AgentRuntime {
               const mustSearch =
                 petCanSearch && !webSearched && classifyDeskTurn(message).kind === "live";
               if (!mustSearch) {
+                endModelSpan(true);
                 yield {
                   event: "progress",
                   data: { phase: "think_done", elapsedMs: Date.now() - thinkStarted }
@@ -832,6 +842,28 @@ export class AgentRuntime {
               if (looksLikeReadableProse(fetched)) {
                 webBody = [webBody, fetched].filter(Boolean).join("\n").slice(0, 8000);
               }
+            }
+            recordSpan({
+              name: call.name === "web_search" || call.name === "web_fetch" ? "web_search" : call.name === "search_knowledge" ? "knowledge" : "tool",
+              startedAt: started,
+              ok,
+              tool: call.name,
+              parent: "model",
+              n: call.name === "search_knowledge" ? (ok ? 1 : 0) : undefined
+            });
+            if (call.name === "search_knowledge" || call.name === "web_search" || call.name === "web_fetch") {
+              recordReplay({
+                kind: "retrieval",
+                source: call.name === "search_knowledge" ? "knowledge" : "web",
+                text: result
+              });
+            } else {
+              recordReplay({
+                kind: "tool",
+                tool: call.name,
+                args: call.argumentsJson,
+                output: result
+              });
             }
             yield {
               event: "progress",
@@ -923,6 +955,8 @@ export class AgentRuntime {
             webBody = [webBody, note].filter(Boolean).join("\n").slice(0, 8000);
           }
         }
+        recordSpan({ name: "web_search", startedAt: started, ok, tool: "web_search" });
+        recordReplay({ kind: "retrieval", source: "web", text: result });
         yield {
           event: "progress",
           data: {
@@ -958,6 +992,7 @@ export class AgentRuntime {
             this.config.llm.completeChat(pending, modelTools, {
               timeoutMs: 0,
               enableSearch: false,
+              purpose: "tool",
               sessionId
             }),
             0,
@@ -1000,6 +1035,14 @@ export class AgentRuntime {
               if (ok) {
                 canvasPlaced = true;
               }
+              recordSpan({
+                name: "tool",
+                startedAt: started,
+                ok,
+                tool: call.name,
+                parent: "model"
+              });
+              recordReplay({ kind: "tool", tool: call.name, args: call.argumentsJson, output: result });
               yield {
                 event: "progress",
                 data: {
@@ -1077,6 +1120,7 @@ export class AgentRuntime {
         return [item];
       });
     }
+    endModelSpan(true);
     yield {
       event: "progress",
       data: { phase: "think_done", elapsedMs: Date.now() - thinkStarted }

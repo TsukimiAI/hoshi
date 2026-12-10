@@ -7,9 +7,10 @@
     "declaration": true,
     "baseUrl": "../..",
     "paths": {
-      "@hoshi/shared": ["packages/shared/src/index.ts"]
+      "@hoshi/shared": ["packages/shared/src/index.ts"],
+      "@hoshi/telemetry": ["packages/telemetry/src/index.ts"]
     }
   },
   "include": ["src"],
-  "references": [{ "path": "../shared" }]
+  "references": [{ "path": "../shared" }, { "path": "../telemetry" }]
 }

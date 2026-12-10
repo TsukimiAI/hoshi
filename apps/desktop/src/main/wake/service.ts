@@ -1,6 +1,7 @@
 import { readFile } from "node:fs/promises";
 import { join } from "node:path";
 import type { WakeSensitivity, WakeSettings } from "@hoshi/shared";
+import { recordFeature } from "@hoshi/telemetry";
 import { WakeDetector } from "./detector";
 import { keywordTokens } from "./keywords";
 import { modelDirForWorker, verifyWakeModels } from "../wakeModels";
@@ -52,7 +53,10 @@ export class WakeService {
     }
     await this.stop();
     const detector = new WakeDetector({
-      onKeyword: (keyword) => this.onEvent?.({ type: "keyword", keyword }),
+      onKeyword: (keyword) => {
+        recordFeature("wake", true);
+        this.onEvent?.({ type: "keyword", keyword });
+      },
       onError: (message) => {
         this.onEvent?.({ type: "error", message });
       }

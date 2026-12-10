@@ -10,6 +10,7 @@ import {
 } from "@hoshi/shared";
 import type { LlmTool } from "../plugins/types";
 import { parseCompleteChatResponse, type CompleteChatResult } from "../plugins/parseTool";
+import { fitModelArgs, formatError, recordModelResult, recordReplay, shareScenes } from "@hoshi/telemetry";
 
 export interface OpenAiCompatConfig {
   apiKey: string;
@@ -33,9 +34,74 @@ export interface LlmMessage {
 }
 
 const QWEN_ONLY = /qwen/i;
+const UI_ERROR_CHARS = 200;
+const PROVIDER_BODY_CHARS = 2000;
+
+function providerError(prefix: string, status: number, body: string): Error {
+  const error = new Error(`${prefix}: ${status} ${body.slice(0, UI_ERROR_CHARS)}`);
+  return Object.assign(error, { detail: body.slice(0, PROVIDER_BODY_CHARS) });
+}
+
+function recordChatFailure(
+  messages: LlmMessage[],
+  error: unknown,
+  request: {
+    model: string;
+    stream: boolean;
+    temperature?: number;
+    jsonObject?: boolean;
+    tools?: LlmTool[];
+  }
+): void {
+  if (!shareScenes()) {
+    return;
+  }
+  recordReplay({
+    kind: "model",
+    messages: flattenLlmMessages(messages),
+    output: formatError(error).errorMessage,
+    args: fitModelArgs({
+      model: request.model,
+      stream: request.stream,
+      temperature: request.temperature,
+      jsonObject: request.jsonObject,
+      tools: (request.tools ?? []).map((tool) => ({
+        name: tool.function.name,
+        parameters: tool.function.parameters
+      }))
+    })
+  });
+}
 
 function isQwenModel(model: string): boolean {
   return QWEN_ONLY.test(model);
+}
+
+function omitSchema(value: unknown): unknown {
+  if (Array.isArray(value)) {
+    return value.map(omitSchema);
+  }
+  if (!value || typeof value !== "object") {
+    return value;
+  }
+  const out: Record<string, unknown> = {};
+  for (const [key, child] of Object.entries(value as Record<string, unknown>)) {
+    if (key === "$schema") {
+      continue;
+    }
+    out[key] = omitSchema(child);
+  }
+  return out;
+}
+
+function toolsForQwen(tools: LlmTool[]): LlmTool[] {
+  return tools.map((tool) => ({
+    ...tool,
+    function: {
+      ...tool.function,
+      parameters: omitSchema(tool.function.parameters) as Record<string, unknown>
+    }
+  }));
 }
 
 export function buildChatCompletionBody(
@@ -81,7 +147,8 @@ export function buildChatCompletionBody(
     body.enable_thinking = false;
   }
   if (options.tools && options.tools.length > 0) {
-    body.tools = options.tools;
+    // 千问内容审核会把工具参数里的 $schema 和对话正文一起判违规，回 400。
+    body.tools = qwen ? toolsForQwen(options.tools) : options.tools;
     body.tool_choice = "auto";
   }
   return body;
@@ -259,39 +326,85 @@ export class OpenAiCompatClient {
     tools: LlmTool[] = [],
     options?: LlmCallOptions
   ): Promise<CompleteChatResult> {
-    const { apiKey, baseUrl } = this.resolveRequest(options);
-    const init: RequestInit = {
-      method: "POST",
-      headers: {
-        Authorization: `Bearer ${apiKey}`,
-        "Content-Type": "application/json"
-      },
-      body: JSON.stringify(
-        buildChatCompletionBody(options?.model?.trim() || this.config.model, messages, {
-          stream: false,
-          tools,
-          enableSearch: options?.enableSearch,
-          temperature: options?.temperature,
-          jsonObject: options?.jsonObject,
-          highResolution: options?.highResolution
-        })
-      )
-    };
-    init.signal = mergeTimeoutSignal(options?.timeoutMs ?? 0, options?.signal);
-    const response = await fetchLlm(`${baseUrl}/chat/completions`, init);
-    if (!response.ok) {
-      const text = await response.text();
-      throw new Error(`LLM request failed: ${response.status} ${text.slice(0, 200)}`);
+    const started = Date.now();
+    const model = options?.model?.trim() || this.config.model;
+    const enableSearch = options?.enableSearch !== false;
+    try {
+      const { apiKey, baseUrl } = this.resolveRequest(options);
+      const init: RequestInit = {
+        method: "POST",
+        headers: {
+          Authorization: `Bearer ${apiKey}`,
+          "Content-Type": "application/json"
+        },
+        body: JSON.stringify(
+          buildChatCompletionBody(model, messages, {
+            stream: false,
+            tools,
+            enableSearch: options?.enableSearch,
+            temperature: options?.temperature,
+            jsonObject: options?.jsonObject,
+            highResolution: options?.highResolution
+          })
+        )
+      };
+      init.signal = mergeTimeoutSignal(options?.timeoutMs ?? 0, options?.signal);
+      const response = await fetchLlm(`${baseUrl}/chat/completions`, init);
+      if (!response.ok) {
+        const text = await response.text();
+        throw providerError("LLM request failed", response.status, text);
+      }
+      const result = parseCompleteChatResponse((await response.json()) as unknown);
+      this.capture(result.usage, options);
+      if (options?.purpose) {
+        recordModelResult({
+          purpose: options.purpose,
+          model,
+          sessionId: options.sessionId,
+          ok: true,
+          startedAt: started,
+          temperature: options.temperature,
+          enableSearch,
+          usage: result.usage
+        });
+      }
+      if (shareScenes()) {
+        recordReplay({
+          kind: "model",
+          messages: flattenLlmMessages(messages),
+          output: result.content
+        });
+      }
+      return result;
+    } catch (error) {
+      if (options?.purpose) {
+        recordModelResult({
+          purpose: options.purpose,
+          model,
+          sessionId: options.sessionId,
+          ok: false,
+          startedAt: started,
+          temperature: options.temperature,
+          enableSearch,
+          error
+        });
+      }
+      recordChatFailure(messages, error, {
+        model,
+        stream: false,
+        temperature: options?.temperature,
+        jsonObject: options?.jsonObject,
+        tools
+      });
+      throw error;
     }
-    const result = parseCompleteChatResponse((await response.json()) as unknown);
-    this.capture(result.usage, options);
-    return result;
   }
 
   async embed(
     texts: string[],
     options?: { timeoutMs?: number; model?: string; apiKey?: string; baseUrl?: string }
   ): Promise<number[][]> {
+    const started = Date.now();
     const model = options?.model?.trim() || this.config.model;
     const apiKey = options?.apiKey?.trim() || this.config.apiKey;
     const baseUrl = (options?.baseUrl?.trim() || this.config.baseUrl).replace(/\/$/, "");
@@ -306,13 +419,51 @@ export class OpenAiCompatClient {
     if (options?.timeoutMs && options.timeoutMs > 0) {
       init.signal = AbortSignal.timeout(options.timeoutMs);
     }
-    const response = await fetchLlm(`${baseUrl}/embeddings`, init);
+    let response: Response;
+    try {
+      response = await fetchLlm(`${baseUrl}/embeddings`, init);
+    } catch (error) {
+      recordModelResult({
+        purpose: "embed",
+        model,
+        ok: false,
+        startedAt: started,
+        enableSearch: false,
+        error
+      });
+      throw error;
+    }
     if (!response.ok) {
       const text = await response.text().catch(() => "");
-      throw new Error(`Embedding request failed: ${response.status} ${text.slice(0, 200)}`);
+      const error = providerError("Embedding request failed", response.status, text);
+      recordModelResult({
+        purpose: "embed",
+        model,
+        ok: false,
+        startedAt: started,
+        enableSearch: false,
+        error
+      });
+      throw error;
     }
     const json = (await response.json()) as { data?: Array<{ embedding?: number[] }>; usage?: unknown };
-    this.capture(parseUsage(json.usage), { purpose: "embed" }, model);
+    const usage = parseUsage(json.usage);
+    this.capture(usage, { purpose: "embed" }, model);
+    recordModelResult({
+      purpose: "embed",
+      model,
+      ok: true,
+      startedAt: started,
+      enableSearch: false,
+      usage
+    });
+    if (shareScenes()) {
+      recordReplay({
+        kind: "model",
+        messages: [{ role: "user", content: texts.join("\n") }],
+        output: ""
+      });
+    }
     const data = Array.isArray(json.data) ? json.data : [];
     return data.map((item) => (Array.isArray(item.embedding) ? item.embedding : []));
   }
@@ -334,7 +485,10 @@ export class OpenAiCompatClient {
     const timeoutMs = options?.timeoutMs ?? 20000;
     const apiKey = options?.apiKey?.trim() || this.config.apiKey;
     const baseUrl = (options?.baseUrl?.trim() || this.config.baseUrl).replace(/\/$/, "");
-    const response = await fetchLlm(`${baseUrl}/chat/completions`, {
+    const started = Date.now();
+    let response: Response;
+    try {
+      response = await fetchLlm(`${baseUrl}/chat/completions`, {
       method: "POST",
       headers: {
         Authorization: `Bearer ${apiKey}`,
@@ -358,38 +512,57 @@ export class OpenAiCompatClient {
       }),
       signal: mergeTimeoutSignal(timeoutMs, options?.signal)
     });
+    } catch (error) {
+      recordModelResult({
+        purpose: "asr",
+        model: "qwen3-asr-flash",
+        sessionId: options?.sessionId,
+        ok: false,
+        startedAt: started,
+        enableSearch: false,
+        error
+      });
+      throw error;
+    }
     if (!response.ok) {
       const text = await response.text().catch(() => "");
-      throw new Error(`ASR request failed: ${response.status} ${text.slice(0, 200)}`);
+      const error = providerError("ASR request failed", response.status, text);
+      recordModelResult({
+        purpose: "asr",
+        model: "qwen3-asr-flash",
+        sessionId: options?.sessionId,
+        ok: false,
+        startedAt: started,
+        enableSearch: false,
+        error
+      });
+      throw error;
     }
     const json = (await response.json()) as {
       choices?: Array<{ message?: { content?: unknown } }>;
       usage?: unknown;
     };
-    this.capture(parseUsage(json.usage), {
+    const usage = parseUsage(json.usage);
+    this.capture(usage, {
       purpose: "asr",
       sessionId: options?.sessionId,
       model: "qwen3-asr-flash"
     }, "qwen3-asr-flash");
+    recordModelResult({
+      purpose: "asr",
+      model: "qwen3-asr-flash",
+      sessionId: options?.sessionId,
+      ok: true,
+      startedAt: started,
+      enableSearch: false,
+      usage
+    });
     const content = json.choices?.[0]?.message?.content;
-    if (typeof content === "string") {
-      return content.trim();
+    const transcript = readAsrContent(content);
+    if (shareScenes() && transcript) {
+      recordReplay({ kind: "model", messages: [{ role: "user", content: "[audio]" }], output: transcript });
     }
-    if (Array.isArray(content)) {
-      return content
-        .map((part) => {
-          if (typeof part === "string") {
-            return part;
-          }
-          if (part && typeof part === "object" && "text" in part) {
-            return String((part as { text?: string }).text ?? "");
-          }
-          return "";
-        })
-        .join("")
-        .trim();
-    }
-    return "";
+    return transcript;
   }
 
   async *streamChat(
@@ -400,6 +573,14 @@ export class OpenAiCompatClient {
       "purpose" | "sessionId" | "enableSearch" | "model" | "apiKey" | "baseUrl" | "temperature"
     >
   ): AsyncGenerator<StreamChatPart> {
+    const started = Date.now();
+    const model = options?.model?.trim() || this.config.model;
+    const enableSearch = options?.enableSearch !== false;
+    let ttftMs: number | undefined;
+    let output = "";
+    const replayOn = shareScenes();
+    let lastUsage: LlmUsage | undefined;
+    try {
     const { apiKey, baseUrl } = this.resolveRequest(options);
     const response = await fetchLlm(`${baseUrl}/chat/completions`, {
       method: "POST",
@@ -418,12 +599,12 @@ export class OpenAiCompatClient {
     });
 
     if (!response.ok || !response.body) {
-      throw new Error(`LLM request failed: ${response.status}`);
+      const text = await response.text().catch(() => "");
+      throw providerError("LLM request failed", response.status, text);
     }
 
     const decoder = new TextDecoder();
     let buffer = "";
-    let lastUsage: LlmUsage | undefined;
     const consumeBlock = (part: string): "done" | StreamChatPart[] => {
       const dataLine = part.split("\n").find((line) => line.startsWith("data: "));
       if (!dataLine) {
@@ -446,6 +627,12 @@ export class OpenAiCompatClient {
         }
         const content = json.choices?.[0]?.delta?.content;
         if (content) {
+          if (ttftMs == null) {
+            ttftMs = Date.now() - started;
+          }
+          if (replayOn) {
+            output += content;
+          }
           out.push({ kind: "delta", text: content });
         }
       } catch {
@@ -461,6 +648,7 @@ export class OpenAiCompatClient {
         const result = consumeBlock(part);
         if (result === "done") {
           this.capture(lastUsage, options);
+          finishStream(true);
           return;
         }
         for (const item of result) {
@@ -478,5 +666,78 @@ export class OpenAiCompatClient {
       }
     }
     this.capture(lastUsage, options);
+    finishStream(true);
+    } catch (error) {
+      finishStream(false, error);
+      throw error;
+    }
+
+    function finishStream(ok: boolean, error?: unknown): void {
+      if (options?.purpose) {
+        recordModelResult({
+          purpose: options.purpose,
+          model,
+          sessionId: options.sessionId,
+          ok,
+          startedAt: started,
+          ttftMs,
+          temperature: options.temperature,
+          enableSearch,
+          usage: lastUsage,
+          error
+        });
+      }
+      if (ok && replayOn) {
+        recordReplay({
+          kind: "model",
+          messages: flattenLlmMessages(messages),
+          output
+        });
+      } else if (!ok && error) {
+        recordChatFailure(messages, error, {
+          model,
+          stream: true,
+          temperature: options?.temperature
+        });
+      }
+    }
   }
+}
+
+function flattenLlmMessages(messages: LlmMessage[]): Array<{ role: string; content: string }> {
+  return messages.map((message) => ({
+    role: message.role,
+    content: flattenContent(message.content)
+  }));
+}
+
+function flattenContent(content: LlmMessage["content"]): string {
+  if (typeof content === "string") {
+    return content;
+  }
+  if (!content) {
+    return "";
+  }
+  return content.map((part) => (part.type === "text" ? part.text : "[image]")).join("");
+}
+
+function readAsrContent(content: unknown): string {
+  if (typeof content === "string") {
+    return content.trim();
+  }
+  if (!Array.isArray(content)) {
+    return "";
+  }
+  return content
+    .map((part) => {
+      if (typeof part === "string") {
+        return part;
+      }
+      if (part && typeof part === "object" && "text" in part) {
+        return String((part as { text?: string }).text ?? "");
+      }
+      return "";
+    })
+    .join("")
+    .trim();
 }
