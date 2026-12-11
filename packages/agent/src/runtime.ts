@@ -524,6 +524,14 @@ export class AgentRuntime {
         elapsedMs: Date.now() - kbStarted
       }
     };
+    const namedNoteMiss =
+      !desk &&
+      noteQuestion &&
+      kbEnabled &&
+      kbWanted &&
+      !kbBody &&
+      !webBody &&
+      /[A-Za-z][A-Za-z0-9]*(?:[\s.\-][A-Za-z0-9]+)*\s*[里中]/.test(message);
     const promptMessages: ChatMessage[] = [
       { role: "system", content: this.config.persona.systemPrompt },
       ...termNoteMessages(this.config.persona),
@@ -763,7 +771,7 @@ export class AgentRuntime {
               continue;
             }
             if ((complete.content ?? "").trim() && body.workspace !== "desk") {
-              if (noteQuestion && kbEnabled && kbWanted && !kbBody && !webBody) {
+              if (namedNoteMiss) {
                 break;
               }
               const mustSearch =
@@ -1132,7 +1140,7 @@ export class AgentRuntime {
     const speakTimeoutMs = desk ? 120000 : 90000;
     let spoke = 0;
     try {
-      if (!desk && noteQuestion && kbEnabled && kbWanted && !kbBody && !webBody) {
+      if (namedNoteMiss) {
         const text = localize("没找到相关笔记。请核对文件名，或把原文放进知识库。");
         for await (const event of emitText(this.config.persona, text, captureEmotion, this.showParenText)) {
           spoke += 1;

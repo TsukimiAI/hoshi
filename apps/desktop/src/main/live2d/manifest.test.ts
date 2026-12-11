@@ -1,4 +1,4 @@
-import { mkdtempSync, mkdirSync, writeFileSync } from "node:fs";
+import { existsSync, mkdtempSync, mkdirSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join, resolve } from "node:path";
 import { describe, expect, it } from "vitest";
@@ -97,7 +97,10 @@ describe("live2d manifest", () => {
     expect(resolveLive2dFile(root, "nested/../../a.txt")).toBeNull();
   });
 
-  it("读取仓库里的 haru 样例", () => {
+  const haruRoot = join(process.cwd(), "example-live2d/haru_ja");
+  const hasHaru = existsSync(haruRoot);
+
+  it.skipIf(!hasHaru)("读取仓库里的 haru 样例", () => {
     const root = join(process.cwd(), "example-live2d/haru_ja");
     const manifest = buildLive2dManifest(root);
     expect(manifest.modelUrl).toBe(modelUrlOf(root, "runtime/haru.model3.json"));
@@ -119,7 +122,8 @@ describe("live2d manifest", () => {
   });
 
   it("按内容判定模式：haru 走表情，空模型走 VTS", () => {
-    const haru = buildLive2dManifest(join(process.cwd(), "example-live2d/haru_ja"));
+    if (hasHaru) {
+    const haru = buildLive2dManifest(haruRoot);
     expect(haru.mode).toBe("emotion");
     expect(haru.capabilities.expressions).toContain("Smile");
     expect(haru.capabilities.motionGroups.map((group) => group.name)).toEqual(
@@ -130,6 +134,7 @@ describe("live2d manifest", () => {
     expect(haru.capabilities.hasPose).toBe(true);
     expect(haru.poseUrl).toContain("haru.pose3.json");
     expect(haru.capabilities.lipSyncIds).toEqual(["PARAM_MOUTH_OPEN_Y"]);
+    }
 
     const root = mkdtempSync(join(tmpdir(), "hoshi-l2-"));
     writeModel(root, "a.model3.json", { FileReferences: { Motions: { Idle: [{}] } } });
@@ -144,8 +149,9 @@ describe("live2d manifest", () => {
     const root = mkdtempSync(join(tmpdir(), "hoshi-l2-"));
     writeModel(root, "a.model3.json", { FileReferences: { Motions: { Idle: [{}] } } });
     expect(buildLive2dManifest(root, "emotion").mode).toBe("emotion");
-    const haru = join(process.cwd(), "example-live2d/haru_ja");
-    expect(buildLive2dManifest(haru, "vts").mode).toBe("vts");
+    if (hasHaru) {
+      expect(buildLive2dManifest(haruRoot, "vts").mode).toBe("vts");
+    }
   });
 
   it("VTS 导出（model3 未声明动作与表情）走参数模式", () => {
@@ -165,8 +171,8 @@ describe("live2d manifest", () => {
     expect(manifest.capabilities.lipSyncIds).toEqual(["ParamMouthOpenY", "PARAM_MOUTH_OPEN_Y"]);
   });
 
-  it("模型 URL 可还原回登记的目录", () => {
-    const root = join(process.cwd(), "example-live2d/haru_ja");
+  it.skipIf(!hasHaru)("模型 URL 可还原回登记的目录", () => {
+    const root = haruRoot;
     const manifest = buildLive2dManifest(root);
     const url = new URL(manifest.modelUrl);
     const pathname = decodeURIComponent(url.pathname.replace(/^\/+/, ""));
