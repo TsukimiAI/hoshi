@@ -1,5 +1,6 @@
 import { DatabaseSync } from "node:sqlite";
 import { randomUUID } from "node:crypto";
+import type { UsagePurpose } from "@hoshi/shared";
 import { OpenAiCompatClient } from "../llm/openai";
 import type { LlmMessage } from "../llm/openai";
 import { OpenAiCompatEmbedding } from "../knowledge/embedding";
@@ -10,6 +11,7 @@ import { loadVecExtension } from "../knowledge/schema";
 import { migrateDb } from "../storage/db";
 import { runLiveEval } from "../memory/eval/live";
 import { scoreInjectEmbedded, scoreRouter, skippedMetric } from "./evaluators";
+import { withEvalSink } from "./ingest";
 import { loadInjectDataset, loadKbCorpus, loadKbQrels, loadRouterDataset } from "./load";
 import {
   EVAL_EMBEDDING_MODEL,
@@ -19,7 +21,7 @@ import {
   resolveBaseUrl,
   resolveChatModel
 } from "./settings";
-import type { ExperimentRecord, EvalTier, FailureRow, MetricScore } from "./types";
+import type { CaseResult, ExperimentRecord, EvalTier, FailureRow, MetricScore } from "./types";
 
 function isTimeoutError(error: unknown): boolean {
   return error instanceof Error && error.message === "模型请求超时";
@@ -40,10 +42,10 @@ async function withTimeoutRetry<T>(fn: () => Promise<T>, attempts = 3): Promise<
   throw last;
 }
 
-function completeChat(client: OpenAiCompatClient, temperature?: number) {
+function completeChat(client: OpenAiCompatClient, temperature?: number, purpose?: UsagePurpose) {
   return async (messages: LlmMessage[]): Promise<string> => {
     const response = await withTimeoutRetry(() =>
-      client.completeChat(messages, [], { enableSearch: false, timeoutMs: 60000, temperature })
+      client.completeChat(messages, [], { enableSearch: false, timeoutMs: 60000, temperature, purpose })
     );
     return response.content;
   };
@@ -74,10 +76,12 @@ export async function runExperiment(tier: EvalTier): Promise<ExperimentRecord> {
 
   const metrics: Record<string, MetricScore> = {};
   const failures: FailureRow[] = [];
+  const cases: CaseResult[] = [];
 
   const routerScores = scoreRouter(router.cases);
   Object.assign(metrics, routerScores.metrics);
   failures.push(...routerScores.failures);
+  cases.push(...routerScores.cases);
 
   metrics["memory.inject.precision"] = skippedMetric("code", "needs embeddings", inject.cases.length);
   metrics["memory.inject.recall"] = skippedMetric("code", "needs embeddings", inject.cases.length);
@@ -89,7 +93,8 @@ export async function runExperiment(tier: EvalTier): Promise<ExperimentRecord> {
     datasets,
     search: EVAL_SEARCH_PIN,
     metrics,
-    failures
+    failures,
+    cases
   };
 
   if (tier !== "live") {
@@ -120,8 +125,10 @@ export async function runExperiment(tier: EvalTier): Promise<ExperimentRecord> {
     model: chatModel
   });
 
+  const traceSessionId = process.env.HOSHI_EVAL_INGEST_URL?.trim() ? `eval:${record.experimentId}` : undefined;
+
   try {
-    const memory = await runLiveEval(completeChat(client, 0));
+    const memory = await withEvalSink(() => runLiveEval(completeChat(client, 0, "extract"), traceSessionId));
     metrics["memory.extract.abstain"] = {
       value: memory.extract_abstain_acc,
       n: memory.abstain_n,
@@ -139,6 +146,15 @@ export async function runExperiment(tier: EvalTier): Promise<ExperimentRecord> {
     };
     for (const line of memory.failures) {
       failures.push({ id: "memory_live", metric: "memory.extract", reason: line });
+    }
+    for (const row of memory.cases) {
+      cases.push({
+        id: row.id,
+        suite: "memory-extract",
+        status: row.passed ? "passed" : "failed",
+        assertions: [{ name: row.kind, passed: row.passed, detail: row.detail }],
+        ...(row.traceId ? { traceId: row.traceId } : {})
+      });
     }
   } catch (error) {
     const skip = error instanceof Error ? error.message : String(error);
@@ -158,6 +174,7 @@ export async function runExperiment(tier: EvalTier): Promise<ExperimentRecord> {
     const injectScores = await scoreInjectEmbedded(inject.cases, embedding);
     Object.assign(metrics, injectScores.metrics);
     failures.push(...injectScores.failures);
+    cases.push(...injectScores.cases);
   } catch (error) {
     const skip = error instanceof Error ? error.message : String(error);
     metrics["memory.inject.precision"] = skippedMetric("code", skip, inject.cases.length);
@@ -170,17 +187,33 @@ export async function runExperiment(tier: EvalTier): Promise<ExperimentRecord> {
     metrics["kb.hit_at_k"] = skippedMetric("code", skip, qrels.cases.length);
     metrics["kb.mrr"] = skippedMetric("code", skip, qrels.cases.length);
   } else {
-    const retrieval = await runKbEval({
-      embedding,
-      settings: pinnedKnowledgeSettings(),
-      documents: corpus.documents,
-      cases: qrels.cases.map((item) => ({ query: item.query, expectDocTitle: item.expectDocTitle })),
-      topK: EVAL_SEARCH_PIN.topK
-    });
+    const retrieval = await withEvalSink(() =>
+      runKbEval({
+        embedding,
+        settings: pinnedKnowledgeSettings(),
+        documents: corpus.documents,
+        cases: qrels.cases.map((item) => ({
+          id: item.id,
+          query: item.query,
+          expectDocTitle: item.expectDocTitle
+        })),
+        topK: EVAL_SEARCH_PIN.topK,
+        traceSessionId
+      })
+    );
     metrics["kb.hit_at_k"] = { value: retrieval.hitAtK, n: retrieval.total, kind: "code" };
     metrics["kb.mrr"] = { value: retrieval.mrr, n: retrieval.total, kind: "code" };
-    for (const line of retrieval.failures) {
-      failures.push({ id: "kb_retrieval", metric: "kb.hit_at_k", reason: line });
+    for (const row of retrieval.rows) {
+      if (!row.passed) {
+        failures.push({ id: row.id, metric: "kb.hit_at_k", reason: row.detail });
+      }
+      cases.push({
+        id: row.id,
+        suite: "kb",
+        status: row.passed ? "passed" : "failed",
+        assertions: [{ name: "hit", passed: row.passed, detail: row.detail }],
+        ...(row.traceId ? { traceId: row.traceId } : {})
+      });
     }
   }
 
@@ -202,7 +235,7 @@ export async function runExperiment(tier: EvalTier): Promise<ExperimentRecord> {
     const ragas = await runRagasEval({
       service,
       completeChat: completeChat(client, 0),
-      cases: qrels.cases.map((item) => ({ query: item.query })),
+      cases: qrels.cases.map((item) => ({ id: item.id, query: item.query })),
       topK: EVAL_SEARCH_PIN.topK
     });
     if (ragas.cases.length === 0) {
@@ -227,8 +260,27 @@ export async function runExperiment(tier: EvalTier): Promise<ExperimentRecord> {
         kind: "model"
       };
     }
+    for (const row of ragas.cases) {
+      cases.push({
+        id: row.id,
+        suite: "ragas",
+        status: "passed",
+        assertions: [],
+        scores: {
+          faithfulness: row.faithfulness,
+          contextRelevance: row.contextRelevance,
+          answerRelevance: row.answerRelevance
+        }
+      });
+    }
     for (const row of ragas.skipped) {
-      failures.push({ id: row.query, metric: "ragas", reason: row.reason });
+      failures.push({ id: row.id, metric: "ragas", reason: row.reason });
+      cases.push({
+        id: row.id,
+        suite: "ragas",
+        status: "error",
+        assertions: [{ name: "error", passed: false, detail: row.reason }]
+      });
     }
   } catch (error) {
     const skip = error instanceof Error ? error.message : String(error);

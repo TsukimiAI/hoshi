@@ -1,5 +1,5 @@
 import { describe, expect, it } from "vitest";
-import { enterTrace, recordModelResult, recordReplay, recordScene, recordSpan, recordSpanIf, setTelemetrySink, type TelemetryDraft } from "./trace";
+import { beginTrace, enterTrace, recordModelResult, recordReplay, recordScene, recordSpan, recordSpanIf, setTelemetrySink, type TelemetryDraft } from "./trace";
 
 describe("telemetry sink", () => {
   it("场景开关关闭时不写 scene 和 replay", () => {
@@ -41,6 +41,24 @@ describe("telemetry sink", () => {
     const result = events.find((item) => item.name === "model_result");
     expect(replay?.props.args).toBe("{\"tools\":[]}");
     expect(result?.props.errorMessage).toContain("ECONNRESET");
+    setTelemetrySink(null);
+  });
+
+  it("同一评测会话每题换 traceId", () => {
+    const events: TelemetryDraft[] = [];
+    setTelemetrySink({
+      shareScenes: () => false,
+      record: (draft) => events.push(draft)
+    });
+    beginTrace("eval:run");
+    recordSpan({ name: "turn", startedAt: Date.now(), ok: true });
+    beginTrace("eval:run");
+    recordSpan({ name: "turn", startedAt: Date.now(), ok: true });
+    enterTrace("eval:run");
+    recordSpan({ name: "turn", startedAt: Date.now(), ok: true });
+    expect(events[0]?.traceId).not.toBe(events[1]?.traceId);
+    expect(events[1]?.traceId).toBe(events[2]?.traceId);
+    expect(events.every((item) => item.sessionId === "eval:run")).toBe(true);
     setTelemetrySink(null);
   });
 

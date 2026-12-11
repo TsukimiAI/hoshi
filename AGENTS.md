@@ -38,6 +38,7 @@ pnpm monorepo：Electron 桌宠 + 工作台，本机 `@hoshi/agent` HTTP，状�
 
 - 默认：`pnpm test`，再跑被改包的 `typecheck`。
 - 知识库离线：`pnpm eval:kb`。live：`eval:live` / `eval:memory` / `eval:kb-ragas`（耗额度，不默认跑）。
+- 改评测 `expect` 要升数据集 version。基线数字只在确认能力变化时改。
 - 改了窗口、样式、路由或客户端状态：用浏览器或 Electron 走一遍相关路径，空态和错误态也看。桌宠与工作台若共享状态，两边都确认。
 - 改切分后说明：旧文档需用户点「重建索引」。
 

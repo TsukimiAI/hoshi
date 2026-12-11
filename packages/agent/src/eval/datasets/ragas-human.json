@@ -1,0 +1,24 @@
+{
+  "cases": [
+    { "id": "q-cat-sleep", "faithfulness": 1, "contextRelevance": 1, "answerRelevance": 1 },
+    { "id": "q-litter", "faithfulness": 1, "contextRelevance": 1, "answerRelevance": 0.7 },
+    { "id": "q-protein", "faithfulness": 1, "contextRelevance": 1, "answerRelevance": 1 },
+    { "id": "q-entangle", "faithfulness": 1, "contextRelevance": 1, "answerRelevance": 1 },
+    { "id": "q-superpose", "faithfulness": 1, "contextRelevance": 1, "answerRelevance": 1 },
+    { "id": "q-collapse", "faithfulness": 1, "contextRelevance": 1, "answerRelevance": 0.6 },
+    { "id": "q-invest", "faithfulness": 1, "contextRelevance": 1, "answerRelevance": 0.85 },
+    { "id": "q-dca", "faithfulness": 1, "contextRelevance": 1, "answerRelevance": 1 },
+    { "id": "q-risk", "faithfulness": 1, "contextRelevance": 1, "answerRelevance": 0.6 },
+    { "id": "q-pork", "faithfulness": 1, "contextRelevance": 1, "answerRelevance": 0.85 },
+    { "id": "q-veg", "faithfulness": 1, "contextRelevance": 1, "answerRelevance": 1 },
+    { "id": "q-rice", "faithfulness": 1, "contextRelevance": 1, "answerRelevance": 1 },
+    { "id": "q-pagetable", "faithfulness": 1, "contextRelevance": 1, "answerRelevance": 1 },
+    { "id": "q-fault", "faithfulness": 1, "contextRelevance": 1, "answerRelevance": 1 },
+    { "id": "q-bss", "faithfulness": 1, "contextRelevance": 1, "answerRelevance": 1 },
+    { "id": "q-textseg", "faithfulness": 1, "contextRelevance": 1, "answerRelevance": 1 },
+    { "id": "q-passport", "faithfulness": 1, "contextRelevance": 1, "answerRelevance": 1 },
+    { "id": "q-ticket", "faithfulness": 1, "contextRelevance": 1, "answerRelevance": 1 },
+    { "id": "q-vm", "faithfulness": 1, "contextRelevance": 1, "answerRelevance": 1 },
+    { "id": "q-swap", "faithfulness": 1, "contextRelevance": 1, "answerRelevance": 1 }
+  ]
+}

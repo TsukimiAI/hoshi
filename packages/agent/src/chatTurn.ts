@@ -25,6 +25,10 @@ import { captureTrace, enterTrace, recordFeature, recordReplay, recordScene, rec
 
 let extractQueue: Promise<void> = Promise.resolve();
 
+export function whenMemoryExtractIdle(): Promise<void> {
+  return extractQueue;
+}
+
 const SENTENCE_END_RE = /[。！？!?…～~]$/;
 
 /** 句子事件之间可能没有句末标点（情绪标记在句尾时），落库前补一个，别让历史粘成一段。 */
@@ -42,6 +46,7 @@ export async function* runSessionChat(input: {
   llm: OpenAiCompatClient;
   chatSettings: ChatSettings;
   sessionId: string;
+  traceSessionId?: string;
   message: string;
   history: ChatRequestBody["history"];
   compactUsage?: LlmUsage;
@@ -71,7 +76,7 @@ export async function* runSessionChat(input: {
     (input.message ?? "").trim() || (images.length > 0 ? imageOnlyUserText(images.length) : "");
   const turnId = randomUUID();
   const chatStarted = Date.now();
-  enterTrace(sessionId);
+  enterTrace(input.traceSessionId ?? sessionId);
   let turnOk = true;
   let firstSentenceAt: number | null = null;
   const runtimeBody: ChatRequestBody = {

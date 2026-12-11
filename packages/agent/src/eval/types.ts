@@ -1,4 +1,41 @@
-export type EvalTier = "offline" | "live";
+export type EvalTier = "offline" | "live" | "turns";
+
+export type EvalSuite = "router" | "memory-extract" | "memory-inject" | "kb" | "ragas" | "turns";
+
+export type CaseStatus = "passed" | "failed" | "error";
+
+export interface CaseAssertion {
+  name: string;
+  passed: boolean;
+  detail: string;
+}
+
+export interface RagasScores {
+  faithfulness: number;
+  contextRelevance: number;
+  answerRelevance: number;
+}
+
+export interface TurnEvidence {
+  webSearch: string[];
+  knowledgeDetail: string;
+  memories: string[];
+  reply: string;
+  durationMs: number;
+  tokens: number;
+  repeat: number;
+  traceId?: string;
+}
+
+export interface CaseResult {
+  id: string;
+  suite: EvalSuite;
+  status: CaseStatus;
+  assertions: CaseAssertion[];
+  scores?: RagasScores;
+  evidence?: TurnEvidence;
+  traceId?: string;
+}
 
 export type KnowledgeRouteKind = "skip" | "lookup" | "summarize";
 
@@ -50,6 +87,7 @@ export interface ExperimentRecord {
   search: SearchPin;
   metrics: Record<string, MetricScore>;
   failures: FailureRow[];
+  cases: CaseResult[];
 }
 
 export interface BaselineFile {

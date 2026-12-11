@@ -27,6 +27,7 @@ otherAgent/
 hoshimi/
 .electron-cache
 packages/agent/eval-runs/
+eval-ragas-only
 
 .local/
 

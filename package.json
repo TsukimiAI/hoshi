@@ -15,6 +15,7 @@
     "eval:memory": "HOSHI_MEMORY_EVAL=1 vitest run packages/agent/src/memory/eval/live.test.ts",
     "eval:kb": "vitest run packages/agent/src/knowledge/eval.test.ts",
     "eval:kb-ragas": "HOSHI_KB_EVAL=1 vitest run packages/agent/src/knowledge/ragas.live.test.ts",
+    "eval:turns": "HOSHI_EVAL_TURNS=1 vitest run packages/agent/src/eval/turns.test.ts",
     "coverage": "vitest run --coverage"
   },
   "devDependencies": {

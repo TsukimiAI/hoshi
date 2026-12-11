@@ -1,5 +1,6 @@
 import { describe, expect, it } from "vitest";
 import { compareBaseline } from "./compare";
+import { assertionRegressions } from "./diff";
 import { scoreInjectParaphrase, scoreRouter } from "./evaluators";
 import { loadInjectDataset, loadKbCorpus, loadKbQrels, loadRouterDataset } from "./load";
 import { parseEnvText } from "./settings";
@@ -30,6 +31,7 @@ function record(partial?: Partial<ExperimentRecord>): ExperimentRecord {
     search: { topK: 5, queryRewrite: "off", rerank: false, embeddingModel: "text-embedding-v4" },
     metrics: {},
     failures: [],
+    cases: [],
     ...partial
   };
 }
@@ -103,12 +105,124 @@ describe("eval baseline", () => {
   it("代码分低于基线失败", () => {
     const compared = compareBaseline(
       record({
-        metrics: { "router.kb.accuracy": { value: 0.4, n: 10, kind: "code" } }
+        metrics: { "router.kb.accuracy": { value: 0.4, n: 10, kind: "code" } },
+        cases: [
+          {
+            id: "r-hi",
+            suite: "router",
+            status: "failed",
+            assertions: [{ name: "kb", passed: false, detail: "expected skip got lookup" }]
+          }
+        ]
       }),
       baseline({ metrics: { "router.kb.accuracy": 0.8 } })
     );
     expect(compared.ok).toBe(false);
     expect(compared.reasons.join("\n")).toMatch(/router.kb.accuracy/);
+    expect(compared.reasons.join("\n")).toMatch(/r-hi/);
+  });
+
+  it("error 不参与断言翻转", () => {
+    const before = record({
+      cases: [
+        {
+          id: "a",
+          suite: "router",
+          status: "passed",
+          assertions: [{ name: "kb", passed: true, detail: "ok" }]
+        },
+        {
+          id: "b",
+          suite: "router",
+          status: "error",
+          assertions: [{ name: "kb", passed: true, detail: "ok" }]
+        }
+      ]
+    });
+    const after = record({
+      cases: [
+        {
+          id: "a",
+          suite: "router",
+          status: "failed",
+          assertions: [{ name: "kb", passed: false, detail: "miss" }]
+        },
+        {
+          id: "b",
+          suite: "router",
+          status: "failed",
+          assertions: [{ name: "kb", passed: false, detail: "miss" }]
+        }
+      ]
+    });
+    expect(assertionRegressions(before, after)).toEqual(["router a kb: miss"]);
+  });
+
+  it("退步行带 traceId", () => {
+    const traceId = "trace-1";
+    const evidence = {
+      webSearch: [],
+      knowledgeDetail: "",
+      memories: [],
+      reply: "",
+      durationMs: 1,
+      tokens: 0,
+      repeat: 1 as const,
+      traceId
+    };
+    const before = record({
+      tier: "turns",
+      cases: [
+        {
+          id: "g-weather",
+          suite: "turns",
+          status: "passed",
+          assertions: [{ name: "web_search", passed: true, detail: "count=1" }],
+          evidence
+        }
+      ]
+    });
+    const after = record({
+      tier: "turns",
+      cases: [
+        {
+          id: "g-weather",
+          suite: "turns",
+          status: "failed",
+          assertions: [{ name: "web_search", passed: false, detail: "count=0" }],
+          evidence
+        }
+      ]
+    });
+    expect(assertionRegressions(before, after)).toEqual([`turns g-weather web_search ${traceId}: count=0`]);
+  });
+
+  it("退步行读题目上的 traceId", () => {
+    const before = record({
+      tier: "live",
+      cases: [
+        {
+          id: "q-cat",
+          suite: "kb",
+          status: "passed",
+          assertions: [{ name: "hit", passed: true, detail: "ok" }],
+          traceId: "trace-kb"
+        }
+      ]
+    });
+    const after = record({
+      tier: "live",
+      cases: [
+        {
+          id: "q-cat",
+          suite: "kb",
+          status: "failed",
+          assertions: [{ name: "hit", passed: false, detail: "miss" }],
+          traceId: "trace-kb"
+        }
+      ]
+    });
+    expect(assertionRegressions(before, after)).toEqual(["kb q-cat hit trace-kb: miss"]);
   });
 
   it("模型分在 0.05 内通过", () => {
