@@ -225,6 +225,30 @@ describe("eval baseline", () => {
     expect(assertionRegressions(before, after)).toEqual(["kb q-cat hit trace-kb: miss"]);
   });
 
+  it("活测跳过基线里的分则失败", () => {
+    const compared = compareBaseline(
+      record({
+        tier: "live",
+        metrics: { "kb.hit_at_k": { value: 0, n: 0, kind: "code", skipped: "sqlite-vec unavailable" } }
+      }),
+      baseline({ metrics: { "kb.hit_at_k": 1 } })
+    );
+    expect(compared.ok).toBe(false);
+    expect(compared.reasons.join("\n")).toMatch(/未跑/);
+  });
+
+  it("离线跳过不失败", () => {
+    const compared = compareBaseline(
+      record({
+        metrics: {
+          "memory.inject.precision": { value: 0, n: 1, kind: "code", skipped: "needs embeddings" }
+        }
+      }),
+      baseline({ metrics: { "memory.inject.precision": 1 } })
+    );
+    expect(compared.ok).toBe(true);
+  });
+
   it("模型分在 0.05 内通过", () => {
     const compared = compareBaseline(
       record({

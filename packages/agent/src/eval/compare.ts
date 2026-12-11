@@ -86,6 +86,9 @@ export function compareBaseline(
 
   for (const [key, score] of Object.entries(record.metrics)) {
     if (score.skipped) {
+      if (record.tier === "live" && key in baseline.metrics) {
+        reasons.push(`${key} 未跑（${score.skipped}）`);
+      }
       continue;
     }
     if (!(key in baseline.metrics)) {
