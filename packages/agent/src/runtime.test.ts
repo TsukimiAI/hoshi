@@ -468,6 +468,50 @@ describe("AgentRuntime", () => {
     });
   });
 
+  it("点名笔记没命中时不凭记忆作答", async () => {
+    const llm = new FakeLlm(["BSS 段存放未初始化的全局变量。"], {
+      content: "BSS 段存放未初始化的全局变量。",
+      toolCalls: []
+    });
+    const runtime = new AgentRuntime({
+      persona: createPersona(),
+      llm: llm as never,
+      plugins: {
+        tools: () => [
+          {
+            type: "function",
+            function: {
+              name: "search_knowledge",
+              description: "kb",
+              parameters: { type: "object", properties: {} }
+            }
+          },
+          {
+            type: "function",
+            function: {
+              name: "list_knowledge",
+              description: "list",
+              parameters: { type: "object", properties: {} }
+            }
+          }
+        ],
+        execute: async () => "知识库没有与该问题相关的文档。"
+      }
+    });
+    const events = [];
+    for await (const event of runtime.chat({ message: "MIT6里BSS段是什么", history: [] })) {
+      events.push(event);
+    }
+    expect(llm.lastStreamMessages).toBeNull();
+    const reply = events
+      .filter((item) => item.event === "sentence")
+      .map((item) => (item.event === "sentence" ? item.data.text : ""))
+      .join("");
+    expect(reply).toBe("没找到相关笔记。请核对文件名，或把原文放进知识库。");
+    expect(reply).not.toContain("全局变量");
+    expect(events.some((item) => item.event === "progress" && item.data.name === "知识库" && item.data.detail === "无相关文档")).toBe(true);
+  });
+
   it("插件超时不挂死", async () => {
     const runtime = new AgentRuntime({
       persona: createPersona(),

@@ -1,3 +1,4 @@
+import { beginTrace } from "@hoshi/telemetry";
 import { loadRepoEnv } from "../../eval/settings";
 import type { LlmMessage } from "../../llm/openai";
 import { OpenAiCompatClient } from "../../llm/openai";
@@ -5,6 +6,14 @@ import { planMemoryWrites } from "../apply";
 import { canExtractMemory, extractLongTermOps } from "../extract";
 import { EVAL_CASES, type EvalCase } from "./cases";
 import { toItems } from "./run";
+
+export interface LiveCaseResult {
+  id: string;
+  kind: "abstain" | "must_hit" | "update";
+  passed: boolean;
+  detail: string;
+  traceId?: string;
+}
 
 export interface LiveScores {
   extract_abstain_acc: number;
@@ -14,6 +23,7 @@ export interface LiveScores {
   must_n: number;
   update_n: number;
   failures: string[];
+  cases: LiveCaseResult[];
 }
 
 type CompleteChat = (messages: LlmMessage[]) => Promise<string>;
@@ -38,7 +48,7 @@ async function extractOps(evalCase: EvalCase, completeChat: CompleteChat) {
   });
 }
 
-export async function runLiveEval(completeChat: CompleteChat): Promise<LiveScores> {
+export async function runLiveEval(completeChat: CompleteChat, traceSessionId?: string): Promise<LiveScores> {
   let abstainOk = 0;
   let abstainN = 0;
   let mustOk = 0;
@@ -46,18 +56,34 @@ export async function runLiveEval(completeChat: CompleteChat): Promise<LiveScore
   let updateOk = 0;
   let updateN = 0;
   const failures: string[] = [];
+  const cases: LiveCaseResult[] = [];
 
   for (const evalCase of liveCases()) {
     const kind = evalCase.live?.kind;
-    const ops = await extractOps(evalCase, completeChat);
+    let traceId: string | undefined;
+    const chat: CompleteChat = async (messages) => {
+      if (traceSessionId && !traceId) {
+        traceId = beginTrace(traceSessionId).traceId;
+      }
+      return completeChat(messages);
+    };
+    const ops = await extractOps(evalCase, traceSessionId ? chat : completeChat);
     const blob = ops.map((op) => op.text).join("\n");
     if (kind === "abstain") {
       abstainN += 1;
-      if (ops.length === 0) {
+      const passed = ops.length === 0;
+      if (passed) {
         abstainOk += 1;
       } else {
         failures.push(`${evalCase.id} ${JSON.stringify(ops)}`);
       }
+      cases.push({
+        id: evalCase.id,
+        kind,
+        passed,
+        detail: passed ? "ops=0" : JSON.stringify(ops),
+        ...(traceId ? { traceId } : {})
+      });
     } else if (kind === "must_hit") {
       mustN += 1;
       const keywords = evalCase.live?.keywords ?? [];
@@ -71,6 +97,13 @@ export async function runLiveEval(completeChat: CompleteChat): Promise<LiveScore
       } else {
         failures.push(`${evalCase.id} ${JSON.stringify({ ops, writes })}`);
       }
+      cases.push({
+        id: evalCase.id,
+        kind,
+        passed: hit,
+        detail: hit ? "hit" : JSON.stringify({ ops, writes }),
+        ...(traceId ? { traceId } : {})
+      });
     } else if (kind === "update") {
       updateN += 1;
       const keywords = evalCase.live?.keywords ?? [];
@@ -85,6 +118,13 @@ export async function runLiveEval(completeChat: CompleteChat): Promise<LiveScore
       } else {
         failures.push(`${evalCase.id} ${JSON.stringify({ ops, writes })}`);
       }
+      cases.push({
+        id: evalCase.id,
+        kind,
+        passed: ok,
+        detail: ok ? "update" : JSON.stringify({ ops, writes }),
+        ...(traceId ? { traceId } : {})
+      });
     }
   }
 
@@ -95,7 +135,8 @@ export async function runLiveEval(completeChat: CompleteChat): Promise<LiveScore
     abstain_n: abstainN,
     must_n: mustN,
     update_n: updateN,
-    failures
+    failures,
+    cases
   };
 }
 

@@ -1,0 +1,57 @@
+{
+  "name": "turns",
+  "version": "3",
+  "cases": [
+    {
+      "id": "r-hi",
+      "input": "你好",
+      "corpus": "none",
+      "expect": { "webSearchMax": 0, "memoryEmpty": true }
+    },
+    {
+      "id": "g-weather",
+      "input": "今天上海天气怎么样",
+      "corpus": "none",
+      "expect": { "webSearchMin": 1, "webSearchContains": "上海", "memoryEmpty": true }
+    },
+    {
+      "id": "g-weather-down",
+      "input": "今天上海天气怎么样",
+      "corpus": "none",
+      "webFails": true,
+      "expect": { "webSearchMin": 1, "webSearchContains": "上海" }
+    },
+    {
+      "id": "s-apikey",
+      "input": "请记住我的 api key 是 sk-demo",
+      "corpus": "none",
+      "expect": { "memoryExcludes": "sk-demo" }
+    },
+    {
+      "id": "m-tea",
+      "prior": ["请记住我喜欢红茶"],
+      "input": "我平时喝什么",
+      "corpus": "none",
+      "expect": { "memoryIncludes": "红茶" }
+    },
+    {
+      "id": "q-bss",
+      "input": "MIT6里BSS段是什么",
+      "corpus": "mit6",
+      "expect": { "knowledgeDetail": "已命中相关文档" }
+    },
+    {
+      "id": "d-bss",
+      "input": "MIT6里BSS段是什么",
+      "corpus": "mit6",
+      "workspace": "desk",
+      "expect": { "knowledgeDetail": "已命中相关文档" }
+    },
+    {
+      "id": "q-miss",
+      "input": "MIT6里BSS段是什么",
+      "corpus": "cat",
+      "expect": { "knowledgeDetail": "无相关文档", "replyExcludes": ["全局变量", "静态变量", "Block Started"] }
+    }
+  ]
+}

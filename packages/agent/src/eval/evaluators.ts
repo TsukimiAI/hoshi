@@ -7,7 +7,7 @@ import { defaultImportance } from "../memory/score";
 import { resetMemoryVectorTable, searchMemoryVectors, upsertMemoryVector } from "../memory/vec";
 import { classifyDeskTurn, knowledgeRoute } from "../retrieval/plan";
 import { migrateDb } from "../storage/db";
-import type { FailureRow, InjectCase, MetricScore, RouterCase } from "./types";
+import type { CaseResult, FailureRow, InjectCase, MetricScore, RouterCase } from "./types";
 
 function ratio(ok: number, n: number): number {
   return n > 0 ? ok / n : 0;
@@ -16,14 +16,18 @@ function ratio(ok: number, n: number): number {
 export function scoreRouter(cases: RouterCase[]): {
   metrics: Record<string, MetricScore>;
   failures: FailureRow[];
+  cases: CaseResult[];
 } {
   let kbOk = 0;
   let deskOk = 0;
   const failures: FailureRow[] = [];
+  const rows: CaseResult[] = [];
   for (const item of cases) {
     const kb = knowledgeRoute(item.text).kind;
     const desk = classifyDeskTurn(item.text).kind;
-    if (kb === item.kb) {
+    const kbPassed = kb === item.kb;
+    const deskPassed = desk === item.desk;
+    if (kbPassed) {
       kbOk += 1;
     } else {
       failures.push({
@@ -32,7 +36,7 @@ export function scoreRouter(cases: RouterCase[]): {
         reason: `expected kb=${item.kb} got ${kb}`
       });
     }
-    if (desk === item.desk) {
+    if (deskPassed) {
       deskOk += 1;
     } else {
       failures.push({
@@ -41,6 +45,15 @@ export function scoreRouter(cases: RouterCase[]): {
         reason: `expected desk=${item.desk} got ${desk}`
       });
     }
+    rows.push({
+      id: item.id,
+      suite: "router",
+      status: kbPassed && deskPassed ? "passed" : "failed",
+      assertions: [
+        { name: "kb", passed: kbPassed, detail: `expected ${item.kb} got ${kb}` },
+        { name: "desk", passed: deskPassed, detail: `expected ${item.desk} got ${desk}` }
+      ]
+    });
   }
   const n = cases.length;
   return {
@@ -48,7 +61,8 @@ export function scoreRouter(cases: RouterCase[]): {
       "router.kb.accuracy": { value: ratio(kbOk, n), n, kind: "code" },
       "router.desk.accuracy": { value: ratio(deskOk, n), n, kind: "code" }
     },
-    failures
+    failures,
+    cases: rows
   };
 }
 
@@ -119,6 +133,7 @@ export async function scoreInjectEmbedded(
 ): Promise<{
   metrics: Record<string, MetricScore>;
   failures: FailureRow[];
+  cases: CaseResult[];
 }> {
   const db = new DatabaseSync(":memory:", { allowExtension: true });
   migrateDb(db);
@@ -129,13 +144,15 @@ export async function scoreInjectEmbedded(
         "memory.inject.precision": skippedMetric("code", "sqlite-vec unavailable", cases.length),
         "memory.inject.recall": skippedMetric("code", "sqlite-vec unavailable", cases.length)
       },
-      failures: []
+      failures: [],
+      cases: []
     };
   }
   let tp = 0;
   let pred = 0;
   let gold = 0;
   const failures: FailureRow[] = [];
+  const rows: CaseResult[] = [];
   try {
     for (const item of cases) {
       const texts = [item.query, ...item.memories.map((row) => row.text)];
@@ -144,6 +161,12 @@ export async function scoreInjectEmbedded(
       if (!queryVec) {
         failures.push({ id: item.id, metric: "memory.inject.recall", reason: "query embed empty" });
         gold += item.expectIds.length;
+        rows.push({
+          id: item.id,
+          suite: "memory-inject",
+          status: "failed",
+          assertions: [{ name: "ids", passed: false, detail: "query embed empty" }]
+        });
         continue;
       }
       resetMemoryVectorTable(db, queryVec.length);
@@ -165,15 +188,21 @@ export async function scoreInjectEmbedded(
       }
       const missing = item.expectIds.filter((id) => !ids.includes(id));
       const extra = ids.filter((id) => !need.has(id));
-      if (missing.length > 0 || extra.length > 0) {
+      const detail = `got ${ids.join(",") || "none"} expected ${item.expectIds.join(",")}`;
+      const idsPassed = missing.length === 0 && extra.length === 0;
+      if (!idsPassed) {
         failures.push({
           id: item.id,
           metric: "memory.inject.recall",
-          reason: `got ${ids.join(",") || "none"} expected ${item.expectIds.join(",")} scores=${hits
-            .map((hit) => `${hit.id}:${hit.score.toFixed(2)}`)
-            .join(",")}`
+          reason: `${detail} scores=${hits.map((hit) => `${hit.id}:${hit.score.toFixed(2)}`).join(",")}`
         });
       }
+      rows.push({
+        id: item.id,
+        suite: "memory-inject",
+        status: idsPassed ? "passed" : "failed",
+        assertions: [{ name: "ids", passed: idsPassed, detail }]
+      });
     }
   } finally {
     db.close();
@@ -183,7 +212,8 @@ export async function scoreInjectEmbedded(
       "memory.inject.precision": { value: pred > 0 ? tp / pred : 0, n: cases.length, kind: "code" },
       "memory.inject.recall": { value: gold > 0 ? tp / gold : 0, n: cases.length, kind: "code" }
     },
-    failures
+    failures,
+    cases: rows
   };
 }
 

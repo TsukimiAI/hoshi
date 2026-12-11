@@ -763,6 +763,9 @@ export class AgentRuntime {
               continue;
             }
             if ((complete.content ?? "").trim() && body.workspace !== "desk") {
+              if (noteQuestion && kbEnabled && kbWanted && !kbBody && !webBody) {
+                break;
+              }
               const mustSearch =
                 petCanSearch && !webSearched && classifyDeskTurn(message).kind === "live";
               if (!mustSearch) {
@@ -1129,6 +1132,13 @@ export class AgentRuntime {
     const speakTimeoutMs = desk ? 120000 : 90000;
     let spoke = 0;
     try {
+      if (!desk && noteQuestion && kbEnabled && kbWanted && !kbBody && !webBody) {
+        const text = localize("没找到相关笔记。请核对文件名，或把原文放进知识库。");
+        for await (const event of emitText(this.config.persona, text, captureEmotion, this.showParenText)) {
+          spoke += 1;
+          yield event;
+        }
+      }
       if (!desk && mcpToolResult) {
         try {
           const follow = await withTimeout(

@@ -1,0 +1,73 @@
+name: eval-live
+
+on:
+  schedule:
+    - cron: "0 18 * * *"
+  workflow_dispatch:
+
+jobs:
+  live:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: pnpm/action-setup@v4
+        with:
+          version: 9.12.3
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+          cache: pnpm
+      - run: pnpm install --frozen-lockfile
+      - id: key
+        run: test -n "$HOSHI_API_KEY"
+        env:
+          HOSHI_API_KEY: ${{ secrets.HOSHI_API_KEY }}
+      - id: live
+        if: steps.key.outcome == 'success'
+        continue-on-error: true
+        run: pnpm eval:live
+        env:
+          HOSHI_API_KEY: ${{ secrets.HOSHI_API_KEY }}
+          HOSHI_BASE_URL: ${{ secrets.HOSHI_BASE_URL }}
+          HOSHI_MODEL: ${{ secrets.HOSHI_MODEL }}
+          HOSHI_EVAL_INGEST_URL: ${{ secrets.HOSHI_EVAL_INGEST_URL }}
+          HOSHI_EVAL_INGEST_TOKEN: ${{ secrets.HOSHI_EVAL_INGEST_TOKEN }}
+      - id: turns
+        if: steps.key.outcome == 'success'
+        continue-on-error: true
+        run: pnpm eval:turns
+        env:
+          HOSHI_API_KEY: ${{ secrets.HOSHI_API_KEY }}
+          HOSHI_BASE_URL: ${{ secrets.HOSHI_BASE_URL }}
+          HOSHI_MODEL: ${{ secrets.HOSHI_MODEL }}
+          HOSHI_EVAL_INGEST_URL: ${{ secrets.HOSHI_EVAL_INGEST_URL }}
+          HOSHI_EVAL_INGEST_TOKEN: ${{ secrets.HOSHI_EVAL_INGEST_TOKEN }}
+      - if: steps.key.outcome == 'failure' || steps.live.outcome == 'failure' || steps.turns.outcome == 'failure'
+        env:
+          WEBHOOK: ${{ secrets.HOSHIMI_WEBHOOK }}
+        run: |
+          key_failed="${{ steps.key.outcome }}"
+          turns_failed="${{ steps.turns.outcome }}"
+          live_failed="${{ steps.live.outcome }}"
+          if [ "$key_failed" = "failure" ]; then
+            echo "missing HOSHI_API_KEY"
+            if [ -n "$WEBHOOK" ]; then
+              curl -fsS -X POST -H 'content-type: application/json' \
+                -d '{"rule":"eval_failed","subject":"eval"}' \
+                "$WEBHOOK"
+            fi
+            exit 1
+          fi
+          if [ "$live_failed" = "failure" ] && [ "$turns_failed" != "failure" ] && [ -f eval-ragas-only ]; then
+            echo "ragas only"
+            exit 0
+          fi
+          if [ "$live_failed" != "failure" ] && [ "$turns_failed" != "failure" ]; then
+            exit 0
+          fi
+          if [ -n "$WEBHOOK" ]; then
+            curl -fsS -X POST -H 'content-type: application/json' \
+              -d '{"rule":"eval_failed","subject":"eval"}' \
+              "$WEBHOOK"
+          fi
+          exit 1

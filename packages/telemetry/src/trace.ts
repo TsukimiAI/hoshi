@@ -13,7 +13,7 @@ import {
 } from "./events";
 
 export interface TelemetryDraft {
-  name: "app_start" | "app_exit" | "app_crash" | "model_result" | "span" | "feature" | "scene" | "replay";
+  name: "app_start" | "app_exit" | "app_crash" | "model_result" | "span" | "feature" | "scene" | "replay" | "eval_case";
   traceId?: string;
   sessionId?: string;
   props: Record<string, string | number | boolean>;
@@ -44,11 +44,7 @@ export function shareScenes(): boolean {
   return sink?.shareScenes() === true;
 }
 
-export function enterTrace(sessionId: string): TraceFrame {
-  const current = frames.getStore();
-  if (current && current.sessionId === sessionId) {
-    return current;
-  }
+function openTrace(sessionId: string): TraceFrame {
   const frame: TraceFrame = {
     traceId: randomUUID(),
     sessionId,
@@ -59,6 +55,18 @@ export function enterTrace(sessionId: string): TraceFrame {
   };
   frames.enterWith(frame);
   return frame;
+}
+
+export function beginTrace(sessionId: string): TraceFrame {
+  return openTrace(sessionId);
+}
+
+export function enterTrace(sessionId: string): TraceFrame {
+  const current = frames.getStore();
+  if (current && current.sessionId === sessionId) {
+    return current;
+  }
+  return openTrace(sessionId);
 }
 
 function emit(draft: TelemetryDraft): void {

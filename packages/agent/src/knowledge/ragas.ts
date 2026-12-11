@@ -4,10 +4,12 @@ import type { KnowledgeService } from "./service";
 type CompleteChat = (messages: LlmMessage[]) => Promise<string>;
 
 export interface RagasCase {
+  id?: string;
   query: string;
 }
 
 export interface RagasCaseResult {
+  id: string;
   query: string;
   answer: string;
   faithfulness: number;
@@ -21,7 +23,7 @@ export interface RagasEvalResult {
   avgContextRelevance: number;
   avgAnswerRelevance: number;
   cases: RagasCaseResult[];
-  skipped: Array<{ query: string; reason: string }>;
+  skipped: Array<{ id: string; query: string; reason: string }>;
 }
 
 const GENERATION_PROMPT = `你是检索问答助手。只根据资料片段回答，不要使用你自己的知识。
@@ -195,7 +197,7 @@ export async function runRagasEval(opts: {
   topK?: number;
 }): Promise<RagasEvalResult> {
   const results: RagasCaseResult[] = [];
-  const skipped: Array<{ query: string; reason: string }> = [];
+  const skipped: Array<{ id: string; query: string; reason: string }> = [];
   for (const evalCase of opts.cases) {
     try {
       const hits = await opts.service.search(evalCase.query, { topK: opts.topK ?? 3 });
@@ -207,6 +209,7 @@ export async function runRagasEval(opts: {
         contexts.length > 0 ? await judgeContextRelevance(opts.completeChat, evalCase.query, contexts) : 0;
       const answerRelevance = await judgeAnswerRelevance(opts.completeChat, evalCase.query, answer);
       results.push({
+        id: evalCase.id || evalCase.query,
         query: evalCase.query,
         answer,
         faithfulness: faithfulness.score,
@@ -216,6 +219,7 @@ export async function runRagasEval(opts: {
       });
     } catch (error) {
       skipped.push({
+        id: evalCase.id || evalCase.query,
         query: evalCase.query,
         reason: error instanceof Error ? error.message : String(error)
       });

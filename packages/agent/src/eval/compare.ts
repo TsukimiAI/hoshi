@@ -1,6 +1,42 @@
 import { readFileSync } from "node:fs";
 import { join } from "node:path";
-import type { BaselineFile, ExperimentRecord } from "./types";
+import type { BaselineFile, EvalSuite, ExperimentRecord } from "./types";
+
+const ASSERTION_OF: Record<string, { suite: EvalSuite; name: string }> = {
+  "router.kb.accuracy": { suite: "router", name: "kb" },
+  "router.desk.accuracy": { suite: "router", name: "desk" },
+  "memory.inject.precision": { suite: "memory-inject", name: "ids" },
+  "memory.inject.recall": { suite: "memory-inject", name: "ids" },
+  "kb.hit_at_k": { suite: "kb", name: "hit" },
+  "kb.mrr": { suite: "kb", name: "hit" },
+  "memory.extract.abstain": { suite: "memory-extract", name: "abstain" },
+  "memory.extract.must_hit": { suite: "memory-extract", name: "must_hit" },
+  "memory.extract.update": { suite: "memory-extract", name: "update" }
+};
+
+export function failedCaseIds(record: ExperimentRecord, metric: string): string[] {
+  const spec = ASSERTION_OF[metric];
+  if (!spec) {
+    return [];
+  }
+  const ids: string[] = [];
+  for (const item of record.cases ?? []) {
+    if (item.suite !== spec.suite || item.status === "error") {
+      continue;
+    }
+    if (item.assertions.some((row) => row.name === spec.name && !row.passed)) {
+      ids.push(item.id);
+    }
+  }
+  return ids;
+}
+
+function withCaseIds(reason: string, ids: string[]): string {
+  if (ids.length === 0) {
+    return reason;
+  }
+  return `${reason} ${ids.join(",")}`;
+}
 
 const MODEL_DELTA = 0.05;
 
@@ -61,7 +97,7 @@ export function compareBaseline(
         continue;
       }
       if (score.value < floor) {
-        reasons.push(`${key}=${score.value.toFixed(4)} 低于基线 ${floor}`);
+        reasons.push(withCaseIds(`${key}=${score.value.toFixed(4)} 低于基线 ${floor}`, failedCaseIds(record, key)));
       }
       continue;
     }
@@ -69,7 +105,12 @@ export function compareBaseline(
       continue;
     }
     if (score.value + MODEL_DELTA < floor) {
-      reasons.push(`${key}=${score.value.toFixed(4)} 低于基线 ${floor}（容差 ${MODEL_DELTA}）`);
+      reasons.push(
+        withCaseIds(
+          `${key}=${score.value.toFixed(4)} 低于基线 ${floor}（容差 ${MODEL_DELTA}）`,
+          failedCaseIds(record, key)
+        )
+      );
     }
   }
 

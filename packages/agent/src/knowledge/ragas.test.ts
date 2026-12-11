@@ -152,7 +152,7 @@ describe("runRagasEval", () => {
       topK: 3
     });
     expect(result.cases).toHaveLength(0);
-    expect(result.skipped).toEqual([{ query: "猫睡多久", reason: "模型请求超时" }]);
+    expect(result.skipped).toEqual([{ id: "猫睡多久", query: "猫睡多久", reason: "模型请求超时" }]);
     db.close();
   });
 });
