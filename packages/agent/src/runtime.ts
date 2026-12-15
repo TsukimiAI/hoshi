@@ -26,7 +26,7 @@ import { buildEmotionStatePrompt, type EmotionStateSnapshot } from "./emotionSta
 import { buildDeskCanvasGuide, buildIntegratePrompt, classifyDeskTurn, imageTurnRetrieval, knowledgeHitLooksEmpty, knowledgeRoute, looksLikeKnowledgeIntent, looksLikeLocalKnowledgeQuery, petKeepsWebTools, type DeskCanvasChoice } from "./retrieval/plan";
 import { updateCanvasTurn } from "./canvas/tool";
 import { runDeskWeb } from "./runtimeWeb";
-import { chooseDeskForm, emitText, reviewCanvas, streamSentences } from "./runtimeSpeak";
+import { chooseDeskForm, emitText, reviewCanvas, streamSentences, streamSentencesFromParts } from "./runtimeSpeak";
 import {
   deskContextText,
   doneEvent,
@@ -104,7 +104,10 @@ export interface LlmClient {
   streamChat(
     messages: LlmMessage[],
     signal?: AbortSignal,
-    options?: Pick<LlmCallOptions, "purpose" | "sessionId" | "enableSearch" | "temperature">
+    options?: Pick<
+      LlmCallOptions,
+      "purpose" | "sessionId" | "enableSearch" | "temperature" | "tools"
+    >
   ): AsyncGenerator<StreamChatPart>;
   /** 当前模型名；用来记住哪些模型不吃图。 */
   snapshot?(): { model: string };
@@ -472,6 +475,11 @@ export class AgentRuntime {
         kbBody = !desk && !noteQuestion && !knowledgeExcerptFits(context, raw) ? null : raw;
       }
     };
+    /**
+     * 工作台的检索词来自网页改写后的 searchQuestion，必须等 runDeskWeb；
+     * 桌宠的检索词与网页无关，提前起跑。
+     */
+    const kbEarly = desk ? null : runKb();
     if (desk && this.config.plugins) {
       const webRun = await runDeskWeb({
         message,
@@ -509,7 +517,7 @@ export class AgentRuntime {
     };
     const kbStarted = Date.now();
     const kbRan = kbEnabled && kbWanted && Boolean(this.config.plugins);
-    await runKb();
+    await (kbEarly ?? runKb());
     recordSpanIf(kbRan, { name: "knowledge", startedAt: kbStarted, ok: true, n: kbBody ? 1 : 0 });
     if (kbRan && kbBody) {
       recordReplay({ kind: "retrieval", source: "knowledge", text: kbBody });
@@ -532,11 +540,39 @@ export class AgentRuntime {
       !kbBody &&
       !webBody &&
       /[A-Za-z][A-Za-z0-9]*(?:[\s.\-][A-Za-z0-9]+)*\s*[里中]/.test(message);
-    const promptMessages: ChatMessage[] = [
+    const terms = termNoteMessages(this.config.persona);
+    const personaMessages: ChatMessage[] = [
       { role: "system", content: this.config.persona.systemPrompt },
-      ...termNoteMessages(this.config.persona),
+      ...terms
+    ];
+    // 稳定前缀：每轮内容不变的段放前面，方便供应商命中前缀缓存；易变的检索/记忆段一律靠后。
+    const stableMessages: ChatMessage[] = [
       { role: "system", content: EMOTION_USAGE_PROMPT },
-      { role: "system", content: EMOTION_STATE_PROMPT },
+      { role: "system", content: EMOTION_STATE_PROMPT }
+    ];
+    if (this.showParenText && !desk) {
+      stableMessages.push({ role: "system", content: PAREN_STYLE_PROMPT });
+    }
+    if (petCanSearch) {
+      stableMessages.push({ role: "system", content: PET_ANSWER_PROMPT });
+    }
+    if (visionMount) {
+      stableMessages.push({ role: "system", content: VISION_TOOL_HINT });
+    }
+    const mcpNames = modelTools
+      .map((tool) => tool.function.name)
+      .filter((name) => name.startsWith("mcp_"));
+    if (!desk && mcpNames.length > 0) {
+      stableMessages.push({
+        role: "system",
+        content: `已接入本机 MCP，可以直接调用，不需要老师再允许：${mcpNames.join("、")}。老师要读本地文件或目录时立刻调用对应工具，不要说自己读不了，不要向老师要权限，也不要让老师把正文贴过来。只访问这些工具允许的目录。`
+      });
+    }
+    const sitePrompt = web ? buildSearchSitesPrompt(parseSiteLines(this.referenceSites)) : null;
+    if (sitePrompt) {
+      stableMessages.push({ role: "system", content: sitePrompt });
+    }
+    const dynamicMessages: ChatMessage[] = [
       { role: "system", content: buildIntegratePrompt({
         web,
         webBody: desk ? webBody : null,
@@ -551,35 +587,14 @@ export class AgentRuntime {
         noteQuestion
       }) }
     ];
-    if (this.showParenText && !desk) {
-      promptMessages.push({ role: "system", content: PAREN_STYLE_PROMPT });
-    }
-    if (petCanSearch) {
-      promptMessages.push({ role: "system", content: PET_ANSWER_PROMPT });
-    }
-    if (visionMount) {
-      promptMessages.push({ role: "system", content: VISION_TOOL_HINT });
-    }
     if (!desk && kbEnabled && noteQuestion) {
-      promptMessages.push({
+      dynamicMessages.push({
         role: "system",
         content:
           "老师问知识库有哪些文件、笔记叫什么、上传过什么时，调用 list_knowledge。不要编造未列出的文件。正文检索由系统完成，禁止再调用 search_knowledge。"
       });
     }
-    const mcpNames = modelTools
-      .map((tool) => tool.function.name)
-      .filter((name) => name.startsWith("mcp_"));
-    if (!desk && mcpNames.length > 0) {
-      promptMessages.push({
-        role: "system",
-        content: `已接入本机 MCP，可以直接调用，不需要老师再允许：${mcpNames.join("、")}。老师要读本地文件或目录时立刻调用对应工具，不要说自己读不了，不要向老师要权限，也不要让老师把正文贴过来。只访问这些工具允许的目录。`
-      });
-    }
-    const sitePrompt = web ? buildSearchSitesPrompt(parseSiteLines(this.referenceSites)) : null;
-    if (sitePrompt) {
-      promptMessages.push({ role: "system", content: sitePrompt });
-    }
+    const promptMessages: ChatMessage[] = [...personaMessages, ...stableMessages, ...dynamicMessages];
     const memoryPrompt = buildMemoryInjectPrompt(extra?.longTermMemories ?? []);
     if (memoryPrompt) {
       promptMessages.push({ role: "system", content: memoryPrompt });
@@ -638,7 +653,11 @@ export class AgentRuntime {
     const names = { userTitle: this.config.persona.userTitle, charName: this.config.persona.charName };
     const localize = (text: string): string => localizeCharacterTerms(text, names);
     // 记忆行在 chatTurn 里已经按称呼渲染过，再本地化会变成「老师大人大人」。
-    const rawBlocks = new Set<string>(memoryPrompt ? [memoryPrompt] : []);
+    const rawBlocks = new Set<string>([
+      this.config.persona.systemPrompt,
+      ...terms.map((item) => item.content),
+      ...(memoryPrompt ? [memoryPrompt] : [])
+    ]);
     let droppedImages = false;
     /**
      * 识图结论放在历史之后、本轮用户消息之前：历史里有旧的「认不出」回答时，
@@ -649,16 +668,10 @@ export class AgentRuntime {
       images: ChatImagePayload[];
       screen: PetTurnScreen | null;
     }): LlmMessage[] => [
-      ...toLlmMessages(promptMessages).map((item, index) =>
-        index === 0 || index === 1
-          ? item
-          : {
-              ...item,
-              content:
-                typeof item.content === "string" && !rawBlocks.has(item.content)
-                  ? localize(item.content)
-                  : item.content
-            }
+      ...toLlmMessages(promptMessages).map((item) =>
+        typeof item.content === "string" && !rawBlocks.has(item.content)
+          ? { ...item, content: localize(item.content) }
+          : item
       ),
       ...historyWithLookback(
         body.history ?? [],
@@ -682,14 +695,203 @@ export class AgentRuntime {
     let speakMessages = messages;
     let canvasPlaced = false;
     let mcpToolResult = "";
-    if (modelTools.length > 0) {
+    let spoke = 0;
+    /** 流式轮里工具跑在已经出句之后：收尾要再补一次最终回答，否则只剩一句「我先查一下」。 */
+    let pendingFinalSpeak = false;
+    let thinkDoneSent = false;
+    const liveNeedsSearch =
+      petCanSearch && !webSearched && classifyDeskTurn(message).kind === "live";
+    /** E1：规则上确定不需要工具时直接口播，省掉一次非流式规划往返。 */
+    const skipPlanRound =
+      !desk &&
+      !wantsLocalFile &&
+      !namedNoteMiss &&
+      !visionMount &&
+      !liveNeedsSearch &&
+      (chitchat || (noteQuestion && Boolean(kbBody)));
+    /** E2：可以边规划边说；会丢弃首次正文的分支仍走非流式规划。 */
+    const streamPlan =
+      !skipPlanRound &&
+      modelTools.length > 0 &&
+      !desk &&
+      !wantsLocalFile &&
+      !namedNoteMiss &&
+      !liveNeedsSearch;
+    if (!skipPlanRound && modelTools.length > 0) {
       try {
         let pending: LlmMessage[] = messages;
         let canvasFailed = false;
         let canvasFailDetail = "";
         const maxRounds = desk ? 2 : 2;
         let mcpReadRetry = false;
+        const pluginTimeoutMs = this.pluginTimeoutMs();
+        const executeToolCalls = async function* (
+          calls: Array<{ id: string; name: string; argumentsJson: string }>
+        ): AsyncGenerator<AgentEvent> {
+          for (const call of calls) {
+            if (extra?.signal?.aborted) {
+              return;
+            }
+            yield {
+              event: "progress",
+              data: {
+                phase: "tool_start",
+                name: call.name,
+                detail: summarizeToolArgs(call.argumentsJson)
+              }
+            };
+            const started = Date.now();
+            const toolTimeoutMs =
+              call.name === "look_at_image"
+                ? VISION_TOOL_TIMEOUT_MS
+                : call.name === "web_search" || call.name === "web_fetch"
+                  ? 65000
+                  : pluginTimeoutMs;
+            const result = await withTimeout(
+              runTool(call.name, parseToolArgs(call.argumentsJson)),
+              toolTimeoutMs,
+              `tool ${call.name} timeout`
+            ).catch((error) => (error instanceof Error ? error.message : "tool failed"));
+            const ok = toolResultOk(call.name, result);
+            if (call.name.startsWith("canvas_")) {
+              if (ok) {
+                canvasPlaced = true;
+              } else {
+                canvasFailed = true;
+                canvasFailDetail = result;
+              }
+            }
+            if (!desk && call.name.startsWith("mcp_") && result.trim()) {
+              mcpToolResult = [mcpToolResult, result].filter(Boolean).join("\n").slice(0, 8000);
+            }
+            if (!desk && (call.name === "web_search" || call.name === "web_fetch")) {
+              webSearched = true;
+            }
+            if (!desk && call.name === "web_search" && ok) {
+              const note = humanizeSearchNotes(result) || result.slice(0, 4000);
+              if (note.trim()) {
+                webBody = [webBody, note].filter(Boolean).join("\n").slice(0, 8000);
+              }
+            }
+            if (!desk && call.name === "web_fetch" && ok && !/抓取失败/.test(result)) {
+              const fetched = stripFetchPrefix(result);
+              if (looksLikeReadableProse(fetched)) {
+                webBody = [webBody, fetched].filter(Boolean).join("\n").slice(0, 8000);
+              }
+            }
+            recordSpan({
+              name: call.name === "web_search" || call.name === "web_fetch" ? "web_search" : call.name === "search_knowledge" ? "knowledge" : "tool",
+              startedAt: started,
+              ok,
+              tool: call.name,
+              parent: "model",
+              n: call.name === "search_knowledge" ? (ok ? 1 : 0) : undefined
+            });
+            if (call.name === "search_knowledge" || call.name === "web_search" || call.name === "web_fetch") {
+              recordReplay({
+                kind: "retrieval",
+                source: call.name === "search_knowledge" ? "knowledge" : "web",
+                text: result
+              });
+            } else {
+              recordReplay({
+                kind: "tool",
+                tool: call.name,
+                args: call.argumentsJson,
+                output: result
+              });
+            }
+            yield {
+              event: "progress",
+              data: {
+                phase: "tool_done",
+                name: call.name,
+                detail: call.name === "web_search" ? formatSearchActivity(result) : result.slice(0, 8000),
+                ok,
+                elapsedMs: Date.now() - started
+              }
+            };
+            speakMessages.push({
+              role: "tool",
+              tool_call_id: call.id,
+              content: result
+            });
+          }
+        };
+        if (streamPlan) {
+          // 边规划边说：正文一到就出句，tool_calls 到流末再执行，最多两轮。
+          for (let round = 0; round < maxRounds; round += 1) {
+            if (extra?.signal?.aborted) {
+              return;
+            }
+            const collected: { calls: Array<{ id: string; name: string; argumentsJson: string }> } = {
+              calls: []
+            };
+            const parts = this.config.llm.streamChat(pending, extra?.signal, {
+              purpose: "tool",
+              sessionId,
+              enableSearch: false,
+              tools: modelTools
+            });
+            // 顺手记住这一轮说了什么，回灌给下一轮时模型才知道自己已经开过口。
+            let spokenThisRound = "";
+            const tapped = (async function* (): AsyncGenerator<StreamChatPart> {
+              for await (const part of parts) {
+                if (part.kind === "delta") {
+                  spokenThisRound += part.text;
+                }
+                yield part;
+              }
+            })();
+            for await (const event of streamSentencesFromParts(tapped, this.config.persona, {
+              onUsage: (usage) => {
+                turnUsage = addUsage(turnUsage, usage);
+              },
+              keepParenText: this.showParenText,
+              onToolCalls: (calls) => {
+                collected.calls = calls;
+              }
+            })) {
+              if (event.event === "sentence") {
+                if (!thinkDoneSent) {
+                  thinkDoneSent = true;
+                  endModelSpan(true);
+                  yield {
+                    event: "progress",
+                    data: { phase: "think_done", elapsedMs: Date.now() - thinkStarted }
+                  };
+                }
+                spoke += 1;
+                pendingFinalSpeak = false;
+              }
+              yield event;
+            }
+            if (extra?.signal?.aborted) {
+              return;
+            }
+            if (collected.calls.length === 0) {
+              break;
+            }
+            const streamedToolCalls = collected.calls.map((call) => ({
+              id: call.id,
+              type: "function" as const,
+              function: { name: call.name, arguments: call.argumentsJson }
+            }));
+            // 已说出去的正文回灌进历史，下一轮别把同一段再讲一遍；气泡侧不会重放。
+            speakMessages = [
+              ...pending,
+              { role: "assistant", content: spokenThisRound.trim() || null, tool_calls: streamedToolCalls }
+            ];
+            pending = speakMessages;
+            yield* executeToolCalls(collected.calls);
+            pending = speakMessages;
+            pendingFinalSpeak = true;
+          }
+        }
         for (let round = 0; round < maxRounds; round += 1) {
+          if (streamPlan) {
+            break;
+          }
           if (!desk && round > 0 && !canvasFailed && !mcpReadRetry) {
             break;
           }
@@ -803,95 +1005,7 @@ export class AgentRuntime {
             ...pending,
             { role: "assistant", content: complete.content || null, tool_calls: assistantToolCalls }
           ];
-          for (const call of toolCalls) {
-            if (extra?.signal?.aborted) {
-              return;
-            }
-            yield {
-              event: "progress",
-              data: {
-                phase: "tool_start",
-                name: call.name,
-                detail: summarizeToolArgs(call.argumentsJson)
-              }
-            };
-            const started = Date.now();
-            const toolTimeoutMs =
-              call.name === "look_at_image"
-                ? VISION_TOOL_TIMEOUT_MS
-                : call.name === "web_search" || call.name === "web_fetch"
-                  ? 65000
-                  : this.pluginTimeoutMs();
-            const result = await withTimeout(
-              runTool(call.name, parseToolArgs(call.argumentsJson)),
-              toolTimeoutMs,
-              `tool ${call.name} timeout`
-            ).catch((error) => (error instanceof Error ? error.message : "tool failed"));
-            const ok = toolResultOk(call.name, result);
-            if (call.name.startsWith("canvas_")) {
-              if (ok) {
-                canvasPlaced = true;
-              } else {
-                canvasFailed = true;
-                canvasFailDetail = result;
-              }
-            }
-            if (!desk && call.name.startsWith("mcp_") && result.trim()) {
-              mcpToolResult = [mcpToolResult, result].filter(Boolean).join("\n").slice(0, 8000);
-            }
-            if (!desk && (call.name === "web_search" || call.name === "web_fetch")) {
-              webSearched = true;
-            }
-            if (!desk && call.name === "web_search" && ok) {
-              const note = humanizeSearchNotes(result) || result.slice(0, 4000);
-              if (note.trim()) {
-                webBody = [webBody, note].filter(Boolean).join("\n").slice(0, 8000);
-              }
-            }
-            if (!desk && call.name === "web_fetch" && ok && !/抓取失败/.test(result)) {
-              const fetched = stripFetchPrefix(result);
-              if (looksLikeReadableProse(fetched)) {
-                webBody = [webBody, fetched].filter(Boolean).join("\n").slice(0, 8000);
-              }
-            }
-            recordSpan({
-              name: call.name === "web_search" || call.name === "web_fetch" ? "web_search" : call.name === "search_knowledge" ? "knowledge" : "tool",
-              startedAt: started,
-              ok,
-              tool: call.name,
-              parent: "model",
-              n: call.name === "search_knowledge" ? (ok ? 1 : 0) : undefined
-            });
-            if (call.name === "search_knowledge" || call.name === "web_search" || call.name === "web_fetch") {
-              recordReplay({
-                kind: "retrieval",
-                source: call.name === "search_knowledge" ? "knowledge" : "web",
-                text: result
-              });
-            } else {
-              recordReplay({
-                kind: "tool",
-                tool: call.name,
-                args: call.argumentsJson,
-                output: result
-              });
-            }
-            yield {
-              event: "progress",
-              data: {
-                phase: "tool_done",
-                name: call.name,
-                detail: call.name === "web_search" ? formatSearchActivity(result) : result.slice(0, 8000),
-                ok,
-                elapsedMs: Date.now() - started
-              }
-            };
-            speakMessages.push({
-              role: "tool",
-              tool_call_id: call.id,
-              content: result
-            });
-          }
+          yield* executeToolCalls(toolCalls);
           pending = speakMessages;
           if (desk) {
             if (canvasFailed && round + 1 < maxRounds) {
@@ -1131,14 +1245,16 @@ export class AgentRuntime {
         return [item];
       });
     }
-    endModelSpan(true);
-    yield {
-      event: "progress",
-      data: { phase: "think_done", elapsedMs: Date.now() - thinkStarted }
-    };
+    if (!thinkDoneSent) {
+      thinkDoneSent = true;
+      endModelSpan(true);
+      yield {
+        event: "progress",
+        data: { phase: "think_done", elapsedMs: Date.now() - thinkStarted }
+      };
+    }
 
     const speakTimeoutMs = desk ? 120000 : 90000;
-    let spoke = 0;
     try {
       if (namedNoteMiss) {
         const text = localize("没找到相关笔记。请核对文件名，或把原文放进知识库。");
@@ -1192,7 +1308,7 @@ export class AgentRuntime {
           /* 再用口播 */
         }
       }
-      if (spoke === 0) {
+      if (spoke === 0 || pendingFinalSpeak) {
         try {
           for await (const event of streamSentences(this.config.llm, this.config.persona,
             speakMessages,

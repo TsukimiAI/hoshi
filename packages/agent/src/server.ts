@@ -70,6 +70,8 @@ export interface AgentServerConfig {
   pickFiles?: (opts?: import("./plugins/types").PluginPickOpts) => Promise<string[]>;
   pluginCaps?: import("./plugins/registry").PluginRuntimeCaps;
   isolatedRun?: import("./plugins/registry").IsolatedRunFn;
+  mcpOwner?: string;
+  onMcpPids?: (pids: number[]) => void;
 }
 
 export function createAgentServer(config: AgentServerConfig) {
@@ -90,7 +92,7 @@ export function createAgentServer(config: AgentServerConfig) {
     config.pluginCaps,
     config.isolatedRun
   );
-  const mcp = new McpPluginHost(config.mcpPath, config.pathEnv);
+  const mcp = new McpPluginHost(config.mcpPath, config.pathEnv, config.mcpOwner ?? "", config.onMcpPids);
   let lastSettings: HoshiSettings = { ...DEFAULT_HOSHI_SETTINGS };
   plugins.reload(lastSettings);
   const db = openDatabase(config.databasePath);
@@ -418,7 +420,9 @@ export function createAgentServer(config: AgentServerConfig) {
         now: Date.now(),
         slot: petSlot
       }),
-    screenEnabled: () => lastSettings.screen.enabled
+    screenEnabled: () => lastSettings.screen.enabled,
+    acquireWeb: () => webHost.acquire(),
+    releaseWeb: () => webHost.release()
   });
   attachTtsGateway(server, {
     authToken,

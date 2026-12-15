@@ -23,15 +23,17 @@ describe("hoshi eval experiment", () => {
       }
     }
     const compared = compareBaseline(record, loadBaseline());
-    if (!compared.ok) {
-      const ragasOnly = compared.reasons.every((line) => line.startsWith("ragas."));
+    const latestFailed = record.cases.filter((item) => item.suite === "kb-latest" && item.status !== "passed");
+    if (!compared.ok || latestFailed.length > 0) {
+      const ragasOnly = !compared.ok && latestFailed.length === 0 && compared.reasons.every((line) => line.startsWith("ragas."));
       const judged = record.cases
         .filter((item) => item.suite === "ragas" && item.scores)
         .map((item) => ({ id: item.id, ...item.scores! }));
       if (ragasOnly && !ragasHumanAligned(judged, loadRagasHuman())) {
         writeFileSync("eval-ragas-only", `${compared.reasons.join("\n")}\n`);
       }
-      throw new Error(compared.reasons.join("\n"));
+      const latestReasons = latestFailed.map((item) => `${item.id} ${item.assertions.map((row) => row.detail).join(";")}`);
+      throw new Error([...compared.reasons, ...latestReasons].join("\n"));
     }
   }, live ? 600000 : 30000);
 });

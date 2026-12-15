@@ -60,6 +60,63 @@ export interface SessionContext {
   messageIds: string[];
 }
 
+/** 后台压缩：同一会话只跑一个，避免连续几轮重复烧摘要。 */
+const compactionQueue = new Map<string, Promise<void>>();
+
+export function whenCompactionIdle(): Promise<void> {
+  const pending = [...compactionQueue.values()];
+  if (pending.length === 0) {
+    return Promise.resolve();
+  }
+  return Promise.all(pending).then(() => undefined);
+}
+
+interface CompactJob {
+  repo: SessionRepo;
+  llm: OpenAiCompatClient;
+  sessionId: string;
+  prevSummary: string;
+  lines: string[];
+  summaryVersion: number;
+  beforeMessageCount: number;
+  afterMessageCount: number;
+  deleteMessageIds: string[];
+  compressedTokenEstimate: number;
+  firstCompactedMessageId: string | null;
+  lastCompactedMessageId: string | null;
+}
+
+function scheduleCompaction(job: CompactJob): void {
+  if (compactionQueue.has(job.sessionId)) {
+    return;
+  }
+  const task = (async (): Promise<void> => {
+    const started = Date.now();
+    const compacted = await (async (): Promise<boolean> => {
+      const summary = await llmCompactSummary(job.llm, job.prevSummary, job.lines, job.sessionId);
+      return job.repo.compactSession({
+        sessionId: job.sessionId,
+        summaryText: summary.text,
+        summaryVersion: job.summaryVersion + 1,
+        expectedVersion: job.summaryVersion,
+        deleteMessageIds: job.deleteMessageIds,
+        beforeMessageCount: job.beforeMessageCount,
+        afterMessageCount: job.afterMessageCount,
+        compressedTokenEstimate: job.compressedTokenEstimate,
+        firstCompactedMessageId: job.firstCompactedMessageId,
+        lastCompactedMessageId: job.lastCompactedMessageId
+      });
+    })().catch(() => false);
+    recordSpan({ name: "compact", startedAt: started, ok: compacted });
+  })();
+  compactionQueue.set(
+    job.sessionId,
+    task.finally(() => {
+      compactionQueue.delete(job.sessionId);
+    })
+  );
+}
+
 export function ordinaryMessages<T extends { role: string; intervalId?: string | null }>(
   messages: T[]
 ): T[] {
@@ -102,42 +159,33 @@ export async function buildSessionContext(
     ordinaryTokens > chat.compactTriggerToken ||
     summaryTokens + ordinaryTokens > chat.contextBudget;
 
-  let compactUsage: LlmUsage | undefined;
-  let triedCompact = false;
+  let compactSummary = session.summaryText;
   if (shouldCompact && chatMessages.length > chat.compactKeepRecent) {
-    triedCompact = true;
-    const compactStarted = Date.now();
     const compactable = chatMessages.slice(0, chatMessages.length - chat.compactKeepRecent);
-    const keep = chatMessages.slice(chatMessages.length - chat.compactKeepRecent);
     const compactLines = compactable.map((message) => {
       const text = message.content.replace(/\s+/g, " ").trim().slice(0, 140);
       const mark = message.imageCount > 0 ? "（附图片）" : "";
       return `${message.role}: ${text}${mark}`;
     });
-    const compactResult = await llmCompactSummary(llm, session.summaryText, compactLines, sessionId);
-    const nextSummary = compactResult.text;
-    compactUsage = compactResult.usage;
-    const nextVersion = session.summaryVersion + 1;
-    const compacted = await repo.compactSession({
+    // 本轮先用截断摘要顶上，LLM 摘要与删消息都放到后台，不占首字路径。
+    compactSummary = sliceCompactSummary(session.summaryText, compactLines);
+    scheduleCompaction({
+      repo,
+      llm,
       sessionId,
-      summaryText: nextSummary,
-      summaryVersion: nextVersion,
-      expectedVersion: session.summaryVersion,
-      deleteMessageIds: compactable.map((item) => item.id),
+      prevSummary: session.summaryText,
+      lines: compactLines,
+      summaryVersion: session.summaryVersion,
       beforeMessageCount: chatMessages.length,
-      afterMessageCount: keep.length,
+      afterMessageCount: chat.compactKeepRecent,
+      deleteMessageIds: compactable.map((item) => item.id),
       compressedTokenEstimate: compactable.reduce((sum, msg) => sum + msg.tokenEstimate, 0),
       firstCompactedMessageId: compactable[0]?.id ?? null,
       lastCompactedMessageId: compactable[compactable.length - 1]?.id ?? null
     });
-    recordSpan({ name: "compact", startedAt: compactStarted, ok: Boolean(compacted) });
-    if (!compacted) {
-      compactUsage = undefined;
-    }
   }
 
-  const freshSession = triedCompact ? await repo.getSession(sessionId) : session;
-  const summaryText = freshSession?.summaryText ?? session.summaryText;
+  const summaryText = compactSummary;
   const summaryMessage =
     summaryText && estimateTokenCount(summaryText) <= summaryTokenBudget
       ? [{ role: "system" as const, content: `会话摘要：\n${summaryText}` }]
@@ -157,7 +205,6 @@ export async function buildSessionContext(
   const lookback = findImageLookback(chosen, summaryMessage.length);
   return {
     history: [...summaryMessage, ...SessionRepo.toPromptHistory(chosen)],
-    compactUsage,
     messageIds: chosen.map((item) => item.id),
     ...(lookback ? { lookback } : {})
   };

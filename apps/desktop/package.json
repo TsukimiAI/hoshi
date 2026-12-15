@@ -21,6 +21,10 @@
       {
         "from": "vendor/whisper/${arch}",
         "to": "whisper"
+      },
+      {
+        "from": "resources/supervisor.js",
+        "to": "supervisor.js"
       }
     ],
     "mac": {

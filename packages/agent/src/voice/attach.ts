@@ -1,7 +1,7 @@
 import type { Server as HttpServer } from "node:http";
 import {
   emotionFromEmotionLabel,
-  stripWakeKeyword,
+  applyWakeHint,
   WAKE_KEYWORD_PATTERN,
   type ActiveCharacterInfo,
   type ChatSettings,
@@ -61,6 +61,8 @@ export interface VoiceGatewayDeps {
   ) => Promise<{ history: SessionContext["history"]; intervalId: string | null }>;
   takeScreen: (sessionId: string) => { mime: "image/jpeg"; data: string } | null;
   screenEnabled: () => boolean;
+  acquireWeb: () => void;
+  releaseWeb: () => void;
 }
 
 function logVoice(payload: Record<string, unknown>): void {
@@ -81,6 +83,13 @@ class VoiceSession {
   /** 忙的时候听到的整句；连说时按顺序留着，别只留最后一句。 */
   private pendingFinals: { text: string; at: number }[] = [];
   private pendingWakeKeyword = "";
+  private wakeHintSeen = 0;
+  /** 这一轮主动关掉了百炼识别，回到聆听时再开。Whisper 不关。 */
+  private funAsrDown = false;
+  private asrEpoch = 0;
+  private asrOpening: Promise<void> | null = null;
+  private asrOpeningSession: AsrSession | null = null;
+  private asrGone: Promise<void> = Promise.resolve();
   private barged = false;
   private chatAbort: AbortController | null = null;
   private playbackTimer: ReturnType<typeof setTimeout> | null = null;
@@ -212,6 +221,12 @@ class VoiceSession {
     this.turnBusy = false;
     this.barged = false;
     this.asrFeed = true;
+    if (this.asr?.kind === "fun-asr") {
+      this.asr.resetRetries();
+    }
+    if (this.live && this.funAsrDown && !this.asr) {
+      void this.ensureAsr();
+    }
     if (this.live) {
       this.send({ type: "status", phase: "listening", scope: null });
     }
@@ -252,6 +267,7 @@ class VoiceSession {
     this.asrFeed = true;
     this.pendingFinals = [];
     this.pendingWakeKeyword = "";
+    this.wakeHintSeen = 0;
     this.asrListenAt = null;
     this.clearPlaybackWait();
     this.ttsPlaying = false;
@@ -272,16 +288,17 @@ class VoiceSession {
       return;
     }
     this.bumpIdle();
-    const keyword = this.pendingWakeKeyword;
-    this.pendingWakeKeyword = "";
-    let text = finalText.trim();
-    if (keyword) {
-      text = stripWakeKeyword(text, keyword);
-    }
-    if (!hasSpeechContent(text)) {
+    const hinted = applyWakeHint(finalText, {
+      keyword: this.pendingWakeKeyword,
+      seen: this.wakeHintSeen
+    });
+    this.pendingWakeKeyword = hinted.keyword;
+    this.wakeHintSeen = hinted.seen;
+    if (hinted.drop || !hasSpeechContent(hinted.text)) {
       this.asrListenAt = null;
       return;
     }
+    const text = hinted.text;
     const decision = decideAsrFinal({
       turnBusy: this.turnBusy,
       ttsPlaying: this.ttsPlaying,
@@ -338,6 +355,7 @@ class VoiceSession {
     this.turnBusy = true;
     this.barged = false;
     this.asrFeed = false;
+    this.holdFunAsr();
     this.bumpIdle();
     void this.runTurn(text, scope)
       .catch((error: unknown) => {
@@ -397,6 +415,7 @@ class VoiceSession {
     if (signal.aborted || !this.current(scope)) {
       return;
     }
+    this.deps.acquireWeb();
     try {
       for await (const event of runSessionChat({
         repo: this.deps.repo,
@@ -466,6 +485,8 @@ class VoiceSession {
         this.enterListening();
       }
       return;
+    } finally {
+      this.deps.releaseWeb();
     }
     if (signal.aborted || !this.current(scope)) {
       return;
@@ -547,6 +568,7 @@ class VoiceSession {
     if (msg.type === "wake_hint") {
       const keyword = msg.keyword.trim();
       this.pendingWakeKeyword = WAKE_KEYWORD_PATTERN.test(keyword) ? keyword : "";
+      this.wakeHintSeen = 0;
       return;
     }
     if (msg.type === "playback_done") {
@@ -573,8 +595,9 @@ class VoiceSession {
     }
     if (msg.type === "live_stop") {
       this.live = false;
-      this.asr?.close();
-      this.asr = null;
+      this.funAsrDown = false;
+      this.asrEpoch += 1;
+      this.dropAsr();
       this.pcmQueue = [];
       this.asrFeed = false;
     }
@@ -641,49 +664,12 @@ class VoiceSession {
           logVoice({ phase: "gsv_weights", ok: false, message });
         }
       }
-      const asr = await openAsrSession(
-        () => this.deps.getVoiceSettings(),
-        {
-          partial: (text) => {
-            const scope = this.scope;
-            if (this.closed || !text) {
-              return;
-            }
-            this.send({
-              type: "partial",
-              text,
-              scope: scope ?? {
-                sessionId: this.sessionId,
-                turnId: "",
-                generation: this.generation
-              }
-            });
-          },
-          final: (text) => this.onFinal(text),
-          error: (message) => {
-            logVoice({ phase: "asr_failed", message });
-            this.send({
-              type: "error",
-              message,
-              scope: this.scope ?? {
-                sessionId: this.sessionId,
-                turnId: "",
-                generation: this.generation
-              }
-            });
-          },
-          usage: (usage) => {
-            this.deps.getLlm().noteUsage("asr", usage, this.sessionId, "fun-asr-realtime");
-          }
-        }
-      );
-      this.asr = asr;
-      this.send({ type: "ready", asr: asr.kind });
-      const queued = this.pcmQueue;
-      this.pcmQueue = [];
-      for (const pcm of queued) {
-        asr.sendPcm(pcm);
+      await this.connectAsr();
+      const asr = this.asr;
+      if (!asr) {
+        return;
       }
+      this.send({ type: "ready", asr: asr.kind });
       this.enterListening();
       this.bumpIdle();
       logVoice({ phase: "live_start", asr: asr.kind, ms: Date.now() - this.startedAt });
@@ -714,7 +700,142 @@ class VoiceSession {
     this.tts.close();
     this.scope = null;
     this.pendingWakeKeyword = "";
+    this.wakeHintSeen = 0;
     logVoice({ phase: "close", ms: Date.now() - this.startedAt });
+  }
+
+  /** 不喂音频时关掉百炼，避免空连接被判失败。自己关掉的 task-failed 由会话的 closed 丢掉。 */
+  private holdFunAsr(): void {
+    if (this.asr?.kind === "whisper" || this.asrOpeningSession?.kind === "whisper") {
+      return;
+    }
+    if (!this.asr && !this.asrOpening && !this.funAsrDown && !this.asrOpeningSession) {
+      return;
+    }
+    this.asrEpoch += 1;
+    this.funAsrDown = true;
+    this.dropAsr();
+  }
+
+  private dropAsr(): void {
+    const closing: AsrSession[] = [];
+    if (this.asr) {
+      closing.push(this.asr);
+      this.asr = null;
+    }
+    if (this.asrOpeningSession && !closing.includes(this.asrOpeningSession)) {
+      closing.push(this.asrOpeningSession);
+      this.asrOpeningSession = null;
+    }
+    if (closing.length === 0) {
+      return;
+    }
+    this.asrGone = Promise.all(closing.map((session) => session.close())).then(() => undefined);
+  }
+
+  private waitAsrSlot(): Promise<void> {
+    return Promise.race([
+      this.asrGone,
+      new Promise<void>((resolve) => {
+        setTimeout(resolve, 400);
+      })
+    ]);
+  }
+
+  private ensureAsr(): Promise<void> {
+    if (this.asr || !this.live || this.closed) {
+      return Promise.resolve();
+    }
+    if (this.asrOpening) {
+      return this.asrOpening;
+    }
+    this.asrOpening = this.connectAsr()
+      .catch((error: unknown) => {
+        const message = error instanceof Error ? error.message : "fun-asr restart failed";
+        logVoice({ phase: "asr_failed", message });
+        this.funAsrDown = true;
+        this.send({ type: "error", message, source: "asr" });
+      })
+      .finally(() => {
+        this.asrOpening = null;
+      });
+    return this.asrOpening;
+  }
+
+  private async connectAsr(): Promise<void> {
+    const epoch = this.asrEpoch;
+    await this.waitAsrSlot();
+    if (this.closed || !this.live || epoch !== this.asrEpoch) {
+      return;
+    }
+    const opened: { session: AsrSession | null } = { session: null };
+    try {
+      const asr = await openAsrSession(
+        () => this.deps.getVoiceSettings(),
+        {
+          partial: (text) => {
+            const scope = this.scope;
+            if (this.closed || !text) {
+              return;
+            }
+            this.send({
+              type: "partial",
+              text,
+              scope: scope ?? {
+                sessionId: this.sessionId,
+                turnId: "",
+                generation: this.generation
+              }
+            });
+          },
+          final: (text) => this.onFinal(text),
+          error: (message) => {
+            logVoice({ phase: "asr_failed", message });
+            if (this.asr) {
+              this.dropAsr();
+            }
+            this.funAsrDown = true;
+            this.send({ type: "error", message, source: "asr" });
+          },
+          usage: (usage) => {
+            this.deps.getLlm().noteUsage("asr", usage, this.sessionId, "fun-asr-realtime");
+          }
+        },
+        (session) => {
+          opened.session = session;
+          this.asrOpeningSession = session;
+        }
+      );
+      if (this.asrOpeningSession === asr) {
+        this.asrOpeningSession = null;
+      }
+      if (this.closed || !this.live || epoch !== this.asrEpoch) {
+        this.asrGone = asr.close();
+        if (!this.closed && this.live) {
+          this.funAsrDown = true;
+        }
+        return;
+      }
+      this.asr = asr;
+      this.funAsrDown = false;
+      const queued = this.pcmQueue;
+      this.pcmQueue = [];
+      for (const pcm of queued) {
+        asr.sendPcm(pcm);
+      }
+    } catch (error) {
+      const created = opened.session;
+      if (created && this.asrOpeningSession === created) {
+        this.asrOpeningSession = null;
+      }
+      if (created) {
+        this.asrGone = created.close();
+      }
+      if (this.closed || !this.live || epoch !== this.asrEpoch) {
+        return;
+      }
+      throw error;
+    }
   }
 }
 

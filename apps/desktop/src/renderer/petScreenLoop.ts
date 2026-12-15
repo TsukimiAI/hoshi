@@ -1,6 +1,6 @@
 interface PetScreenTickShot {
   ok: boolean;
-  reason?: "denied" | "restricted" | "no-source" | "failed";
+  reason?: "denied" | "restricted" | "no-source" | "failed" | "skipped";
   hash?: string;
 }
 
@@ -81,6 +81,9 @@ function planPetScreenTick(input: PetScreenTickInput): PetScreenTickPlan {
     return { upload: false, glance: false, status: null };
   }
   if (!input.shot.ok) {
+    if (input.shot.reason === "skipped") {
+      return { upload: false, glance: false, status: null };
+    }
     return {
       upload: false,
       glance: false,
@@ -107,12 +110,12 @@ const PET_SCREEN_BADGE_LABEL = "看着桌面";
 
 function petScreenBadge(
   enabled: boolean,
-  shot?: { ok: boolean; reason?: "denied" | "restricted" | "no-source" | "failed" }
+  shot?: { ok: boolean; reason?: "denied" | "restricted" | "no-source" | "failed" | "skipped" }
 ): PetScreenBadge | null {
   if (!enabled) {
     return null;
   }
-  if (shot && !shot.ok) {
+  if (shot && !shot.ok && shot.reason !== "skipped") {
     const detail = petScreenFailureText(shot.reason ?? "failed");
     return { text: "未在看桌面", title: detail, tone: "warning" };
   }

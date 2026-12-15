@@ -68,6 +68,8 @@ async function bootstrap() {
     status.textContent = "错误: preload 未就绪";
     return;
   }
+  let handleAgentReady: () => void = () => undefined;
+  hoshi.onAgentReady?.(() => handleAgentReady());
 
   mountPetAvatar({
     anchor: petAnchor,
@@ -151,8 +153,43 @@ async function bootstrap() {
       variety: auto?.variety ?? true,
       sound: auto?.sound ?? true
     });
-    await petAvatarApply(appearance?.avatar === "live2d" ? "live2d" : "sprite");
+    const requested: "sprite" | "live2d" = appearance?.avatar === "live2d" ? "live2d" : "sprite";
+    await petAvatarApply(requested);
+    const nextKind: "sprite" | "live2d" =
+      requested === "live2d" && petAvatarLive() ? "live2d" : "sprite";
     syncLook();
+    if (avatarKind === nextKind) {
+      presenter.clearCache();
+      presenter.refreshEmotion();
+      return;
+    }
+    if (avatarKind !== null) {
+      interruptSpeech();
+    }
+    avatarKind = nextKind;
+    pet.hidden = nextKind === "live2d";
+    if (nextKind === "live2d") {
+      spriteAdapter = null;
+      presenter.setAdapter(
+        createLive2dAdapter({
+          setEmotion: (emotion) => stageSetEmotion(emotion),
+          setState: (state) => stageSetState(state),
+          stopMouth: () => stageMouthStop(),
+          attention: () => stageAttention()
+        })
+      );
+      return;
+    }
+    const adapter = createSpriteAdapter({
+      img: pet,
+      load: (emotion) => hoshi.getSpriteData(emotion),
+      onError: () => {
+        status.textContent = "错误: 立绘加载失败";
+        dock.classList.remove("dock-hidden");
+      }
+    });
+    spriteAdapter = adapter;
+    presenter.setAdapter(adapter);
   };
 
   let config = await hoshi.getConfig();
@@ -160,6 +197,18 @@ async function bootstrap() {
   if (config.presentation) {
     applyPresentation(config.presentation);
   }
+  const gate = createTurnGate();
+  let glanceToken: number | null = null;
+  let avatarKind: "sprite" | "live2d" | null = null;
+  let spriteAdapter: SpriteAdapter | null = null;
+  const presenter = createPresentation({
+    defaultEmotion: config.defaultEmotion,
+    resetDelayMs: () => presentation.fadeDelayMs,
+    timer: {
+      set: (fn, ms) => window.setTimeout(fn, ms),
+      clear: (handle) => window.clearTimeout(handle as number)
+    }
+  });
   const paintTheme = async (): Promise<void> => {
     if (!hoshi.getTheme) return;
     applyHoshiTheme((await hoshi.getTheme())?.tokens);
@@ -275,7 +324,6 @@ async function bootstrap() {
     hasMore: false,
     loadingMore: false
   };
-  const spriteCache = new Map<Emotion, string>();
   const FADE_ANIMATION_MS = 1800;
   let currentIgnoreMouse: boolean | null = true;
   let lastMouseX = -1;
@@ -305,28 +353,63 @@ async function bootstrap() {
   let screenSpokenAt = 0;
   let petLimits: { intervalMs: number; cooldownMs: number } | null = null;
   let glanceBusy = false;
-  let glanceEpoch = 0;
   let glanceSpeechRun = 0;
+  /** 本轮句号 -> 气泡，语音高亮用。 */
+  let turnBubbles = new Map<number, HTMLDivElement>();
+  /** 用户是否跟着看最新一句；上翻回看时不强拉滚动。 */
+  let repliesFollow = true;
+  replies.addEventListener(
+    "scroll",
+    () => {
+      repliesFollow = nearRepliesBottom(replies);
+    },
+    { passive: true }
+  );
 
   const displaySentence = async (
     text: string,
     emotion: Emotion,
     alive: () => boolean,
-    first: boolean
+    first: boolean,
+    index: number
   ): Promise<void> => {
     if (!alive()) {
       return;
     }
     // 先出字：切表情（拉立绘/动捕）可能耗几十毫秒，不能把气泡拖到声音后面。
     clearFadeTimer();
-    const bubble = enqueueTypingBubble(replies);
+    const bubble = enqueueTypingBubble(replies, { trim: false, follow: repliesFollow });
     // 首句的淡入会让首字隐约看不到一百多毫秒，和语音对不上。
     if (first) {
       bubble.classList.remove("reply-enter");
     }
+    bubble.dataset.turn = String(voice.activeRun());
+    bubble.dataset.index = String(index);
+    turnBubbles.set(index, bubble);
     setBubbleText(bubble, text);
-    replies.scrollTop = replies.scrollHeight;
-    await setPetEmotion(hoshi, pet, emotion, spriteCache);
+    if (repliesFollow) {
+      replies.scrollTop = replies.scrollHeight;
+    }
+  };
+
+  const markSpeaking = (index: number): void => {
+    for (const node of Array.from(replies.querySelectorAll(".reply-speaking"))) {
+      node.classList.remove("reply-speaking");
+    }
+    const bubble = turnBubbles.get(index);
+    if (!bubble) {
+      return;
+    }
+    bubble.classList.add("reply-speaking");
+    if (repliesFollow) {
+      bubble.scrollIntoView({ block: "nearest" });
+    }
+  };
+
+  const clearSpeaking = (): void => {
+    for (const node of Array.from(replies.querySelectorAll(".reply-speaking"))) {
+      node.classList.remove("reply-speaking");
+    }
   };
 
   /** 开轮前补一张即时截图，不然实时语音只能用屏幕循环上一轮（最长 30s）的帧。 */
@@ -355,29 +438,41 @@ async function bootstrap() {
     }
   };
 
+  let asrDraft = "";
+  const clearOwnedAsrInput = (): void => {
+    if (asrDraft && input.value === asrDraft) {
+      input.value = "";
+      input.style.height = "";
+    }
+    asrDraft = "";
+  };
   const voice = new VoiceClient({
     getSessionId: () => ensureSession(),
     display: displaySentence,
+    spoken: markSpeaking,
+    spokenEnd: () => clearSpeaking(),
     emotion: (emotion) => {
-      void setPetEmotion(hoshi, pet, emotion, spriteCache);
+      presenter.setEmotion(emotion);
     },
     state: (next) => {
-      petAvatarState(next);
+      presenter.onVoiceState(next);
       if (next === "idle") {
         maybeStartWake();
       } else {
         void wake.stop();
       }
     },
+    sentenceEmotion: (index, emotion) => {
+      presenter.onSentenceStart(index, emotion);
+    },
     speechIdle: () => {
       if (liveActive) {
         return;
       }
       status.textContent = "就绪";
-      petAvatarState("idle");
-      scheduleFadeAll(() => {
-        void setPetEmotion(hoshi, pet, config.defaultEmotion, spriteCache);
-      });
+      clearSpeaking();
+      presenter.onSpeechIdle();
+      fadeAfterSpeech();
       void refreshSessions();
       maybeStartWake();
     },
@@ -390,8 +485,19 @@ async function bootstrap() {
       const text = await hoshi.transcribe(audioWavBase64, sessionId);
       return (text ?? "").trim();
     },
-    submit: async (text: string, speak: boolean) => {
-      await runAssistantTurn(text, [], speak, true);
+    submit: async (text: string) => {
+      const shouldSpeak =
+        ((await hoshi.getSettings()) as { voice?: { ttsEnabled?: boolean } }).voice?.ttsEnabled !==
+        false;
+      if (input.value.trim() === "" || input.value === asrDraft) {
+        input.value = text;
+        fitChatInput();
+        input.value = "";
+        input.style.height = "";
+      }
+      asrDraft = "";
+      appendUserBubble(replies, text);
+      await runAssistantTurn(text, [], shouldSpeak, true);
     },
     live: (active) => {
       liveActive = active;
@@ -404,8 +510,17 @@ async function bootstrap() {
       sendBtn.disabled = busy;
       pttBtn.disabled = busy;
     },
+    draftText: (text) => {
+      if (input.value.trim() !== "" && input.value !== asrDraft) {
+        return;
+      }
+      asrDraft = text;
+      input.value = text;
+      fitChatInput();
+    },
     finalText: (text) => {
-      appendStaticBubble(replies, text);
+      clearOwnedAsrInput();
+      appendUserBubble(replies, text);
     },
     pttAutoStop: () => {
       void finishPtt();
@@ -420,6 +535,15 @@ async function bootstrap() {
       })();
     }
   });
+  /** 用户打断：作废旧回合、中止请求、停语音并让表现层归位。 */
+  const interruptSpeech = (): void => {
+    gate.cancelCurrent();
+    hoshi.abortChat?.();
+    clearSpeaking();
+    voice.cancelSpeech();
+    presenter.reset();
+  };
+  config = await hoshi.getConfig();
   voice.configure(config.agentBaseUrl, config.agentToken);
   voice.setSilenceMs(initialSettings?.wake?.silenceMs ?? 1200);
 
@@ -455,6 +579,8 @@ async function bootstrap() {
       const enabled = voiceSettings.ttsEnabled !== false;
       if (!enabled && ttsEnabled) {
         voice.stopAudio();
+        clearSpeaking();
+        presenter.onSpeechIdle();
       }
       ttsEnabled = enabled;
     }
@@ -489,6 +615,7 @@ async function bootstrap() {
       input.placeholder = `和${config.charName}说点什么…`;
       if (config.characterId && config.characterId !== characterId) {
         await voice.stopLive();
+        interruptSpeech();
         characterId = config.characterId;
         sessionsState.scope = "character";
         sessionsState.activeId = "";
@@ -500,7 +627,7 @@ async function bootstrap() {
           );
         });
         applyReadonlyState();
-        void setPetEmotion(hoshi, pet, config.defaultEmotion, spriteCache);
+        presenter.setDefaultEmotion(config.defaultEmotion);
         try {
           await refreshSessions();
           const first = sessionsState.items[0];
@@ -680,7 +807,20 @@ async function bootstrap() {
     petCropTop = next;
     fitPetWindow();
   });
+  /** 长回复读完需要时间：按可见字数算停留，最长 12s。 */
+  const readingFadeDelayMs = (): number => {
+    let chars = 0;
+    for (const node of Array.from(replies.querySelectorAll(".reply-bubble:not(.reply-user)"))) {
+      chars += (node.textContent ?? "").length;
+    }
+    return Math.min(12000, Math.max(presentation.fadeDelayMs, chars * presentation.typeCharMs));
+  };
+
   const scheduleFadeAll = (onFadeStart?: () => void): void => {
+    // 本轮还没收尾，别让失败/静音路径把文字提前清掉。
+    if (presenter.isTurnInFlight()) {
+      return;
+    }
     clearFadeTimer();
     const currentGeneration = fadeGeneration;
     state.fadeTimerId = window.setTimeout(() => {
@@ -694,12 +834,17 @@ async function bootstrap() {
           return;
         }
         replies.innerHTML = "";
+        turnBubbles.clear();
         fadeClearTimerId = null;
         resetPanelIdleCloseTimer();
       }, FADE_ANIMATION_MS);
       state.fadeTimerId = null;
-    }, presentation.fadeDelayMs);
+    }, readingFadeDelayMs());
   };
+  const fadeAfterSpeech = (): void => {
+    scheduleFadeAll();
+  };
+
   const petRegionAt = (clientX: number, clientY: number): boolean => {
     const rect = petAnchor.getBoundingClientRect();
     if (!(rect.width > 0) || !(rect.height > 0)) {
@@ -767,6 +912,7 @@ async function bootstrap() {
   };
 
   const openSession = async (sessionId: string): Promise<void> => {
+    interruptSpeech();
     dropPetGlance();
     await voice.stopLive();
     sessionsState.activeId = sessionId;
@@ -785,9 +931,10 @@ async function bootstrap() {
         }
         appendHistoryBubble(replies, message.content, message.role);
       }
-      replies.scrollTop = replies.scrollHeight;
       status.textContent = sessionsState.readonly ? "只读会话" : "就绪";
       showChatPanel();
+      repliesFollow = true;
+      replies.scrollTop = replies.scrollHeight;
     } catch {
       status.textContent = "错误: 会话读取失败";
     }
@@ -842,6 +989,7 @@ async function bootstrap() {
                 await hoshi.deleteSession(session.id);
                 const wasActive = sessionsState.activeId === session.id;
                 if (wasActive) {
+                  interruptSpeech();
                   dropPetGlance();
                   await voice.stopLive();
                   sessionsState.activeId = "";
@@ -966,7 +1114,6 @@ async function bootstrap() {
   });
 
   hoshi.onSettingsUpdated(() => {
-    spriteCache.clear();
     stageReloadAppearance();
     void (async () => {
       try {
@@ -975,8 +1122,8 @@ async function bootstrap() {
       } catch {
         // 配置取不到就沿用旧值
       }
+      presenter.setDefaultEmotion(config.defaultEmotion);
       await refreshAvatar();
-      await setPetEmotion(hoshi, pet, config.defaultEmotion, spriteCache);
     })();
   });
 
@@ -990,6 +1137,7 @@ async function bootstrap() {
       return;
     }
     try {
+      interruptSpeech();
       await voice.stopLive();
       const created = await hoshi.createSession("新会话");
       dropPetGlance();
@@ -1085,7 +1233,7 @@ async function bootstrap() {
       if (!played) {
         petAvatarTap();
       }
-      petAvatarAttention();
+      presenter.attention();
       runPanelAction(
         resolveLeftClickAction({
           fanVisible: isFanVisible(),
@@ -1193,7 +1341,7 @@ async function bootstrap() {
       return;
     }
     dropPetGlance();
-    voice.cancelSpeech();
+    interruptSpeech();
     if (voice.isLive()) {
       await voice.stopLive();
     }
@@ -1204,8 +1352,8 @@ async function bootstrap() {
     pttBtn.classList.add("is-recording");
     clearPanelIdleCloseTimer();
     status.textContent = "录音中";
-    petAvatarAttention();
-    petAvatarState("listening");
+    presenter.attention();
+    presenter.onVoiceState("listening");
     try {
       await voice.startPtt();
       pttMaxTimer = window.setTimeout(() => {
@@ -1259,10 +1407,11 @@ async function bootstrap() {
     }
     if (voice.isLive()) {
       await voice.stopLive();
+      presenter.reset();
       return;
     }
     dropPetGlance();
-    voice.cancelSpeech();
+    interruptSpeech();
     if (pttPointerId !== null) {
       await finishPtt();
     }
@@ -1300,7 +1449,6 @@ async function bootstrap() {
 
   try {
     await refreshAvatar();
-    await setPetEmotion(hoshi, pet, config.defaultEmotion, spriteCache);
   } catch {
     status.textContent = "错误: 立绘加载失败";
     dock.classList.remove("dock-hidden");
@@ -1313,12 +1461,9 @@ async function bootstrap() {
       return;
     }
     spriteRetried = true;
-    spriteCache.delete(config.defaultEmotion);
+    spriteAdapter?.invalidate(config.defaultEmotion);
     window.setTimeout(() => {
-      void setPetEmotion(hoshi, pet, config.defaultEmotion, spriteCache).catch(() => {
-        status.textContent = "错误: 立绘加载失败";
-        dock.classList.remove("dock-hidden");
-      });
+      presenter.refreshEmotion();
     }, 80);
   };
   if (status.dataset.live2d === "1") {
@@ -1333,12 +1478,37 @@ async function bootstrap() {
   setChatAreaVisible(true);
   fitPetWindow();
   setIgnoreMouse(true);
-  try {
-    await refreshSessions();
-    await ensureSession();
-  } catch {
-    status.textContent = "错误: 初始化会话失败";
+  const pullSessions = async (): Promise<void> => {
+    if (!config.agentBaseUrl) return;
+    try {
+      await refreshSessions();
+      if (!sessionsState.activeId) await ensureSession();
+    } catch {
+      status.textContent = "错误: 初始化会话失败";
+    }
+  };
+  handleAgentReady = () => {
+    void (async () => {
+      try {
+        const next = await hoshi.getConfig();
+        if (next.agentBaseUrl === config.agentBaseUrl && next.agentToken === config.agentToken) return;
+        config = next;
+        voice.configure(config.agentBaseUrl, config.agentToken);
+        await pullSessions();
+      } catch {
+        /* 地址稍后再来 */
+      }
+    })();
+  };
+  if (config.agentBaseUrl) {
+    try {
+      await refreshSessions();
+      await ensureSession();
+    } catch {
+      status.textContent = "错误: 初始化会话失败";
+    }
   }
+  handleAgentReady();
 
   const paintPetAttach = (): void => {
     petAttachRow.hidden = pendingImages.length === 0;
@@ -1414,9 +1584,14 @@ async function bootstrap() {
     voice.unlock();
     if (voice.isLive()) {
       await voice.stopLive();
+      if (pttPointerId !== null) {
+        return;
+      }
     }
-    // 主动看桌面可能正卡在截图/上传后才开播，用户这一轮必须先把它的 epoch 作废。
+    // 主动看桌面可能正卡在截图/上传后才开播，用户这一轮必须先把它的 token 作废。
     dropPetGlance();
+    const token = gate.openTurn("chat");
+    hoshi.abortChat?.();
     if (focusInput) {
       showChatPanel();
     } else {
@@ -1429,50 +1604,76 @@ async function bootstrap() {
     }
     clearFadeTimer();
     clearPanelIdleCloseTimer();
-    voice.beginTurn(speak && ttsEnabled);
+    pruneOldTurns(replies, presentation.maxAssistantBubbles);
+    turnBubbles = new Map();
+    presenter.beginTurn();
+    const speechRun = voice.beginTurn(speak && ttsEnabled).run;
     sendBtn.disabled = true;
     pttBtn.disabled = true;
     status.textContent = "生成中";
-    petAvatarAttention();
-    petAvatarState("thinking");
+    presenter.attention();
     try {
       const sessionId = await ensureSession();
+      if (!gate.isCurrent(token)) {
+        return;
+      }
       await captureScreenForTurn(sessionId, trimmed);
+      if (!gate.isCurrent(token)) {
+        return;
+      }
       let sourcesShown = false;
       await hoshi.chat({ message: trimmed, sessionId, images }, (event: AgentEvent) => {
+        if (!gate.isCurrent(token)) {
+          return;
+        }
         consumeEvent(event, {
           onSentence: ({ text, emotion }) => {
             voice.say(text, emotion);
           },
           onEmotion: (emotion) => {
-            void setPetEmotion(hoshi, pet, emotion, spriteCache);
+            presenter.setEmotion(emotion);
+          },
+          onProgress: (phase) => {
+            presenter.onProgress(phase);
           },
           onCitation: (citations) => {
             const sources = formatCitationSources(citations);
             if (sources && !sourcesShown) {
               sourcesShown = true;
-              appendStaticBubble(replies, sources);
+              const bubble = appendStaticBubble(replies, sources);
+              bubble.dataset.turn = String(voice.activeRun());
             }
           },
           onDone: (data) => {
             voice.setCompanionEmotion(emotionFromEmotionLabel(data.emotionAssessment?.companion?.label));
-            voice.endTurn();
+            presenter.finish(true);
+            voice.endTurn(speechRun);
+            if (voice.idle()) {
+              fadeAfterSpeech();
+            }
             void refreshSessions();
           },
           onError: (msg) => {
             status.textContent = `错误: ${msg}`;
-            voice.failTurn();
+            presenter.finish(false);
+            voice.failTurn(speechRun);
             resetPanelIdleCloseTimer();
           }
         });
       });
     } catch (error) {
+      if (!gate.isCurrent(token)) {
+        return;
+      }
       const msg = error instanceof Error ? error.message : "未知错误";
       status.textContent = `错误: ${msg}`;
-      voice.failTurn();
+      presenter.finish(false);
+      voice.failTurn(speechRun);
     } finally {
-      sendBtn.disabled = sessionsState.readonly;
-      pttBtn.disabled = sessionsState.readonly;
+      if (gate.isCurrent(token)) {
+        sendBtn.disabled = sessionsState.readonly;
+        pttBtn.disabled = sessionsState.readonly;
+      }
     }
   };
 
@@ -1613,9 +1814,12 @@ async function bootstrap() {
     if (pet.alt !== "pet" && pet.complete && pet.naturalWidth > 0) {
       return;
     }
+    if (avatarKind !== "sprite") {
+      return;
+    }
     const emotion = (pet.alt && pet.alt !== "pet" ? pet.alt : config.defaultEmotion) as Emotion;
-    spriteCache.delete(emotion);
-    void setPetEmotion(hoshi, pet, emotion, spriteCache).catch(() => undefined);
+    spriteAdapter?.invalidate(emotion);
+    presenter.refreshEmotion();
   }
 
   function screenMaySetStatus(): boolean {
@@ -1647,13 +1851,16 @@ async function bootstrap() {
     if (!hoshi) {
       return;
     }
-    glanceEpoch += 1;
+    if (glanceToken !== null && gate.isCurrent(glanceToken)) {
+      gate.cancelCurrent();
+    }
+    glanceToken = null;
     glanceBusy = false;
     const glanceRun = glanceSpeechRun;
     glanceSpeechRun = 0;
     hoshi.abortGlance();
     if (glanceRun !== 0 && voice.activeRun() === glanceRun) {
-      voice.cancelSpeech();
+      interruptSpeech();
     }
   }
 
@@ -1672,13 +1879,14 @@ async function bootstrap() {
     if (!hoshi || petSpeechBusy()) {
       return;
     }
-    glanceEpoch += 1;
-    const epoch = glanceEpoch;
+    const token = gate.openTurn("glance");
+    glanceToken = token;
     glanceBusy = true;
     let began = false;
+    let speechRun = 0;
     try {
       await hoshi.glance(sessionId, (event) => {
-        if (epoch !== glanceEpoch) {
+        if (!gate.isCurrent(token)) {
           return;
         }
         consumeEvent(event, {
@@ -1692,19 +1900,31 @@ async function bootstrap() {
               began = true;
               screenSpokenAt = notePetScreenSpoken(screenSpokenAt, true, Date.now());
               openGlanceDock();
-              glanceSpeechRun = voice.beginTurn(ttsEnabled).run;
+              pruneOldTurns(replies, presentation.maxAssistantBubbles);
+              turnBubbles = new Map();
+              presenter.beginTurn();
+              presenter.attention();
+              speechRun = voice.beginTurn(ttsEnabled).run;
+              glanceSpeechRun = speechRun;
             }
             voice.say(text, emotion);
           },
           onEmotion: (emotion) => {
-            void setPetEmotion(hoshi, pet, emotion, spriteCache);
+            presenter.setEmotion(emotion);
+          },
+          onProgress: (phase) => {
+            presenter.onProgress(phase);
           },
           onDone: (data) => {
             if (!began) {
               return;
             }
             voice.setCompanionEmotion(emotionFromEmotionLabel(data.emotionAssessment?.companion?.label));
-            voice.endTurn();
+            presenter.finish(true);
+            voice.endTurn(speechRun);
+            if (voice.idle()) {
+              fadeAfterSpeech();
+            }
             void refreshSessions();
           },
           onError: (message) => {
@@ -1712,24 +1932,26 @@ async function bootstrap() {
               status.textContent = message;
             }
             if (began) {
-              voice.failTurn();
+              presenter.finish(false);
+              voice.failTurn(speechRun);
             }
           }
         });
       });
     } catch (error) {
       const aborted = error instanceof Error && error.name === "AbortError";
-      if (epoch !== glanceEpoch || aborted) {
+      if (!gate.isCurrent(token) || aborted) {
         return;
       }
       if (began) {
-        voice.failTurn();
+        presenter.finish(false);
+        voice.failTurn(speechRun);
       }
       if (screenMaySetStatus()) {
         status.textContent = error instanceof Error ? error.message : "看桌面失败";
       }
     } finally {
-      if (epoch === glanceEpoch) {
+      if (gate.isCurrent(token)) {
         glanceBusy = false;
       }
     }
@@ -1748,6 +1970,9 @@ async function bootstrap() {
         shot = await hoshi.captureScreen();
       } catch {
         shot = { ok: false, reason: "failed" };
+      }
+      if (!shot.ok && shot.reason === "skipped") {
+        return;
       }
       repairPetSprite();
       const sessionId = await ensureSession();
@@ -1820,7 +2045,7 @@ async function bootstrap() {
     }, 300);
   }
 
-  function setScreenBadge(shot?: { ok: boolean; reason?: "denied" | "restricted" | "no-source" | "failed" }): void {
+  function setScreenBadge(shot?: { ok: boolean; reason?: "denied" | "restricted" | "no-source" | "failed" | "skipped" }): void {
     const badge = petScreenBadge(screenEnabled, shot);
     if (!badge) {
       screenBadge.hidden = true;

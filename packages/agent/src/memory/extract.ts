@@ -34,7 +34,7 @@ export const MEMORY_EXTRACT_PROMPT = `你从老师这句话中为「老师」维
 - 「我是研究生」「不喝咖啡」「我叫韩」这类身份、否定偏好和名字必须 upsert。名字写成「老师希望被叫做韩」。
 - 只处理自我介绍、偏好、习惯、明确约定、身份称呼。
 - 寒暄、天气播报、新闻联播、代码题、报错、情绪、对星奈的夸奖、猜测：输出 {"ops":[]}。
-- 职业含「新闻」可以记。已有记忆意思相同且未改口的不要再 upsert。
+- 职业含「新闻」可以记。已有记忆意思相同且未改口的不要再 upsert。现在不、不再、改喝、改叫是改口，必须 upsert 并带上那条 id。
 - 不要密码、验证码、密钥、证件号、银行卡、精确住址门牌、病历、气温预报。
 - 没有值得记的就 {"ops":[]}`;
 
@@ -324,6 +324,34 @@ export function buildExtractUserContent(
   return `已有记忆：\n${listed || "（无）"}\n\n老师：${userText.trim()}`;
 }
 
+const REVISION_HINT = /现在不|不再|改喝|改叫/;
+
+function revisionFallback(
+  userText: string,
+  existing: Array<{ id?: string; text: string; kind?: string; topic?: string; scope?: string }>
+): MemoryOp[] {
+  if (!REVISION_HINT.test(userText)) {
+    return [];
+  }
+  const body = userText
+    .trim()
+    .replace(/^(?:请)?(?:记住|别忘了)/, "")
+    .replace(/^我/, "")
+    .trim();
+  const text = sanitizeFactText(body.startsWith("老师") ? body : `老师${body}`);
+  if (!text) {
+    return [];
+  }
+  const hit = existing.find((item) => item.id && sharesFactEntity(text, item.text));
+  if (!hit?.id) {
+    return [];
+  }
+  const kind = isKind(hit.kind) ? hit.kind : "preference";
+  const scope: MemoryScope =
+    hit.scope === "user" || hit.scope === "character" ? hit.scope : defaultScopeForKind(kind);
+  return [{ action: "upsert", kind, topic: normalizeTopic(hit.topic), text, scope, id: hit.id }];
+}
+
 export async function extractLongTermOps(input: {
   userText: string;
   existing: Array<{ id?: string; text: string; kind?: string; topic?: string; scope?: string }>;
@@ -344,5 +372,9 @@ export async function extractLongTermOps(input: {
   } catch {
     return [];
   }
-  return parseOpsJson(raw);
+  const ops = parseOpsJson(raw);
+  if (ops.length > 0) {
+    return ops;
+  }
+  return revisionFallback(input.userText, input.existing);
 }

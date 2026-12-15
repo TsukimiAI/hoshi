@@ -449,32 +449,58 @@ export class KnowledgeService {
     let keywordMs = 0;
     let fuseMs = 0;
 
-    for (let qi = 0; qi < queries.length; qi += 1) {
-      const q = queries[qi];
-
-      const embedStart = Date.now();
-      const [vec] = await this.embedding.embed([q]);
-      embedMs += Date.now() - embedStart;
-
-      const vectorStart = Date.now();
-      const vectorHits =
-        vec && vec.length > 0
-          ? await this.repo.searchVector(vec, {
-              topK: fetchK,
-              minScore: this.settings.search.minScore,
-              collectionIds,
-              documentId: scopedDocumentId
-            })
-          : [];
-      vectorMs += Date.now() - vectorStart;
-
+    /** 单个 query：关键词检索与 embedding 同时起，向量检索要等 embedding。 */
+    const searchOne = async (
+      q: string
+    ): Promise<{
+      vectorHits: KnowledgeSearchHit[];
+      keywordHits: KnowledgeSearchHit[];
+      embedMs: number;
+      vectorMs: number;
+      keywordMs: number;
+    }> => {
       const keywordStart = Date.now();
-      const keywordHits = await this.repo.searchKeyword(q, {
-        topK: fetchK,
-        collectionIds,
-        documentId: scopedDocumentId
-      });
-      keywordMs += Date.now() - keywordStart;
+      const keywordTask = this.repo
+        .searchKeyword(q, { topK: fetchK, collectionIds, documentId: scopedDocumentId })
+        .then((hits) => ({ hits, ms: Date.now() - keywordStart }));
+      const embedStart = Date.now();
+      let embedMsOne = 0;
+      let vectorMsOne = 0;
+      const vectorTask = (async (): Promise<KnowledgeSearchHit[]> => {
+        const [vec] = await this.embedding.embed([q]);
+        embedMsOne = Date.now() - embedStart;
+        if (!vec || vec.length === 0) {
+          return [];
+        }
+        const vectorStart = Date.now();
+        try {
+          return await this.repo.searchVector(vec, {
+            topK: fetchK,
+            minScore: this.settings.search.minScore,
+            collectionIds,
+            documentId: scopedDocumentId
+          });
+        } finally {
+          vectorMsOne = Date.now() - vectorStart;
+        }
+      })();
+      const [keyword, vectorHits] = await Promise.all([keywordTask, vectorTask]);
+      return {
+        vectorHits,
+        keywordHits: keyword.hits,
+        embedMs: embedMsOne,
+        vectorMs: vectorMsOne,
+        keywordMs: keyword.ms
+      };
+    };
+
+    // 多个 rewrite query 并发检索，融合仍按 query 原顺序累加，结果与串行一致。
+    const perQuery = await Promise.all(queries.map((q) => searchOne(q)));
+    for (let qi = 0; qi < perQuery.length; qi += 1) {
+      const { vectorHits, keywordHits } = perQuery[qi];
+      embedMs += perQuery[qi].embedMs;
+      vectorMs += perQuery[qi].vectorMs;
+      keywordMs += perQuery[qi].keywordMs;
 
       const fuseStart = Date.now();
       const addRanked = (hits: KnowledgeSearchHit[]): void => {

@@ -88,12 +88,24 @@ export async function runDeskWeb(input: {
       function: { name: call.name, arguments: call.argumentsJson }
     }));
     pending = [...pending, { role: "assistant", content: complete.content || null, tool_calls: assistantToolCalls }];
-    for (const call of calls) {
+    // 同轮多个工具并发执行；结果与事件按 toolCalls 原顺序拼装，不受完成顺序影响。
+    const executed = await Promise.all(
+      calls.map(async (call) => {
+        const args = parseToolArgs(call.argumentsJson);
+        const started = Date.now();
+        const result = await withTimeout(
+          input.plugins.execute(call.name, args),
+          65000,
+          `tool ${call.name} timeout`
+        ).catch((error) => (error instanceof Error ? error.message : "tool failed"));
+        return { call, args, result, elapsedMs: Date.now() - started };
+      })
+    );
+    for (const { call, args, result, elapsedMs } of executed) {
       if (input.signal?.aborted) {
         aborted = true;
         return { webBody, webSearched, searchQuestion, events, usage, aborted };
       }
-      const args = parseToolArgs(call.argumentsJson);
       if (call.name === "web_search") {
         const queries = normalizeQueries(args);
         if (Array.isArray(queries)) {
@@ -109,12 +121,6 @@ export async function runDeskWeb(input: {
         event: "progress",
         data: { phase: "tool_start", name: call.name, detail: summarizeToolArgs(call.argumentsJson) }
       });
-      const started = Date.now();
-      const result = await withTimeout(
-        input.plugins.execute(call.name, args),
-        65000,
-        `tool ${call.name} timeout`
-      ).catch((error) => (error instanceof Error ? error.message : "tool failed"));
       const ok = toolResultOk(call.name, result);
       pieces.push(result.slice(0, ok ? 4000 : 800));
       events.push({
@@ -124,7 +130,7 @@ export async function runDeskWeb(input: {
           name: call.name,
           detail: call.name === "web_search" ? formatSearchActivity(result) : result.slice(0, 800),
           ok,
-          elapsedMs: Date.now() - started
+          elapsedMs
         }
       });
       pending.push({ role: "tool", tool_call_id: call.id, content: result });

@@ -1,4 +1,4 @@
-type Live2dMotionState = "idle" | "listening" | "thinking" | "speaking";
+type Live2dMotionState = "idle" | "listening" | "thinking" | "working" | "speaking" | "error";
 interface Live2dMotionValues {
   yaw: number;
   pitch: number;

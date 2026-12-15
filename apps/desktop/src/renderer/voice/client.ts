@@ -4,8 +4,15 @@ interface VoiceClientHooks {
     text: string,
     emotion: Emotion,
     alive: () => boolean,
-    first: boolean
+    first: boolean,
+    index: number
   ) => Promise<void>;
+  /** 第 index 句开始出声。 */
+  spoken?: (index: number) => void;
+  /** 第 index 句播完。 */
+  spokenEnd?: (index: number) => void;
+  /** 第 index 句表情应用（音频开播或无 TTS 回退）。 */
+  sentenceEmotion?: (index: number, emotion: Emotion) => void;
   emotion: (emotion: Emotion) => void;
   state: (state: Live2dDriverState) => void;
   speechIdle: () => void;
@@ -16,6 +23,8 @@ interface VoiceClientHooks {
   submit: (text: string, speak: boolean) => Promise<void>;
   live: (active: boolean) => void;
   pttBusy: (busy: boolean) => void;
+  /** 实时识别过程中的草稿，终稿提交前还可改。 */
+  draftText?: (text: string) => void;
   finalText: (text: string) => void;
   /** VAD 判定说完后自动收尾 PTT。 */
   pttAutoStop?: () => void;
@@ -53,6 +62,7 @@ class VoiceClient {
   private live = false;
   private reconnects = 0;
   private scope: VoiceScopeLite | null = null;
+  private lastGeneration = 0;
   private audioRate = 22050;
   private mic: MicCapture | null = null;
   private resampler = new StreamingResampler();
@@ -77,6 +87,8 @@ class VoiceClient {
   /** 每次 PTT 的令牌：松手早于 getUserMedia 返回时用它作废尚未建立的采集。 */
   private pttSeq = 0;
   private pttCapturing = false;
+  /** 终稿之后、回到聆听之前，不再把 partial 写进输入框。 */
+  private draftOpen = true;
 
   constructor(hooks: VoiceClientHooks) {
     this.hooks = hooks;
@@ -87,7 +99,10 @@ class VoiceClient {
       idle: hooks.speechIdle,
       error: (message) => hooks.status(`语音: ${message}`),
       drained: () => this.onAudioDrained(),
-      gapMs: hooks.gapMs
+      gapMs: hooks.gapMs,
+      spoken: (index) => hooks.spoken?.(index),
+      spokenEnd: (index) => hooks.spokenEnd?.(index),
+      sentenceEmotion: (index, emotion) => hooks.sentenceEmotion?.(index, emotion)
     });
   }
 
@@ -119,11 +134,17 @@ class VoiceClient {
     this.speech.setCompanionEmotion(emotion);
   }
 
-  endTurn(): void {
+  endTurn(run?: number): void {
+    if (run !== undefined && this.speech.activeRun() !== run) {
+      return;
+    }
     this.speech.end();
   }
 
-  failTurn(message?: string): void {
+  failTurn(run?: number, message?: string): void {
+    if (run !== undefined && this.speech.activeRun() !== run) {
+      return;
+    }
     this.speech.fail(message);
   }
 
@@ -169,6 +190,7 @@ class VoiceClient {
   async startLive(hint?: { keyword: string; preRoll?: Float32Array[] }): Promise<void> {
     const sessionId = await this.hooks.getSessionId();
     this.live = true;
+    this.draftOpen = true;
     this.reconnects = 0;
     this.holdMic = false;
     this.dropTailUntil = 0;
@@ -202,6 +224,7 @@ class VoiceClient {
   async stopLive(): Promise<void> {
     const wasLive = this.live;
     this.live = false;
+    this.draftOpen = true;
     this.holdMic = false;
     this.dropTailUntil = 0;
     this.bargeBuffer = null;
@@ -336,6 +359,8 @@ class VoiceClient {
 
   private async openSocket(sessionId: string): Promise<void> {
     this.closeSocket();
+    this.scope = null;
+    this.lastGeneration = 0;
     const socket = new WebSocket(this.wsUrl("/v1/voice"));
     socket.binaryType = "arraybuffer";
     this.ws = socket;
@@ -533,6 +558,7 @@ class VoiceClient {
     if (this.scope) {
       this.send({ type: "barge", scope: this.scope });
     }
+    this.scope = null;
     // 门控期间被扣住的用户语音补发回去，别把打断后的开头吃掉。
     const buffer = this.bargeBuffer;
     this.bargeBuffer = new BargeBuffer(PTT_SAMPLE_RATE);
@@ -561,10 +587,23 @@ class VoiceClient {
     } catch {
       return;
     }
-    if (typeof rec.scope === "object" && rec.scope) {
-      this.scope = rec.scope as VoiceScopeLite;
-    }
     const type = String(rec.type ?? "");
+    const incoming =
+      typeof rec.scope === "object" && rec.scope ? (rec.scope as VoiceScopeLite) : null;
+    if (incoming) {
+      if (incoming.generation < this.lastGeneration) {
+        return;
+      }
+      const same = this.scope !== null && incoming.generation === this.scope.generation;
+      if (!same) {
+        if (type === "final" && incoming.generation > this.lastGeneration) {
+          this.scope = incoming;
+          this.lastGeneration = incoming.generation;
+        } else if (!(type === "partial" && this.scope === null)) {
+          return;
+        }
+      }
+    }
     if (type === "ready") {
       this.hooks.status(
         rec.asr === "whisper" ? "实时: 聆听中（本机）" : "实时: 聆听中（云端流式）"
@@ -580,12 +619,16 @@ class VoiceClient {
       const text = String(rec.text ?? "").trim();
       if (text) {
         this.hooks.status(`实时: ${text}`);
+        if (this.draftOpen) {
+          this.hooks.draftText?.(text);
+        }
       }
       return;
     }
     if (type === "final") {
       const text = String(rec.text ?? "").trim();
       if (text) {
+        this.draftOpen = false;
         this.hooks.finalText(text);
         // 服务端这就要取屏幕了，补拍要立刻发出去，别等它空手。
         this.hooks.refreshScreen?.(text);
@@ -616,6 +659,10 @@ class VoiceClient {
     }
     if (type === "error") {
       const message = String(rec.message ?? "错误");
+      if (rec.source === "asr") {
+        this.hooks.status(`实时: ${message}`);
+        return;
+      }
       this.hooks.status(`实时: ${message}`);
       if (rec.fatal === "live") {
         // 实时没能启动：退出实时并关麦，别让 busy() 永远为真。
@@ -641,6 +688,7 @@ class VoiceClient {
       return;
     }
     if (phase === "listening") {
+      this.draftOpen = true;
       this.holdMic = false;
       this.dropTailUntil = 0;
       this.lastSpeech = false;

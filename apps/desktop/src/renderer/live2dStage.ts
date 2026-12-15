@@ -837,7 +837,7 @@ function stageReloadAppearance(): void {
 
 function stageMaybePose(): void {
   const pose = stageManifest?.layers?.pose ?? [];
-  if (!stageAuto.pose || pose.length === 0 || !stageLive() || stageState === "thinking") {
+  if (!stageAuto.pose || pose.length === 0 || !stageLive() || stageState !== "idle") {
     return;
   }
   const now = performance.now();

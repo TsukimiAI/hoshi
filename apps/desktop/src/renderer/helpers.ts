@@ -218,6 +218,7 @@ interface HoshiApi {
   >;
   saveSettings: (settings: HoshiSettings) => Promise<HoshiSettings>;
   onSettingsUpdated: (handler: (settings: HoshiSettings) => void) => void;
+  onAgentReady?: (handler: () => void) => void;
   onLive2dPreset?: (handler: (kind: "face" | "pose" | "motion", name: string) => void) => void;
   playLive2dPreset?: (kind: "face" | "pose" | "motion", name: string) => Promise<{ ok: boolean }>;
   chat: (
@@ -232,7 +233,7 @@ interface HoshiApi {
   abortChat?: () => void;
   captureScreen: () => Promise<
     | { ok: true; mime: "image/jpeg"; data: string; hash: string }
-    | { ok: false; reason: "denied" | "restricted" | "no-source" | "failed" }
+    | { ok: false; reason: "denied" | "restricted" | "no-source" | "failed" | "skipped" }
   >;
   setScreenExcluded: (on: boolean) => Promise<{ ok: boolean }>;
   putPetScreen: (payload: {
@@ -333,35 +334,15 @@ const presentation = {
   sentenceGapMs: 220
 };
 
+/** 历史回放气泡的保留上限，避免整段会话把 DOM 撑爆。 */
+const MAX_HISTORY_BUBBLES = 60;
+
 function applyPresentation(next: PresentationConfig): void {
   presentation.maxAssistantBubbles = next.maxAssistantBubbles;
   presentation.fadeDelayMs = next.fadeDelayMs;
   presentation.panelIdleCloseMs = next.panelIdleCloseMs;
   presentation.typeCharMs = next.typeCharMs;
   presentation.sentenceGapMs = next.sentenceGapMs;
-}
-
-async function setPetEmotion(
-  hoshi: HoshiApi,
-  imgElement: HTMLImageElement,
-  emotion: Emotion,
-  spriteCache: Map<Emotion, string>
-): Promise<void> {
-  if (petAvatarLive()) {
-    petAvatarEmotion(emotion);
-    imgElement.hidden = true;
-    return;
-  }
-  imgElement.hidden = false;
-  if (!spriteCache.has(emotion)) {
-    const dataUrl = await hoshi.getSpriteData(emotion);
-    spriteCache.set(emotion, dataUrl);
-  }
-  const src = spriteCache.get(emotion);
-  if (src) {
-    imgElement.src = src;
-    imgElement.alt = emotion;
-  }
 }
 
 const VISIBLE_EMOTION_ID =
@@ -399,6 +380,7 @@ function consumeEvent(
     onDone: (data: { emotionAssessment?: EmotionAssessment }) => void;
     onError: (message: string) => void;
     onCitation?: (citations: CitationItem[]) => void;
+    onProgress?: (phase: string, ok?: boolean) => void;
   }
 ): void {
   if (event.event === "sentence") {
@@ -429,6 +411,7 @@ function consumeEvent(
     return;
   }
   if (event.event === "progress") {
+    handlers.onProgress?.(event.data.phase, event.data.ok);
     return;
   }
   handlers.onError(event.data.message);
@@ -468,7 +451,6 @@ function fadeAllBubbles(replies: HTMLDivElement): void {
     node.classList.add("reply-fade-all");
   }
 }
-
 function cancelFadeAllBubbles(replies: HTMLDivElement): void {
   const nodes = Array.from(replies.querySelectorAll(".reply-bubble"));
   for (const node of nodes) {
@@ -476,18 +458,50 @@ function cancelFadeAllBubbles(replies: HTMLDivElement): void {
   }
 }
 
-function enqueueTypingBubble(replies: HTMLDivElement): HTMLDivElement {
+/** 用户是否还停在底部附近；上翻回看时不要把他拽回去。 */
+function nearRepliesBottom(replies: HTMLDivElement): boolean {
+  return replies.scrollHeight - replies.scrollTop - replies.clientHeight <= 24;
+}
+
+function removeBubble(bubble: HTMLDivElement): void {
+  bubble.classList.add("reply-leave");
+  window.setTimeout(() => bubble.remove(), 220);
+}
+
+/** 跨轮收敛：只裁带 data-turn 的旧气泡，历史回放气泡另有上限。 */
+function trimAssistantBubbles(replies: HTMLDivElement, keep: number): void {
+  const nodes = Array.from(
+    replies.querySelectorAll(".reply-bubble[data-turn]:not(.reply-user)")
+  ) as HTMLDivElement[];
+  const overflow = nodes.length - Math.max(0, keep);
+  if (overflow <= 0) {
+    return;
+  }
+  for (const node of nodes.slice(0, overflow)) {
+    removeBubble(node);
+  }
+}
+
+/** 新一轮开始：上一轮的句子收敛到设置条数。 */
+function pruneOldTurns(replies: HTMLDivElement, keep: number): void {
+  trimAssistantBubbles(replies, keep);
+}
+
+function enqueueTypingBubble(
+  replies: HTMLDivElement,
+  options: { trim?: boolean; follow?: boolean } = {}
+): HTMLDivElement {
+  const follow = options.follow ?? nearRepliesBottom(replies);
   const bubble = document.createElement("div");
   bubble.className = "reply-bubble reply-enter";
   replies.appendChild(bubble);
 
-  const assistantBubbles = Array.from(replies.querySelectorAll(".reply-bubble")) as HTMLDivElement[];
-  if (assistantBubbles.length > presentation.maxAssistantBubbles) {
-    const oldest = assistantBubbles[0];
-    oldest.classList.add("reply-leave");
-    window.setTimeout(() => oldest.remove(), 220);
+  if (options.trim !== false) {
+    trimAssistantBubbles(replies, presentation.maxAssistantBubbles);
   }
-  replies.scrollTop = replies.scrollHeight;
+  if (follow) {
+    replies.scrollTop = replies.scrollHeight;
+  }
   return bubble;
 }
 
@@ -526,9 +540,18 @@ function setBubbleText(bubble: HTMLDivElement, text: string): void {
   }
 }
 
-function appendStaticBubble(replies: HTMLDivElement, text: string): void {
-  const bubble = enqueueTypingBubble(replies);
+function appendStaticBubble(replies: HTMLDivElement, text: string): HTMLDivElement {
+  const bubble = enqueueTypingBubble(replies, { trim: false });
   setBubbleText(bubble, text);
+  return bubble;
+}
+
+function appendUserBubble(replies: HTMLDivElement, text: string): void {
+  const bubble = document.createElement("div");
+  bubble.className = "reply-bubble reply-user";
+  setBubbleText(bubble, text);
+  replies.appendChild(bubble);
+  replies.scrollTop = replies.scrollHeight;
 }
 
 /** 历史回放：只追加气泡，不参与实时气泡的条数裁剪与淡出。 */
@@ -537,6 +560,13 @@ function appendHistoryBubble(replies: HTMLDivElement, text: string, role: "user"
   bubble.className = `reply-bubble reply-history${role === "user" ? " reply-user" : ""}`;
   setBubbleText(bubble, role === "assistant" ? stripVisibleEmotionMarks(text) : text);
   replies.appendChild(bubble);
+  const history = Array.from(replies.querySelectorAll(".reply-history"));
+  const overflow = history.length - MAX_HISTORY_BUBBLES;
+  if (overflow > 0) {
+    for (const node of history.slice(0, overflow)) {
+      node.remove();
+    }
+  }
 }
 
 function formatCitationSources(citations: CitationItem[]): string {

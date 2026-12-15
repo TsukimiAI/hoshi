@@ -5,7 +5,7 @@ import type {
   LlmUsage,
   SentenceEvent
 } from "@hoshi/shared";
-import { isAbortTimeout, mergeTimeoutSignal, type LlmMessage } from "./llm/openai";
+import { isAbortTimeout, mergeTimeoutSignal, type LlmMessage, type StreamChatPart } from "./llm/openai";
 import { resolveSentenceEmotion } from "./emotion";
 import { EmotionStateCollector } from "./emotionState";
 import type { PersonaConfig } from "./persona";
@@ -248,6 +248,31 @@ export async function* streamSentences(
   keepParenText = false,
   temperature?: number
 ): AsyncGenerator<AgentEvent> {
+  const parts = llm.streamChat(messages, mergeTimeoutSignal(timeoutMs, signal), {
+    purpose: "chat",
+    sessionId,
+    enableSearch,
+    temperature
+  });
+  yield* streamSentencesFromParts(parts, persona, {
+    onUsage,
+    onEmotionState,
+    keepParenText
+  });
+}
+
+/** 消费一段流（可能带工具调用），满一句就出；tool_calls 通过回调在流末交出。 */
+export async function* streamSentencesFromParts(
+  parts: AsyncIterable<StreamChatPart>,
+  persona: PersonaConfig,
+  options: {
+    onUsage?: (usage: LlmUsage) => void;
+    onEmotionState?: (assessment: EmotionAssessment | null) => void;
+    keepParenText?: boolean;
+    onToolCalls?: (calls: Array<{ id: string; name: string; argumentsJson: string }>) => void;
+  } = {}
+): AsyncGenerator<AgentEvent> {
+  const keepParenText = options.keepParenText === true;
   const splitter = new SentenceSplitter(keepParenText);
   const collector = new EmotionStateCollector();
   const gate = new ReasoningLeakGate();
@@ -255,18 +280,13 @@ export async function* streamSentences(
   const take = (pieces: string[], flush: boolean): Generator<AgentEvent> =>
     gateSentences(gate, persona, pieces, indexRef, keepParenText, flush);
   try {
-    for await (const part of llm.streamChat(messages, mergeTimeoutSignal(timeoutMs, signal), {
-      purpose: "chat",
-      sessionId,
-      enableSearch,
-      temperature
-    })) {
-      if (signal?.aborted) {
-        // 用户打断：已收到的句子照常收尾，情绪标记不能丢。
-        break;
-      }
+    for await (const part of parts) {
       if (part.kind === "usage") {
-        onUsage?.(part.usage);
+        options.onUsage?.(part.usage);
+        continue;
+      }
+      if (part.kind === "toolCalls") {
+        options.onToolCalls?.(part.calls);
         continue;
       }
       for (const sentence of splitter.push(part.text)) {
@@ -277,9 +297,7 @@ export async function* streamSentences(
       }
     }
   } catch (error) {
-    if (signal?.aborted) {
-      // 打断导致的流错误不是失败，走下面的收尾。
-    } else if (isAbortTimeout(error) || (error instanceof Error && /超时/.test(error.message))) {
+    if (isAbortTimeout(error) || (error instanceof Error && /超时/.test(error.message))) {
       /* 口播超时交给外层用摘录补答 */
     } else {
       throw error;
@@ -297,7 +315,7 @@ export async function* streamSentences(
     pending.push(tail.speech.trim());
   }
   yield* take(pending, true);
-  onEmotionState?.(tail.assessment);
+  options.onEmotionState?.(tail.assessment);
 }
 
 export async function* emitText(

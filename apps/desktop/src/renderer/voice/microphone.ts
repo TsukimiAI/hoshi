@@ -304,10 +304,13 @@ function createMicContext(): AudioContext {
 
 /** 回调带上采样率，调用方不会在第一帧还不知道真实采样率时按 48k 处理。 */
 async function openMicCapture(
-  onFrame: (input: Float32Array, sampleRate: number) => void
+  onFrame: (input: Float32Array, sampleRate: number) => void,
+  options?: { raw?: boolean }
 ): Promise<MicCapture> {
   const stream = await navigator.mediaDevices.getUserMedia({
-    audio: { echoCancellation: true, noiseSuppression: true, channelCount: 1 }
+    audio: options?.raw
+      ? { echoCancellation: false, noiseSuppression: false, autoGainControl: false, channelCount: 1 }
+      : { echoCancellation: true, noiseSuppression: true, channelCount: 1 }
   });
   const context = createMicContext();
   if (context.state === "suspended") {

@@ -1,12 +1,13 @@
 import "./registerMediaScheme";
 import { registerMainIpc } from "./ipcHandlers";
 import { app, BrowserWindow, dialog, ipcMain, nativeImage, session, shell, type WebContents } from "electron";
+import { randomUUID } from "node:crypto";
 import { mkdirSync, readFileSync, writeFileSync, existsSync, readdirSync, statSync, renameSync, copyFileSync } from "node:fs";
 import { release } from "node:os";
 import { extname, join, resolve } from "node:path";
 import {
-  createAgentServer,
   parseMcpServer,
+  type PersonaConfig,
   probeMcpServer,
   removeMcpServer,
   setMcpServerEnabled,
@@ -53,6 +54,10 @@ import {
 } from "./pluginCaps";
 import { configureIsolatedExecute, isolatedPluginRun } from "./pluginExecuteHost";
 import { augmentedPath } from "./envPath";
+import { createForkedAgentHost } from "./agentFork";
+import { allowRendererReload } from "./rendererCrash";
+import { reapMcpPids } from "./mcpReap";
+import { startCrashSupervisor, stopCrashSupervisor } from "./crashSupervisor";
 import { configureRemindToast, relayoutRemindToast, setRemindToastContentProtection, showNoticeToast } from "./remindToast";
 import { capturePetScreen, isPetScreenExcluded, reviveTransparentPetWindow, setPetScreenExcluded } from "./screenCapture";
 import { onScheduleEventsChanged, startScheduleReminders, stopScheduleReminders } from "./scheduleRemind";
@@ -118,6 +123,16 @@ async function bootstrap() {
 
   const userDataDir = app.getPath("userData");
   const databasePath = join(userDataDir, "hoshi.db");
+  if (app.isPackaged && supervisorPid === 0) {
+    supervisorUserData = userDataDir;
+    supervisorPid =
+      startCrashSupervisor({
+        execPath: process.execPath,
+        resourcesPath: process.resourcesPath,
+        userDataDir,
+        pid: process.pid
+      }) ?? 0;
+  }
   let settings = loadHoshiSettings(userDataDir);
   telemetry = createTelemetry({
     dir: userDataDir,
@@ -218,52 +233,70 @@ async function bootstrap() {
     }
     notifyAppsChanged();
   };
-  const {
-    server,
-    persona,
-    applySettings: applyAgentSettings,
-    setPersona,
-    setVoice,
-    setActiveCharacter,
-    getPersona,
-    characterDataStats,
-    deleteCharacterData,
-    authToken,
-    mcpReady,
-    close,
-    executeByPluginId,
-    listMcpServers,
-    reloadMcp
-  } = createAgentServer({
-    personaPath,
-    apiKey: settings.model.apiKey,
-    baseUrl: settings.model.baseUrl,
-    model: settings.model.model,
-    databasePath,
-    pluginsDir,
-    mcpPath,
-    pathEnv: augmentedPath(),
-    storageDir: pluginStorageDir,
-    onPluginKvSet: (pluginId, key, value) => {
-      notifyPluginKv(pluginId, key, value);
-      onScheduleEventsChanged(pluginId, key);
+  let agentBaseUrl = "";
+  let authToken = "";
+  const mcpPidFile = join(userDataDir, "mcp.pids");
+  await reapMcpPids(mcpPidFile);
+  const host = createForkedAgentHost({
+    beforeOpen: () => reapMcpPids(mcpPidFile),
+    config: {
+      personaPath,
+      apiKey: settings.model.apiKey,
+      baseUrl: settings.model.baseUrl,
+      model: settings.model.model,
+      databasePath,
+      pluginsDir,
+      mcpPath,
+      pathEnv: augmentedPath(),
+      storageDir: pluginStorageDir,
+      mcpOwner: randomUUID()
     },
-    openExternal: openHostAppName,
-    listApps: listHostApps,
-    pickFiles: (opts) => pickHostFiles(opts, mainWindow),
-    pluginCaps: {
-      notify: capNotify
+    hostCall: async (method, args) => {
+      if (method === "openExternal") return openHostAppName(args);
+      if (method === "listApps") return listHostApps();
+      if (method === "pickFiles") return pickHostFiles(args as Parameters<typeof pickHostFiles>[0], mainWindow);
+      if (method === "isolatedRun") {
+        const body = (args ?? {}) as {
+          pluginId?: string;
+          mainPath?: string;
+          args?: Record<string, unknown>;
+          config?: Record<string, string>;
+        };
+        return isolatedPluginRun(String(body.pluginId ?? ""), String(body.mainPath ?? ""), body.args ?? {}, body.config ?? {});
+      }
+      if (method === "kv") {
+        const body = (args ?? {}) as { pluginId?: string; key?: string; value?: string };
+        const pluginId = String(body.pluginId ?? "");
+        const key = String(body.key ?? "");
+        notifyPluginKv(pluginId, key, String(body.value ?? ""));
+        onScheduleEventsChanged(pluginId, key);
+        return null;
+      }
+      if (method === "notify") {
+        const body = (args ?? {}) as { title?: unknown; body?: unknown };
+        capNotify(body.title, body.body);
+        return null;
+      }
+      throw new Error(`未知宿主调用 ${method}`);
     },
-    isolatedRun: isolatedPluginRun
+    onPublished: (url, token) => {
+      agentBaseUrl = url;
+      authToken = token;
+      for (const win of [mainWindow, settingsWindow, workbenchWindow]) {
+        if (win && !win.isDestroyed()) {
+          win.webContents.send("hoshi:agent-ready");
+        }
+      }
+    }
   });
-  await mcpReady;
+  host.start();
   const applySettings = (next: HoshiSettings): void => {
-    applyAgentSettings(next);
+    void host.applySettings(next);
     restartWechatTodoSync();
   };
-  setPluginRun((pluginId, args) => executeByPluginId(pluginId, args));
+  setPluginRun((pluginId, args) => host.executeByPluginId(pluginId, args) as Promise<string>);
   setCapShortcutFire((pluginId, args) => {
-    void executeByPluginId(pluginId, args);
+    void host.executeByPluginId(pluginId, args);
   });
   applySettings({ ...settings, voice: resolveWhisperVoice(settings.voice) });
 
@@ -271,11 +304,12 @@ async function bootstrap() {
     userDataDir,
     builtinPersonaPath: personaPath,
     dataOps: {
-      stats: (id) => characterDataStats(id),
-      remove: (id) => deleteCharacterData(id)
+      stats: async (id) => (await host.characterDataStats(id)) as { sessions: number; memories: number },
+      remove: async (id) => (await host.deleteCharacterData(id)) as { sessions: number; memories: number }
     }
   });
   characterStore.ensureInitial(settings.appearance, settings.voice);
+  let persona: PersonaConfig = characterStore.toPersona(characterStore.active());
 
   const applyCharacter = (profile: CharacterProfile): void => {
     const synced = characterStore.syncAppearance(profile);
@@ -299,10 +333,11 @@ async function bootstrap() {
       }
     };
     saveHoshiSettings(userDataDir, settings);
-    setPersona(characterStore.toPersona(profile));
-    setActiveCharacter(characterStore.toActive(profile));
+    persona = characterStore.toPersona(profile);
+    void host.setPersona(persona);
+    void host.setActiveCharacter(characterStore.toActive(profile));
     // 这里必须再走一次 resolveWhisperVoice：未解析的 voice 会把内置 whisper 路径清空。
-    setVoice(resolveWhisperVoice(mergeVoice(settings.voice, profile.voice)));
+    void host.setVoice(resolveWhisperVoice(mergeVoice(settings.voice, profile.voice)));
     if (mainWindow && !mainWindow.isDestroyed()) {
       mainWindow.setTitle(profile.name);
     }
@@ -324,6 +359,7 @@ async function bootstrap() {
   };
 
   applyCharacter(characterStore.active());
+  host.release();
 
   const publishWatch = watchPublishQueue(sandboxDir, async (dirName) => {
     const result = await publishSandboxPlugin({
@@ -359,15 +395,6 @@ async function bootstrap() {
     callback(!types.includes("video"));
   });
 
-  await new Promise<void>((resolveListen) => {
-    server.listen(0, "127.0.0.1", () => resolveListen());
-  });
-  const address = server.address();
-  if (!address || typeof address === "string") {
-    throw new Error("failed to bind agent server");
-  }
-  const agentBaseUrl = `http://127.0.0.1:${address.port}`;
-
   configureWechatTodoSync({
     storageDir: pluginStorageDir,
     getSettings: () => settings,
@@ -376,8 +403,8 @@ async function bootstrap() {
     notifyNotice: (item) => showNoticeToast(item)
   });
   configureWechatAppApi({
-    baseUrl: agentBaseUrl,
-    token: authToken,
+    getBaseUrl: () => agentBaseUrl,
+    getToken: () => authToken,
     sync: (force) => syncWechatTodosNow(force)
   });
 
@@ -505,10 +532,9 @@ async function bootstrap() {
     pluginStorageDir,
     mcpPath,
     databasePath,
-    agentBaseUrl,
-    authToken,
-    persona,
-    getPersona,
+    getAgentBaseUrl: () => agentBaseUrl,
+    getAuthToken: () => authToken,
+    getPersona: () => persona,
     characters: characterStore,
     getActiveCharacter: () => characterStore.active(),
     applyCharacter,
@@ -522,8 +548,8 @@ async function bootstrap() {
       themePreview = next;
     },
     pushThemePreview,
-    listMcpServers,
-    reloadMcp,
+    listMcpServers: () => host.listMcpServers() as Promise<Array<{ name: string; enabled?: boolean; connected?: boolean }>>,
+    reloadMcp: () => host.reloadMcp(),
     wake,
     vad
   });
@@ -586,7 +612,7 @@ async function bootstrap() {
       workbenchWindow.close();
     }
     closePluginWindows();
-    close();
+    void host.close();
     publishWatch.close();
     app.quit();
   });
@@ -598,23 +624,62 @@ function applyAppIcon(): void {
   if (process.platform === "darwin") app.dock?.setIcon(icon);
 }
 
-app.whenReady().then(() => {
-  applyAppIcon();
-  void bootstrap();
-});
+let supervisorPid = 0;
+let supervisorUserData = "";
+
+if (app.isPackaged && !app.requestSingleInstanceLock()) {
+  app.quit();
+} else {
+  if (app.isPackaged) {
+    app.on("second-instance", () => {
+      if (mainWindow && !mainWindow.isDestroyed()) {
+        if (mainWindow.isMinimized()) {
+          mainWindow.restore();
+        }
+        mainWindow.show();
+      }
+    });
+  }
+  app.whenReady().then(() => {
+    applyAppIcon();
+    void bootstrap();
+  });
+}
+
+let appQuitting = false;
+const rendererCrashTimes: number[] = [];
 
 app.on("before-quit", () => {
+  appQuitting = true;
+  if (supervisorUserData) {
+    stopCrashSupervisor(supervisorUserData, supervisorPid);
+    supervisorPid = 0;
+  }
   telemetry?.recordExit(Date.now() - bootAt);
   void telemetry?.flush();
 });
 
-app.on("render-process-gone", (_event, _contents, details) => {
+app.on("render-process-gone", (_event, contents, details) => {
   const reason = details.reason === "oom" ? "oom" : details.reason === "killed" ? "killed" : "crashed";
   telemetry?.recordCrash({
     process: "renderer",
     reason,
     stack: scrubStack(`${details.reason}\n${details.exitCode}`)
   });
+  const win =
+    [mainWindow, settingsWindow, workbenchWindow].find(
+      (item) => item && !item.isDestroyed() && item.webContents.id === contents.id
+    ) ?? null;
+  if (!allowRendererReload(rendererCrashTimes, Date.now(), details.reason, appQuitting, Boolean(win))) {
+    return;
+  }
+  if (!win || win.isDestroyed()) return;
+  if (win === mainWindow) {
+    win.webContents.once("did-finish-load", () => {
+      if (!win.isDestroyed()) reviveTransparentPetWindow(win);
+    });
+  }
+  win.webContents.reload();
 });
 
 process.on("uncaughtException", (error) => {

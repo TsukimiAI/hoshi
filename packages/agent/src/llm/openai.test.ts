@@ -172,4 +172,52 @@ describe("OpenAiCompatClient 独立 provider", () => {
     await client.completeChat([{ role: "user", content: "hi" }], [], { enableSearch: false });
     expect(seen).toBe("https://chat.example/v1/chat/completions");
   });
+
+  it("流式工具调用按 index 累积，与正文分开交出", async () => {
+    const blocks = [
+      { choices: [{ delta: { content: "先查一下。" } }] },
+      {
+        choices: [
+          {
+            delta: {
+              tool_calls: [{ index: 0, id: "call_1", function: { name: "web_search", arguments: "{\"queries\":" } }]
+            }
+          }
+        ]
+      },
+      { choices: [{ delta: { tool_calls: [{ index: 0, function: { arguments: "[\"上海天气\"]}" } }] } }] },
+      { choices: [{ finish_reason: "tool_calls", delta: {} }] }
+    ];
+    const sse = `${blocks.map((item) => `data: ${JSON.stringify(item)}\n\n`).join("")}data: [DONE]\n\n`;
+    vi.stubGlobal("fetch", async () => {
+      return new Response(sse, { status: 200, headers: { "Content-Type": "text/event-stream" } });
+    });
+    const client = new OpenAiCompatClient({
+      apiKey: "key",
+      baseUrl: "https://chat.example/v1",
+      model: "chat-model"
+    });
+    const deltas: string[] = [];
+    let toolCalls: Array<{ id: string; name: string; argumentsJson: string }> = [];
+    for await (const part of client.streamChat([{ role: "user", content: "hi" }], undefined, {
+      enableSearch: false,
+      tools: [
+        {
+          type: "function",
+          function: { name: "web_search", description: "search", parameters: { type: "object", properties: {} } }
+        }
+      ]
+    })) {
+      if (part.kind === "delta") {
+        deltas.push(part.text);
+      }
+      if (part.kind === "toolCalls") {
+        toolCalls = part.calls;
+      }
+    }
+    expect(deltas.join("")).toBe("先查一下。");
+    expect(toolCalls).toEqual([
+      { id: "call_1", name: "web_search", argumentsJson: "{\"queries\":[\"上海天气\"]}" }
+    ]);
+  });
 });
