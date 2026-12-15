@@ -32,6 +32,7 @@ jobs:
           HOSHI_MODEL: ${{ secrets.HOSHI_MODEL }}
           HOSHI_EVAL_INGEST_URL: ${{ secrets.HOSHI_EVAL_INGEST_URL }}
           HOSHI_EVAL_INGEST_TOKEN: ${{ secrets.HOSHI_EVAL_INGEST_TOKEN }}
+          HOSHI_EVAL_LABELS_URL: ${{ secrets.HOSHI_EVAL_LABELS_URL }}
       - id: turns
         if: steps.key.outcome == 'success'
         continue-on-error: true
@@ -42,6 +43,7 @@ jobs:
           HOSHI_MODEL: ${{ secrets.HOSHI_MODEL }}
           HOSHI_EVAL_INGEST_URL: ${{ secrets.HOSHI_EVAL_INGEST_URL }}
           HOSHI_EVAL_INGEST_TOKEN: ${{ secrets.HOSHI_EVAL_INGEST_TOKEN }}
+          HOSHI_EVAL_LABELS_URL: ${{ secrets.HOSHI_EVAL_LABELS_URL }}
       - if: steps.key.outcome == 'failure' || steps.live.outcome == 'failure' || steps.turns.outcome == 'failure'
         env:
           WEBHOOK: ${{ secrets.HOSHIMI_WEBHOOK }}
