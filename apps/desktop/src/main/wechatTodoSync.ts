@@ -8,7 +8,8 @@ import type {
 import { WECHAT_NOTICE_LLM_GAP_MS, WECHAT_WATCH_TICK_MS } from "@hoshi/shared";
 import { pluginKvGet, pluginKvSet } from "@hoshi/agent";
 import { recordFeature } from "@hoshi/telemetry";
-import { HOST_TODO_ID, notifyPluginKv } from "./pluginContrib";
+import { HOST_TODO_ID } from "./hostUtils";
+import { notifyPluginKv } from "./pluginApps";
 
 const KV_TODOS = "todos";
 const KV_META = "meta";

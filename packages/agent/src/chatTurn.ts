@@ -57,6 +57,7 @@ export async function* runSessionChat(input: {
   intervalId?: string | null;
   lookback?: { historyIndex: number; images: ChatImagePayload[] };
   workspace?: ChatRequestBody["workspace"];
+  emitEvent?: (event: import("@hoshi/shared").PluginEventName, payload: unknown) => void;
   /** 当前角色称呼与名字；只用于注入渲染，不改变落库文本。 */
   userTitle?: string;
   charName?: string;
@@ -106,6 +107,11 @@ export async function* runSessionChat(input: {
   await repo.titleFromFirstUserMessage(sessionId, message);
   if (userMessageId) {
     yield { event: "turn", data: { turnId, sessionId, userMessageId } };
+    input.emitEvent?.("chat.user_message", {
+      sessionId,
+      kind: input.workspace === "desk" ? "desk" : "chat",
+      text: message
+    });
   }
 
   const activitySteps: CanvasTurnActivityStep[] = [];
@@ -198,6 +204,17 @@ export async function* runSessionChat(input: {
           } else {
             await memoryRepo.supersede(write.id);
           }
+        }
+        const writtenItems = writes.flatMap((write) => {
+          if (write.type === "supersede") return [];
+          const kind =
+            write.type === "insert"
+              ? write.kind
+              : latest.find((item) => item.id === write.id)?.kind ?? "fact";
+          return [{ text: write.text, kind }];
+        });
+        if (writtenItems.length > 0) {
+          input.emitEvent?.("memory.written", { sessionId, items: writtenItems });
         }
         logMemoryTurn({
           phase: "extract",
@@ -385,5 +402,10 @@ export async function* runSessionChat(input: {
     content: assistantFull,
     emotion: lastEmotion,
     ...(intervalId ? { intervalId } : {})
+  });
+  input.emitEvent?.("chat.assistant_reply", {
+    sessionId,
+    kind: input.workspace === "desk" ? "desk" : "chat",
+    text: assistantFull
   });
 }

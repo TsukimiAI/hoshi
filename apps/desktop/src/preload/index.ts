@@ -103,32 +103,6 @@ const hoshiApi = {
   async getSpriteData(emotion: Emotion) {
     return (await ipcRenderer.invoke("hoshi:get-sprite-data", emotion)) as string;
   },
-  async getThemeSound() {
-    return (await ipcRenderer.invoke("hoshi:get-theme-sound")) as string;
-  },
-  async listPluginActions() {
-    return (await ipcRenderer.invoke("hoshi:list-plugin-actions")) as {
-      pluginId: string;
-      id: string;
-      label: string;
-      window: string;
-      kind?: "panel";
-    }[];
-  },
-  async openPluginWindow(pluginId: string, windowId: string) {
-    await ipcRenderer.invoke("hoshi:open-plugin-window", { pluginId, window: windowId });
-  },
-  async openPluginPanel(pluginId: string) {
-    await ipcRenderer.invoke("hoshi:open-plugin-panel", pluginId);
-  },
-  async openAppBox() {
-    await ipcRenderer.invoke("hoshi:open-app-box");
-  },
-  onPluginPanel(handler: (open: boolean, width: number) => void) {
-    ipcRenderer.on("hoshi:plugin-panel", (_event, payload: { open?: unknown; width?: unknown }) => {
-      handler(Boolean(payload?.open), Number(payload?.width ?? 0));
-    });
-  },
   async setIgnoreMouseEvents(ignore: boolean) {
     await ipcRenderer.invoke("hoshi:set-ignore-mouse-events", ignore);
   },
@@ -315,10 +289,147 @@ const hoshiApi = {
     if (!response.ok) {
       throw new Error(`list plugins failed: ${response.status}`);
     }
-    return (await response.json()) as PluginListResponse;
+    const data = (await response.json()) as PluginListResponse;
+    try {
+      const installed = (await ipcRenderer.invoke("hoshi:plugin-workshop-installed")) as Record<
+        string,
+        { sourceRef: string; commit: string; preview: boolean; rollback: Array<unknown> }
+      >;
+      return {
+        plugins: data.plugins.map((plugin) => {
+          const record = installed[plugin.id];
+          if (!record) return plugin;
+          return {
+            ...plugin,
+            source: "workshop" as const,
+            preview: record.preview,
+            installRef: record.sourceRef,
+            installedCommit: record.commit,
+            canRollback: record.rollback.length > 0
+          };
+        })
+      };
+    } catch {
+      return data;
+    }
   },
   async openPluginsDir() {
     await ipcRenderer.invoke("hoshi:open-plugins-dir");
+  },
+  async listWorkshopCatalog() {
+    return (await ipcRenderer.invoke("hoshi:plugin-workshop-catalog")) as {
+      plugins: Array<{
+        id: string;
+        name?: string;
+        description?: string;
+        author?: string;
+        version: string;
+        hoshi?: string;
+        permissions?: string[];
+        contributes?: Record<string, unknown>;
+      }>;
+      fetchedAt: number;
+      fromCache: boolean;
+    };
+  },
+  async listWorkshopInstalled() {
+    return (await ipcRenderer.invoke("hoshi:plugin-workshop-installed")) as Record<
+      string,
+      {
+        id: string;
+        name: string;
+        version: string;
+        sourceUrl: string;
+        sourceRef: string;
+        commit: string;
+        preview: boolean;
+        installedAt: number;
+        permissions: string[];
+        rollback: Array<{ version: string; installedAt: number; commit: string }>;
+      }
+    >;
+  },
+  async previewWorkshopUrl(url: string) {
+    return (await ipcRenderer.invoke("hoshi:plugin-workshop-preview", url)) as
+      | {
+          ok: true;
+          preview: {
+            url: string;
+            commit: string;
+            sourceRef: string;
+            preview: boolean;
+            candidates: Array<{
+              id: string;
+              manifest: {
+                id: string;
+                name: string;
+                description: string;
+                version: string;
+                author?: string;
+                permissions: string[];
+                contributes: { tools: unknown[]; ui: unknown[]; events: string[] };
+                settings: Array<{ key: string; label: string; type: string; required?: boolean; secret?: boolean; default?: string }>;
+              };
+              commit: string;
+              sourceRef: string;
+              preview: boolean;
+            }>;
+          };
+        }
+      | { ok: false; error: string; candidates?: unknown[] };
+  },
+  async installWorkshopPlugin(url: string) {
+    return (await ipcRenderer.invoke("hoshi:plugin-workshop-install", url)) as {
+      ok: boolean;
+      error?: string;
+      autoEnabled?: boolean;
+      record?: { id: string; version: string; preview: boolean };
+    };
+  },
+  async updateWorkshopPlugin(pluginId: string) {
+    return (await ipcRenderer.invoke("hoshi:plugin-workshop-update", pluginId)) as {
+      ok: boolean;
+      error?: string;
+      autoEnabled?: boolean;
+      record?: { id: string; version: string; preview: boolean };
+    };
+  },
+  async rollbackWorkshopPlugin(pluginId: string) {
+    return (await ipcRenderer.invoke("hoshi:plugin-workshop-rollback", pluginId)) as {
+      ok: boolean;
+      error?: string;
+      autoEnabled?: boolean;
+      record?: { id: string; version: string; preview: boolean };
+    };
+  },
+  async uninstallWorkshopPlugin(pluginId: string) {
+    return (await ipcRenderer.invoke("hoshi:plugin-workshop-uninstall", pluginId)) as {
+      ok: boolean;
+      error?: string;
+    };
+  },
+  async listUiPlugins(slot: "workbench.rail" | "pet.dock") {
+    return (await ipcRenderer.invoke("hoshi:plugin-ui-list", slot)) as Array<{
+      pluginId: string;
+      id: string;
+      title: string;
+      name: string;
+      entry: string;
+      icon?: string;
+      width?: number;
+      height?: number;
+      src: string;
+    }>;
+  },
+  async pluginUiRequest(pluginId: string, method: string, params?: Record<string, unknown>) {
+    return ipcRenderer.invoke("hoshi:plugin-ui-request", { pluginId, method, params: params ?? {} });
+  },
+  onPluginEvent(handler: (event: { pluginId: string; event: string; payload: unknown }) => void) {
+    const listener = (_event: unknown, data: { pluginId: string; event: string; payload: unknown }) => handler(data);
+    ipcRenderer.on("hoshi:plugin-event", listener);
+    return () => {
+      ipcRenderer.removeListener("hoshi:plugin-event", listener);
+    };
   },
   async openSettings() {
     await ipcRenderer.invoke("hoshi:open-settings");
@@ -326,21 +437,11 @@ const hoshiApi = {
   async openWorkbench() {
     await ipcRenderer.invoke("hoshi:open-workbench");
   },
-  async listSandboxPlugins() {
-    return (await ipcRenderer.invoke("hoshi:list-sandbox-plugins")) as {
-      id: string;
-      template: "panel" | "launcher" | "mcp" | "theme";
-    }[];
+  async openAppBox() {
+    await ipcRenderer.invoke("hoshi:open-app-box");
   },
-  async listLivePlugins() {
-    return (await ipcRenderer.invoke("hoshi:list-live-plugins")) as {
-      id: string;
-      name: string;
-      description: string;
-      cover: string;
-      template: "panel" | "launcher" | "mcp" | "theme";
-      enabled: boolean;
-    }[];
+  async openPluginPanel() {
+    await ipcRenderer.invoke("hoshi:open-plugin-panel");
   },
   async listMcpServers() {
     return (await ipcRenderer.invoke("hoshi:list-mcp-servers")) as {
@@ -401,12 +502,6 @@ const hoshiApi = {
   },
   async revealMcpConfig() {
     return (await ipcRenderer.invoke("hoshi:reveal-mcp-config")) as { ok: true };
-  },
-  async getTheme() {
-    return (await ipcRenderer.invoke("hoshi:get-theme")) as {
-      id: string;
-      tokens: { bg: string; font: string; dialog: string; menu: string; sound: string };
-    } | null;
   },
   async getWallpaper() {
     return (await ipcRenderer.invoke("hoshi:get-wallpaper")) as string;
@@ -476,116 +571,8 @@ const hoshiApi = {
       appearance?: HoshiSettings["appearance"];
     };
   },
-  async previewTheme(tokens: { bg?: string; font?: string; dialog?: string; menu?: string } | null) {
-    return (await ipcRenderer.invoke("hoshi:preview-theme", tokens)) as { ok: true };
-  },
-  onThemePreview(handler: (tokens: { bg: string; font: string; dialog: string; menu: string } | null) => void) {
-    ipcRenderer.on("hoshi:theme-preview", (_event, tokens: { bg: string; font: string; dialog: string; menu: string } | null) => {
-      handler(tokens ?? null);
-    });
-  },
-  async readThemePack(id: string) {
-    return (await ipcRenderer.invoke("hoshi:read-theme-pack", id)) as {
-      name: string;
-      description: string;
-      tokens: { bg: string; font: string; dialog: string; menu: string; sound: string };
-      sprites: Record<string, string>;
-    };
-  },
-  async readLiveThemePack(id: string) {
-    return (await ipcRenderer.invoke("hoshi:read-live-theme-pack", id)) as {
-      name: string;
-      description: string;
-      tokens: { bg: string; font: string; dialog: string; menu: string; sound: string };
-      sprites: Record<string, string>;
-    };
-  },
-  async writeThemePack(
-    id: string,
-    pack: {
-      name: string;
-      description: string;
-      tokens: { bg: string; font: string; dialog: string; menu: string; sound: string };
-      sprites: Record<string, string>;
-    }
-  ) {
-    return (await ipcRenderer.invoke("hoshi:write-theme-pack", { id, pack })) as {
-      name: string;
-      description: string;
-      tokens: { bg: string; font: string; dialog: string; menu: string; sound: string };
-      sprites: Record<string, string>;
-    };
-  },
-  async readLayout(id: string) {
-    return (await ipcRenderer.invoke("hoshi:read-layout", id)) as {
-      nodes: { id: string; type: string; x: number; y: number; w: number; h: number; src?: string; text?: string }[];
-    };
-  },
-  async writeLayout(
-    id: string,
-    nodes: { id: string; type: string; x: number; y: number; w: number; h: number; src?: string; text?: string }[]
-  ) {
-    return (await ipcRenderer.invoke("hoshi:write-layout", { id, nodes })) as { nodes: unknown[] };
-  },
-  async uploadSandboxAsset(id: string, rel: string, b64: string) {
-    return (await ipcRenderer.invoke("hoshi:upload-sandbox-asset", { id, rel, b64 })) as { rel: string };
-  },
-  async sandboxAssetUrl(id: string, rel: string, live?: boolean) {
-    return (await ipcRenderer.invoke("hoshi:sandbox-asset-url", { id, rel, live: live === true })) as { url: string };
-  },
-  async readSandboxPluginForm(id: string) {
-    return (await ipcRenderer.invoke("hoshi:read-sandbox-plugin-form", id)) as {
-      id: string;
-      template: "panel" | "launcher" | "mcp" | "theme";
-      name: string;
-      description: string;
-      label: string;
-      title: string;
-      multiple: boolean;
-      filters: { name: string; extensions: string[] }[];
-    };
-  },
-  async patchSandboxPluginForm(
-    id: string,
-    patch: {
-      name: string;
-      description: string;
-      label: string;
-      title: string;
-      multiple: boolean;
-      filters: { name: string; extensions: string[] }[];
-    }
-  ) {
-    return (await ipcRenderer.invoke("hoshi:patch-sandbox-plugin-form", { id, ...patch })) as {
-      id: string;
-      template: "panel" | "launcher" | "mcp" | "theme";
-      name: string;
-      description: string;
-      label: string;
-      title: string;
-      multiple: boolean;
-      filters: { name: string; extensions: string[] }[];
-    };
-  },
-  async createSandboxPlugin(
-    dirName: string,
-    kind?: "mcp" | "panel" | "launcher" | "theme"
-  ) {
-    return (await ipcRenderer.invoke("hoshi:create-sandbox-plugin", {
-      id: dirName,
-      kind: kind ?? "theme"
-    })) as { id: string };
-  },
-  async deleteSandboxPlugin(dirName: string) {
-    return (await ipcRenderer.invoke("hoshi:delete-sandbox-plugin", dirName)) as { id: string };
-  },
   async workbenchIme(focused: boolean) {
     await ipcRenderer.invoke("hoshi:workbench-ime", focused);
-  },
-  async publishSandboxPlugin(dirName: string) {
-    return (await ipcRenderer.invoke("hoshi:publish-sandbox-plugin", dirName)) as
-      | { ok: true; id: string; howToUse?: string }
-      | { ok: false; error: string };
   },
   onSettingsUpdated(handler: (settings: HoshiSettings) => void) {
     ipcRenderer.on("hoshi:settings-updated", (_event, settings: HoshiSettings) => {

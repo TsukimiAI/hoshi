@@ -24,7 +24,7 @@ pnpm monorepo：Electron 桌宠 + 工作台，本机 `@hoshi/agent` HTTP，状�
 - HTTP：新路由写在对应的 `packages/agent/src/server*.ts`，仍由 `createAgentServer` 分发。预加载同步暴露。禁止发明桌面没用到的 API。
 - 库表：`storage/db.ts` 与 `storage/migrations/`。升 `DB_SCHEMA_VERSION`。
 - 工作台 UI 在 `workbench.html` 与 `src/renderer/workbench/`（ESM，import 带 `.js`）。能抽纯函数就抽，避免再摊开无关逻辑。
-- 工作台沙箱插件：遵守 `apps/desktop/resources/workbench/AGENTS.md`。禁止改拾星仓库本身来「实现」插件；用户说上线只提示点工作台「上线」。
+- 插件工坊：插件源为 `TsukimiAI/hoshi-plugins`，协议与作者规范在该仓库维护，不在本仓库保留模板。安装/更新/回滚在 `apps/desktop/src/main/pluginWorkshop.ts`，运行在 `packages/agent/src/plugins/` 与 `pluginExecuteHost.ts`。不要改拾星仓库本身来「实现」插件。
 
 ## 编码
 

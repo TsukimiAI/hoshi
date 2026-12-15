@@ -22,11 +22,14 @@
           <button id="fan-workbench-btn" class="fan-btn" type="button">工作台</button>
           <button id="fan-settings-btn" class="fan-btn" type="button">设置</button>
         </nav>
-        <div id="sound-bar" class="sound-bar" hidden>
-          <button id="sound-play" type="button" title="播放主题音效">▶</button>
-          <input id="sound-vol" type="range" min="0" max="100" value="80" title="音量" />
-        </div>
         <aside id="dock" class="dock-hidden" aria-hidden="true">
+          <section id="plugin-panel" class="dock-panel plugin-dock-panel hidden">
+            <div class="plugin-panel-head">
+              <span id="plugin-panel-title"></span>
+              <button id="plugin-panel-close" type="button">关闭</button>
+            </div>
+            <div id="plugin-panel-body"></div>
+          </section>
           <section id="session-panel" class="dock-panel hidden">
             <div id="session-header">
               <span>会话</span>

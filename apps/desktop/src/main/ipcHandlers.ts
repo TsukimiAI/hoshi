@@ -49,6 +49,8 @@ import {
 import type { WakeService } from "./wake/service";
 import type { VadService } from "./vad/vad";
 import { readWechatTodoMeta } from "./wechatTodoSync";
+import type { PluginWorkshop } from "./pluginWorkshop";
+import { openAppBox } from "./pluginApps";
 import { saveHoshiSettings } from "./settingsStore";
 import {
   clampPetFrame,
@@ -65,45 +67,12 @@ import {
   writeWallpaper
 } from "./wallpaper";
 import { parseDocx } from "./docxParser";
-import {
-  closePluginRuntime,
-  listPluginFanActions,
-  openAppBox,
-  openPluginWindow,
-  pluginSpriteFile
-} from "./pluginContrib";
 import { augmentedPath } from "./envPath";
 import { setRemindToastContentProtection } from "./remindToast";
 import { capturePetScreen, reviveTransparentPetWindow, setPetScreenExcluded } from "./screenCapture";
 import { notePetDrag, petDragBlocksCapture } from "./petDrag";
-import {
-  createSandboxPlugin,
-  uninstallPlugin,
-  listSandboxPluginEntries,
-  listLivePlugins,
-  readSandboxPluginForm,
-  patchSandboxPluginForm,
-  publishSandboxPlugin,
-  writeSandboxAsset,
-  writeThemePack,
-  readThemePack,
-  readLiveThemePack,
-  themeSoundDataUrl,
-  writeLayout,
-  readLayout,
-  sandboxAssetDataUrl,
-  liveAssetDataUrl,
-  exclusiveThemeEnabled,
-  resolveActiveTheme,
-  type SandboxPluginKind
-} from "./workbenchSandbox";
-
 const NOTICE_NOISE_USERNAMES = new Set(["brandsessionholder", "brandservicesessionholder", "newsapp", "filehelper"]);
 const NOTICE_NOISE_CHATS = new Set(["公众号", "订阅号", "服务通知", "微信团队", "文件传输助手"]);
-
-function parseSandboxKind(value: unknown): SandboxPluginKind {
-  return value === "mcp" || value === "panel" || value === "launcher" || value === "theme" ? value : "theme";
-}
 
 /** GPT-SoVITS 的 api_v2 没有根路由，探测 /docs 与 /tts 才知道服务是否真的在。 */
 async function probeGsv(baseUrl: unknown): Promise<{ ok: true } | { ok: false; error: string }> {
@@ -145,7 +114,6 @@ export interface IpcDeps {
   getWorkbenchWindow: () => BrowserWindow | null;
   userDataDir: string;
   pluginsDir: string;
-  sandboxDir: string;
   pluginStorageDir: string;
   mcpPath: string;
   databasePath: string;
@@ -161,31 +129,14 @@ export interface IpcDeps {
   applySettings: (settings: HoshiSettings) => void;
   openSettingsWindow: () => Promise<void>;
   openWorkbenchWindow: () => Promise<void>;
-  getThemePreview: () => { bg: string; font: string; dialog: string; menu: string } | null;
-  setThemePreview: (next: { bg: string; font: string; dialog: string; menu: string } | null) => void;
-  pushThemePreview: () => void;
   listMcpServers: () => Promise<Array<{ name: string; enabled?: boolean; connected?: boolean }>>;
   reloadMcp: () => Promise<unknown>;
+  workshop: PluginWorkshop;
   wake: WakeService;
   vad: VadService;
 }
 
 export function registerMainIpc(deps: IpcDeps): void {
-  ipcMain.handle("hoshi:preview-theme", (_event, tokens: unknown) => {
-    const rec = tokens && typeof tokens === "object" ? (tokens as Record<string, unknown>) : null;
-    deps.setThemePreview(
-      rec
-        ? {
-            bg: typeof rec.bg === "string" ? rec.bg : "",
-            font: typeof rec.font === "string" ? rec.font : "",
-            dialog: typeof rec.dialog === "string" ? rec.dialog : "",
-            menu: typeof rec.menu === "string" ? rec.menu : ""
-          }
-        : null
-    );
-    deps.pushThemePreview();
-    return { ok: true as const };
-  });
   ipcMain.handle("hoshi:pet-screen-limits", () => ({
     intervalMs: petScreenIntervalMs(),
     cooldownMs: PET_SCREEN.cooldownMs
@@ -575,18 +526,11 @@ export function registerMainIpc(deps: IpcDeps): void {
   ipcMain.handle("hoshi:save-settings", (_event, next: unknown) => {
     const appearance = deps.getSettings().appearance;
     const screenEnabled = deps.getSettings().screen.enabled;
-    const wasEnabled = new Set(deps.getSettings().plugins.enabled);
     // 旧版设置页可能不带新加的分段；缺的段沿用当前值，别把开关悄悄重置回默认。
     const base = deps.getSettings() as unknown as Record<string, unknown>;
     const patch = next && typeof next === "object" ? (next as Record<string, unknown>) : {};
     deps.setSettings(resolveHoshiSettings({ ...base, ...patch }));
     deps.getSettings().appearance = appearance;
-    deps.getSettings().plugins.enabled = exclusiveThemeEnabled(deps.pluginsDir, deps.getSettings().plugins.enabled);
-    for (const id of wasEnabled) {
-      if (!deps.getSettings().plugins.enabled.includes(id)) {
-        closePluginRuntime(id);
-      }
-    }
     if (deps.getSettings().screen.enabled !== screenEnabled) {
       console.info(
         JSON.stringify({ src: "hoshi.screen", phase: "settings", enabled: deps.getSettings().screen.enabled })
@@ -1079,10 +1023,6 @@ export function registerMainIpc(deps: IpcDeps): void {
     mainWindow.setAlwaysOnTop(focused !== true, "floating");
   });
 
-  ipcMain.handle("hoshi:list-sandbox-plugins", () => listSandboxPluginEntries(deps.sandboxDir));
-
-  ipcMain.handle("hoshi:list-live-plugins", () => listLivePlugins(deps.pluginsDir, deps.getSettings()));
-
   function parseMcpPayload(payload: unknown): McpServerConfig {
     const record = payload && typeof payload === "object" ? (payload as Record<string, unknown>) : {};
     const parsed = parseMcpServer({
@@ -1185,169 +1125,53 @@ export function registerMainIpc(deps: IpcDeps): void {
     return { ok: true as const };
   });
 
-  ipcMain.handle("hoshi:get-theme", () => resolveActiveTheme(deps.pluginsDir, deps.getSettings().plugins.enabled));
-
-  ipcMain.handle("hoshi:read-theme-pack", (_event, dirName: unknown) => {
-    return readThemePack(deps.sandboxDir, String(dirName ?? ""));
+  ipcMain.handle("hoshi:open-app-box", () => {
+    openAppBox();
   });
-
-  ipcMain.handle("hoshi:read-live-theme-pack", (_event, dirName: unknown) => {
-    return readLiveThemePack(deps.pluginsDir, String(dirName ?? ""));
+  ipcMain.handle("hoshi:open-plugin-panel", () => {
+    openAppBox();
   });
-
-  ipcMain.handle("hoshi:write-theme-pack", (_event, payload: unknown) => {
-    const record = payload && typeof payload === "object" ? (payload as { id?: unknown; pack?: unknown }) : {};
-    const pack =
-      record.pack && typeof record.pack === "object"
-        ? (record.pack as {
-            name?: unknown;
-            description?: unknown;
-            tokens?: { bg?: string; font?: string; dialog?: string; menu?: string; sound?: string };
-            sprites?: Record<string, string>;
-          })
-        : {};
-    return writeThemePack(deps.sandboxDir, String(record.id ?? ""), {
-      name: typeof pack.name === "string" ? pack.name : "",
-      description: typeof pack.description === "string" ? pack.description : "",
-      tokens: {
-        bg: pack.tokens?.bg ?? "",
-        font: pack.tokens?.font ?? "",
-        dialog: pack.tokens?.dialog ?? "",
-        menu: pack.tokens?.menu ?? "",
-        sound: pack.tokens?.sound ?? ""
-      },
-      sprites: pack.sprites ?? {}
-    });
-  });
-
-  ipcMain.handle("hoshi:read-layout", (_event, dirName: unknown) => readLayout(deps.sandboxDir, String(dirName ?? "")));
-
-  ipcMain.handle("hoshi:write-layout", (_event, payload: unknown) => {
-    const record = payload && typeof payload === "object" ? (payload as { id?: unknown; nodes?: unknown }) : {};
-    const nodes = Array.isArray(record.nodes)
-      ? record.nodes.filter((item): item is { id: string; type: "image" | "text" | "deco"; x: number; y: number; w: number; h: number; src?: string; text?: string } =>
-          Boolean(item) && typeof item === "object" && typeof (item as { id?: unknown }).id === "string"
-        )
-      : [];
-    return writeLayout(deps.sandboxDir, String(record.id ?? ""), nodes);
-  });
-
-  ipcMain.handle("hoshi:upload-sandbox-asset", (_event, payload: unknown) => {
-    const record =
-      payload && typeof payload === "object" ? (payload as { id?: unknown; rel?: unknown; b64?: unknown }) : {};
-    const buf = Buffer.from(String(record.b64 ?? ""), "base64");
-    return writeSandboxAsset(deps.sandboxDir, String(record.id ?? ""), String(record.rel ?? ""), buf);
-  });
-
-  ipcMain.handle("hoshi:sandbox-asset-url", (_event, payload: unknown) => {
-    const record = payload && typeof payload === "object" ? (payload as { id?: unknown; rel?: unknown; live?: unknown }) : {};
-    const id = String(record.id ?? "");
-    const rel = String(record.rel ?? "");
-    if (record.live === true) return { url: liveAssetDataUrl(deps.pluginsDir, id, rel) };
-    return { url: sandboxAssetDataUrl(deps.sandboxDir, id, rel) };
-  });
-
-  ipcMain.handle("hoshi:read-sandbox-plugin-form", (_event, dirName: unknown) => {
-    return readSandboxPluginForm(deps.sandboxDir, String(dirName ?? ""));
-  });
-
-  ipcMain.handle("hoshi:patch-sandbox-plugin-form", (_event, payload: unknown) => {
-    const record =
-      payload && typeof payload === "object"
-        ? (payload as {
-            id?: unknown;
-            name?: unknown;
-            description?: unknown;
-            label?: unknown;
-            title?: unknown;
-            multiple?: unknown;
-            filters?: unknown;
-          })
-        : {};
-    const filters = Array.isArray(record.filters)
-      ? record.filters
-          .filter((item): item is { name: unknown; extensions?: unknown } => Boolean(item) && typeof item === "object")
-          .map((item) => ({
-            name: String(item.name ?? ""),
-            extensions: Array.isArray(item.extensions)
-              ? item.extensions.filter((ext): ext is string => typeof ext === "string")
-              : []
-          }))
-      : undefined;
-    return patchSandboxPluginForm(deps.sandboxDir, String(record.id ?? ""), {
-      name: typeof record.name === "string" ? record.name : undefined,
-      description: typeof record.description === "string" ? record.description : undefined,
-      label: typeof record.label === "string" ? record.label : undefined,
-      title: typeof record.title === "string" ? record.title : undefined,
-      multiple: typeof record.multiple === "boolean" ? record.multiple : undefined,
-      filters
-    });
-  });
-
-  ipcMain.handle("hoshi:create-sandbox-plugin", (_event, payload: unknown) => {
-    const record =
-      payload && typeof payload === "object" ? (payload as { id?: unknown; kind?: unknown }) : {};
-    const dirName = typeof payload === "string" ? payload : String(record.id ?? "");
-    const kind = parseSandboxKind(record.kind);
-    createSandboxPlugin(deps.sandboxDir, dirName, kind);
-    return { id: dirName };
-  });
-
-  ipcMain.handle("hoshi:delete-sandbox-plugin", async (_event, dirName: unknown) => {
-    const id = String(dirName ?? "");
-    closePluginRuntime(id);
-    uninstallPlugin({
-      sandboxDir: deps.sandboxDir,
-      pluginsDir: deps.pluginsDir,
-      mcpPath: deps.mcpPath,
-      storageDir: deps.pluginStorageDir,
-      settings: deps.getSettings(),
-      dirName: id
-    });
-    saveHoshiSettings(deps.userDataDir, deps.getSettings());
-    deps.applySettings({ ...deps.getSettings(), voice: resolveWhisperVoice(deps.getSettings().voice) });
-    deps.pushSettings();
-    return { id };
-  });
-
-  ipcMain.handle("hoshi:publish-sandbox-plugin", async (_event, dirName: unknown) => {
-    try {
-      const result = await publishSandboxPlugin({
-        sandboxDir: deps.sandboxDir,
-        pluginsDir: deps.pluginsDir,
-        mcpPath: deps.mcpPath,
-        dirName: String(dirName ?? ""),
-        settings: deps.getSettings()
-      });
-      // 等待期间 settings 可能已被 applyCharacter 换掉：启用列表要合并进当前对象。
-      const current = deps.getSettings();
-      deps.setSettings({
-        ...current,
-        plugins: { ...current.plugins, enabled: result.enabled }
-      });
-      saveHoshiSettings(deps.userDataDir, deps.getSettings());
-      deps.applySettings({ ...deps.getSettings(), voice: resolveWhisperVoice(deps.getSettings().voice) });
-      deps.pushSettings();
-      return { ok: true as const, id: result.id, ...(result.howToUse ? { howToUse: result.howToUse } : {}) };
-    } catch (error) {
-      return { ok: false as const, error: error instanceof Error ? error.message : "上线失败" };
-    }
-  });
-
   ipcMain.handle("hoshi:open-plugins-dir", async () => {
     mkdirSync(deps.pluginsDir, { recursive: true });
     await shell.openPath(deps.pluginsDir);
   });
 
-  ipcMain.handle("hoshi:get-theme-sound", () => {
-    return themeSoundDataUrl(deps.pluginsDir, deps.getSettings().plugins.enabled);
+  ipcMain.handle("hoshi:plugin-workshop-catalog", async () => deps.workshop.listCatalog());
+
+  ipcMain.handle("hoshi:plugin-workshop-installed", async () => deps.workshop.listInstalled());
+
+  ipcMain.handle("hoshi:plugin-workshop-preview", async (_event, url: unknown) =>
+    deps.workshop.preview(String(url ?? ""))
+  );
+
+  ipcMain.handle("hoshi:plugin-workshop-install", async (_event, url: unknown) => {
+    const result = await deps.workshop.install(String(url ?? ""));
+    if (result.ok) deps.pushSettings();
+    return result;
+  });
+
+  ipcMain.handle("hoshi:plugin-workshop-update", async (_event, pluginId: unknown) => {
+    const result = await deps.workshop.update(String(pluginId ?? ""));
+    if (result.ok) deps.pushSettings();
+    return result;
+  });
+
+  ipcMain.handle("hoshi:plugin-workshop-rollback", async (_event, pluginId: unknown) => {
+    const result = await deps.workshop.rollback(String(pluginId ?? ""));
+    if (result.ok) deps.pushSettings();
+    return result;
+  });
+
+  ipcMain.handle("hoshi:plugin-workshop-uninstall", async (_event, pluginId: unknown) => {
+    const result = await deps.workshop.uninstall(String(pluginId ?? ""));
+    if (result.ok) deps.pushSettings();
+    return result;
   });
 
   ipcMain.handle("hoshi:get-sprite-data", (_event, emotion: string) => {
-    const overlay = pluginSpriteFile(deps.pluginsDir, deps.getSettings().plugins.enabled, emotion);
     const own = deps.getPersona().sprites[emotion as keyof ReturnType<typeof deps.getPersona>["sprites"]];
     const builtin = deps.characters.builtinSpritePaths()[emotion as keyof ReturnType<typeof deps.characters.builtinSpritePaths>];
-    const candidates = [overlay, own, builtin];
+    const candidates = [own, builtin];
     const spritePath = candidates.find((item): item is string => Boolean(item && existsSync(item)));
     if (!spritePath) {
       throw new Error(`unknown emotion: ${emotion}`);
@@ -1356,20 +1180,6 @@ export function registerMainIpc(deps: IpcDeps): void {
     const mime = ext === ".webp" ? "image/webp" : ext === ".jpg" || ext === ".jpeg" ? "image/jpeg" : "image/png";
     const base64 = readFileSync(spritePath).toString("base64");
     return `data:${mime};base64,${base64}`;
-  });
-
-  ipcMain.handle("hoshi:list-plugin-actions", () => listPluginFanActions(deps.pluginsDir, deps.getSettings().plugins.enabled));
-
-  ipcMain.handle("hoshi:open-plugin-window", (_event, payload: unknown) => {
-    const record = payload && typeof payload === "object" ? (payload as { pluginId?: unknown; window?: unknown }) : {};
-    openPluginWindow(deps.pluginsDir, deps.getSettings().plugins.enabled, String(record.pluginId ?? ""), String(record.window ?? ""));
-  });
-
-  ipcMain.handle("hoshi:open-plugin-panel", () => {
-    openAppBox(deps.pluginsDir, deps.getSettings().plugins.enabled);
-  });
-  ipcMain.handle("hoshi:open-app-box", () => {
-    openAppBox(deps.pluginsDir, deps.getSettings().plugins.enabled);
   });
 
   const petSender = (sender: WebContents): boolean => {

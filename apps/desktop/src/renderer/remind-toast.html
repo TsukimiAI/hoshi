@@ -57,16 +57,9 @@
     var api = window.hoshiRemind;
     var body = document.getElementById("body");
     var closeBtn = document.getElementById("close");
-    function applyTokens(tokens) {
-      if (!tokens) return;
-      var root = document.documentElement;
-      if (tokens.font) root.style.setProperty("--hoshi-font", tokens.font);
-      if (tokens.menu) root.style.setProperty("--bubble-bg", tokens.menu);
-    }
     if (api) {
       api.onPayload(function (payload) {
         body.textContent = payload.body || "";
-        applyTokens(payload.tokens);
       });
       closeBtn.addEventListener("click", function () {
         void api.close();

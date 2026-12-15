@@ -9,7 +9,6 @@ type ParentPort = {
   on(event: "message", listener: (event: { data?: unknown }) => void): void;
 };
 
-type HostApp = { name: string; path: string; names: string[] };
 
 type Waiter = {
   resolve: (value: unknown) => void;
@@ -69,20 +68,8 @@ async function boot(config: Record<string, unknown>): Promise<void> {
     pluginsDir: String(config.pluginsDir ?? ""),
     mcpPath: String(config.mcpPath ?? ""),
     pathEnv: String(config.pathEnv ?? ""),
-    storageDir: typeof config.storageDir === "string" ? config.storageDir : undefined,
-    onPluginKvSet: (pluginId, key, value) => {
-      port.postMessage({ type: "host", id: randomUUID(), method: "kv", args: { pluginId, key, value } });
-    },
-    openExternal: (target) => askHost("openExternal", target) as Promise<string>,
-    listApps: () => askHost("listApps", null) as Promise<HostApp[]>,
-    pickFiles: (opts) => askHost("pickFiles", opts ?? null) as Promise<string[]>,
-    pluginCaps: {
-      notify: (title, body) => {
-        port.postMessage({ type: "host", id: randomUUID(), method: "notify", args: { title, body } });
-      }
-    },
-    isolatedRun: (pluginId, mainPath, args, pluginConfig) =>
-      askHost("isolatedRun", { pluginId, mainPath, args, config: pluginConfig }) as Promise<string>,
+    appVersion: typeof config.appVersion === "string" ? config.appVersion : undefined,
+    isolatedRun: (request) => askHost("isolatedRun", request) as Promise<string>,
     mcpOwner: String(config.mcpOwner ?? ""),
     onMcpPids: (pids) => {
       const owner = String(config.mcpOwner ?? "");
@@ -128,9 +115,9 @@ async function dispatch(method: string, args: unknown): Promise<unknown> {
       return api.characterDataStats(String(args ?? ""));
     case "deleteCharacterData":
       return api.deleteCharacterData(String(args ?? ""));
-    case "executeByPluginId": {
-      const body = (args ?? {}) as { pluginId?: string; args?: Record<string, unknown> };
-      return api.executeByPluginId(String(body.pluginId ?? ""), body.args ?? {});
+    case "executePluginTool": {
+      const body = (args ?? {}) as { pluginId?: string; toolId?: string; args?: Record<string, unknown> };
+      return api.executePluginTool(String(body.pluginId ?? ""), String(body.toolId ?? ""), body.args ?? {});
     }
     case "listMcpServers":
       return api.listMcpServers();

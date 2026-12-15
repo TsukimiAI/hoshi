@@ -1,5 +1,4 @@
-export type PluginTemplateKind = "panel" | "launcher" | "mcp" | "theme";
-export type Rail = "desk" | "skin" | "shop" | "connect" | "kb";
+export type Rail = "desk" | "connect" | "kb" | string;
 export type McpServerRow = {
   name: string;
   command: string;
@@ -18,15 +17,6 @@ export type McpTemplate = {
   command: string;
   args: string[];
   env: Record<string, string>;
-};
-export type SandboxEntry = { id: string; template: PluginTemplateKind };
-export type LiveItem = {
-  id: string;
-  name: string;
-  description: string;
-  cover: string;
-  template: PluginTemplateKind;
-  enabled: boolean;
 };
 export type KbCollection = {
   id: string;
@@ -121,50 +111,24 @@ export type DeskTurn = {
   canvasItems?: DeskCanvasItem[];
   validationError?: string;
 };
-export type LayoutNode = {
+export type UiPluginItem = {
+  pluginId: string;
   id: string;
-  type: "image" | "text" | "deco";
-  x: number;
-  y: number;
-  w: number;
-  h: number;
-  src?: string;
-  text?: string;
-};
-export const EMOTION_KEYS = [
-  "normal",
-  "happy",
-  "very-happy",
-  "like",
-  "very-like",
-  "sad",
-  "angry",
-  "shy",
-  "shy-and-indignation",
-  "shock",
-  "doubt",
-  "confused",
-  "expect",
-  "wry",
-  "disdain",
-  "resist",
-  "resentment",
-  "yandere"
-];
-export type SkinForm = {
-  id: string;
-  template: PluginTemplateKind;
-  name: string;
-  description: string;
-  label: string;
   title: string;
-  multiple: boolean;
-  filters: { name: string; extensions: string[] }[];
+  name: string;
+  entry: string;
+  icon?: string;
+  width?: number;
+  height?: number;
+  src: string;
 };
 
 export type WorkbenchApi = {
-  listSandboxPlugins: () => Promise<SandboxEntry[]>;
-  listLivePlugins: () => Promise<LiveItem[]>;
+  listUiPlugins: (slot: "workbench.rail" | "pet.dock") => Promise<UiPluginItem[]>;
+  pluginUiRequest: (pluginId: string, method: string, params?: Record<string, unknown>) => Promise<unknown>;
+  onPluginEvent: (
+    handler: (event: { pluginId: string; event: string; payload: unknown }) => void
+  ) => () => void;
   listMcpServers: () => Promise<McpServerRow[]>;
   listMcpTemplates: () => Promise<McpTemplate[]>;
   upsertMcpServer: (server: {
@@ -183,18 +147,7 @@ export type WorkbenchApi = {
   setMcpEnabled: (name: string, enabled: boolean) => Promise<{ ok: true }>;
   removeMcpServer: (name: string) => Promise<{ ok: true }>;
   revealMcpConfig: () => Promise<{ ok: true }>;
-  readSandboxPluginForm: (id: string) => Promise<SkinForm>;
-  patchSandboxPluginForm: (
-    id: string,
-    patch: {
-      name: string;
-      description: string;
-      label: string;
-      title: string;
-      multiple: boolean;
-      filters: { name: string; extensions: string[] }[];
-    }
-  ) => Promise<SkinForm>;
+  getWallpaper: () => Promise<string>;
   getSettings: () => Promise<{ plugins: { enabled: string[]; configs: Record<string, Record<string, string>> } } & Record<string, unknown>>;
   live2dManifest?: () => Promise<
     | {
@@ -209,45 +162,6 @@ export type WorkbenchApi = {
     | { ok: false; error: string }
   >;
   saveSettings: (settings: unknown) => Promise<unknown>;
-  getTheme: () => Promise<{ tokens: { bg: string; font: string; dialog: string; menu: string; sound: string } } | null>;
-  getWallpaper: () => Promise<string>;
-  previewTheme: (tokens: { bg: string; font: string; dialog: string; menu: string } | null) => Promise<{ ok: true }>;
-  readThemePack: (id: string) => Promise<{
-    name: string;
-    description: string;
-    tokens: { bg: string; font: string; dialog: string; menu: string; sound: string };
-    sprites: Record<string, string>;
-  }>;
-  readLiveThemePack: (id: string) => Promise<{
-    name: string;
-    description: string;
-    tokens: { bg: string; font: string; dialog: string; menu: string; sound: string };
-    sprites: Record<string, string>;
-  }>;
-  writeThemePack: (
-    id: string,
-    pack: {
-      name: string;
-      description: string;
-      tokens: { bg: string; font: string; dialog: string; menu: string; sound: string };
-      sprites: Record<string, string>;
-    }
-  ) => Promise<{
-    name: string;
-    description: string;
-    tokens: { bg: string; font: string; dialog: string; menu: string; sound: string };
-    sprites: Record<string, string>;
-  }>;
-  readLayout: (id: string) => Promise<{ nodes: LayoutNode[] }>;
-  writeLayout: (id: string, nodes: LayoutNode[]) => Promise<unknown>;
-  uploadSandboxAsset: (id: string, rel: string, b64: string) => Promise<{ rel: string }>;
-  sandboxAssetUrl: (id: string, rel: string, live?: boolean) => Promise<{ url: string }>;
-  createSandboxPlugin: (
-    id: string,
-    kind?: "mcp" | "panel" | "launcher" | "theme"
-  ) => Promise<{ id: string }>;
-  deleteSandboxPlugin: (id: string) => Promise<{ id: string }>;
-  publishSandboxPlugin: (id: string) => Promise<{ ok: true; id: string; howToUse?: string } | { ok: false; error: string }>;
   listKbCollections: () => Promise<{
     collections: KbCollection[];
     capabilities: { vectorAvailable: boolean; embeddingModel: string; embeddingDim: number; pendingJobs: number };

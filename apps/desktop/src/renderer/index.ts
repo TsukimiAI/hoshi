@@ -37,11 +37,15 @@ async function bootstrap() {
   const scene = document.getElementById("scene") as HTMLElement;
   const fanMenu = document.getElementById("fan-menu") as HTMLDivElement;
   const fanSessionBtn = document.getElementById("fan-session-btn") as HTMLButtonElement;
+  const fanAppsBtn = document.getElementById("fan-apps-btn") as HTMLButtonElement;
   const fanWorkbenchBtn = document.getElementById("fan-workbench-btn") as HTMLButtonElement;
   const fanSettingsBtn = document.getElementById("fan-settings-btn") as HTMLButtonElement;
-  const fanAppsBtn = document.getElementById("fan-apps-btn") as HTMLButtonElement;
   const dock = document.getElementById("dock") as HTMLDivElement;
   const sessionPanel = document.getElementById("session-panel") as HTMLDivElement;
+  const pluginPanel = document.getElementById("plugin-panel") as HTMLDivElement;
+  const pluginPanelTitle = document.getElementById("plugin-panel-title") as HTMLSpanElement;
+  const pluginPanelBody = document.getElementById("plugin-panel-body") as HTMLDivElement;
+  const pluginPanelClose = document.getElementById("plugin-panel-close") as HTMLButtonElement;
   const sessionsList = document.getElementById("sessions-list") as HTMLDivElement;
   const sessionScopeRow = document.getElementById("session-scope-row") as HTMLDivElement;
   const newSessionBtn = document.getElementById("new-session-btn") as HTMLButtonElement;
@@ -58,9 +62,6 @@ async function bootstrap() {
   const sendBtn = document.getElementById("send-btn") as HTMLButtonElement;
   const pttBtn = document.getElementById("ptt-btn") as HTMLButtonElement;
   const liveBtn = document.getElementById("live-btn") as HTMLButtonElement;
-  const soundBar = document.getElementById("sound-bar") as HTMLDivElement;
-  const soundPlay = document.getElementById("sound-play") as HTMLButtonElement;
-  const soundVol = document.getElementById("sound-vol") as HTMLInputElement;
   const hoshi = (window as Window & { hoshi?: HoshiApi }).hoshi;
   const pendingImages: Array<{ mime: string; data: string; preview: string }> = [];
 
@@ -207,104 +208,6 @@ async function bootstrap() {
     timer: {
       set: (fn, ms) => window.setTimeout(fn, ms),
       clear: (handle) => window.clearTimeout(handle as number)
-    }
-  });
-  const paintTheme = async (): Promise<void> => {
-    if (!hoshi.getTheme) return;
-    applyHoshiTheme((await hoshi.getTheme())?.tokens);
-  };
-  let themeAudio: HTMLAudioElement | null = null;
-  const ensureThemeAudio = (): HTMLAudioElement => {
-    if (!themeAudio) {
-      themeAudio = new Audio();
-      themeAudio.loop = false;
-      themeAudio.volume = Number(soundVol.value) / 100;
-      themeAudio.addEventListener("play", () => {
-        soundPlay.textContent = "⏸";
-      });
-      themeAudio.addEventListener("pause", () => {
-        soundPlay.textContent = "▶";
-      });
-      themeAudio.addEventListener("ended", () => {
-        soundPlay.textContent = "▶";
-      });
-    }
-    return themeAudio;
-  };
-  const loadThemeSound = async (): Promise<void> => {
-    if (!hoshi.getThemeSound) {
-      soundBar.hidden = true;
-      return;
-    }
-    try {
-      const url = await hoshi.getThemeSound();
-      if (url) {
-        const audio = ensureThemeAudio();
-        audio.src = url;
-        soundBar.hidden = false;
-        soundPlay.textContent = "▶";
-      } else {
-        soundBar.hidden = true;
-      }
-    } catch {
-      soundBar.hidden = true;
-    }
-  };
-    try {
-      await paintTheme();
-    } catch {
-      /* 主题失败不影响立绘 */
-    }
-    try {
-      await loadThemeSound();
-    } catch {
-      /* 音效失败不影响立绘 */
-    }
-  try {
-    const vol = (await hoshi.getSettings()).presentation?.soundVolume;
-    if (typeof vol === "number" && Number.isFinite(vol)) {
-      soundVol.value = String(Math.round(vol * 100));
-      ensureThemeAudio().volume = vol;
-    }
-  } catch {
-    /* 用默认 80 */
-  }
-  soundPlay.addEventListener("click", () => {
-    const audio = ensureThemeAudio();
-    if (!audio.src) return;
-    if (audio.paused) {
-      void audio.play().catch(() => undefined);
-    } else {
-      audio.pause();
-    }
-  });
-  let soundVolTimer: ReturnType<typeof setTimeout> | null = null;
-  soundVol.addEventListener("input", () => {
-    const volume = Number(soundVol.value) / 100;
-    ensureThemeAudio().volume = volume;
-    if (soundVolTimer) {
-      clearTimeout(soundVolTimer);
-    }
-    soundVolTimer = setTimeout(() => {
-      soundVolTimer = null;
-      void (async () => {
-        try {
-          const settings = await hoshi.getSettings();
-          await hoshi.saveSettings({
-            ...settings,
-            presentation: { ...settings.presentation, soundVolume: volume }
-          });
-        } catch {
-          /* ignore */
-        }
-      })();
-    }, 300);
-  });
-  hoshi.onThemePreview?.((tokens) => {
-    if (tokens) {
-      applyHoshiTheme(tokens);
-    } else {
-      void paintTheme();
     }
   });
   let ttsEnabled = true;
@@ -572,8 +475,6 @@ async function bootstrap() {
 
   hoshi.onSettingsUpdated((next) => {
     applyPresentation(next.presentation);
-    void paintTheme();
-    void loadThemeSound();
     const voiceSettings = (next as { voice?: { ttsEnabled?: boolean } }).voice;
     if (voiceSettings) {
       const enabled = voiceSettings.ttsEnabled !== false;
@@ -585,6 +486,7 @@ async function bootstrap() {
       ttsEnabled = enabled;
     }
     syncPetScreen(next.screen?.enabled === true);
+    void refreshPetPlugins();
     const wakeSettings = (next as { wake?: WakeSettingsLite }).wake;
     if (wakeSettings) {
       voice.setSilenceMs(wakeSettings.silenceMs);
@@ -702,8 +604,130 @@ async function bootstrap() {
       closePanel();
     }, presentation.panelIdleCloseMs);
   };
+  type PetUiPlugin = {
+    pluginId: string;
+    id: string;
+    title: string;
+    name: string;
+    entry: string;
+    icon?: string;
+    width?: number;
+    height?: number;
+    src: string;
+  };
+  let petPlugins: PetUiPlugin[] = [];
+  let petActivePlugin: PetUiPlugin | null = null;
+  let petPluginIframe: HTMLIFrameElement | null = null;
+  let petPluginSubscribed = new Set<string>();
+  let petPluginBridgeBound = false;
+  const petPluginKey = (item: PetUiPlugin): string => `${item.pluginId}:${item.id}`;
+  const petPluginOrigin = (item: PetUiPlugin): string => `hoshi-plugin://${item.pluginId}`;
+  const resetPetPluginBody = (): void => {
+    petActivePlugin = null;
+    petPluginIframe = null;
+    petPluginSubscribed = new Set();
+    pluginPanelBody.replaceChildren();
+  };
+  const destroyPetPlugin = (): void => {
+    resetPetPluginBody();
+    pluginPanel.classList.add("hidden");
+  };
+  const showPluginPanel = (item: PetUiPlugin): void => {
+    state.panelOpen = true;
+    retractFanMenu();
+    openDock(dock);
+    sessionPanel.classList.add("hidden");
+    setChatAreaVisible(false);
+    pluginPanel.classList.remove("hidden");
+    pluginPanelTitle.textContent = item.title;
+    resetPetPluginBody();
+    petActivePlugin = item;
+    const iframe = document.createElement("iframe");
+    iframe.setAttribute("sandbox", "allow-scripts allow-same-origin");
+    iframe.title = item.title;
+    iframe.src = item.src;
+    pluginPanelBody.replaceChildren(iframe);
+    petPluginIframe = iframe;
+    syncMouseIgnore();
+    fitPetWindow();
+  };
+  const bindPetPluginBridge = (): void => {
+    if (petPluginBridgeBound || !hoshi) return;
+    petPluginBridgeBound = true;
+    window.addEventListener("message", (event) => {
+      const item = petActivePlugin;
+      const iframe = petPluginIframe;
+      if (!item || !iframe || event.source !== iframe.contentWindow) return;
+      const expectedOrigin = petPluginOrigin(item);
+      if (event.origin !== expectedOrigin) return;
+      const data = event.data as
+        | { type?: string; id?: string; method?: string; params?: Record<string, unknown> }
+        | null;
+      if (!data || typeof data !== "object" || data.type !== "hoshi:request") return;
+      const id = typeof data.id === "string" ? data.id : "";
+      const method = typeof data.method === "string" ? data.method : "";
+      if (!id || !method || !hoshi.pluginUiRequest) return;
+      void (async () => {
+        try {
+          const result = await hoshi.pluginUiRequest!(item.pluginId, method, data.params ?? {});
+          if (method === "events.subscribe" && Array.isArray(result)) {
+            petPluginSubscribed = new Set(result.map(String));
+          }
+          iframe.contentWindow?.postMessage(
+            { type: "hoshi:response", id, ok: true, result },
+            expectedOrigin
+          );
+        } catch (error) {
+          iframe.contentWindow?.postMessage(
+            {
+              type: "hoshi:response",
+              id,
+              ok: false,
+              error: error instanceof Error ? error.message : "插件请求失败"
+            },
+            expectedOrigin
+          );
+        }
+      })();
+    });
+    hoshi.onPluginEvent?.((data) => {
+      const item = petActivePlugin;
+      const iframe = petPluginIframe;
+      if (!item || !iframe || data.pluginId !== item.pluginId) return;
+      if (!petPluginSubscribed.has(data.event)) return;
+      iframe.contentWindow?.postMessage(
+        { type: "hoshi:event", event: data.event, payload: data.payload },
+        petPluginOrigin(item)
+      );
+    });
+  };
+  const refreshPetPlugins = async (): Promise<void> => {
+    bindPetPluginBridge();
+    if (!hoshi?.listUiPlugins) return;
+    try {
+      petPlugins = await hoshi.listUiPlugins("pet.dock");
+    } catch {
+      petPlugins = [];
+    }
+    fanMenu.querySelectorAll("[data-pet-plugin]").forEach((node) => node.remove());
+    for (const item of petPlugins) {
+      const button = document.createElement("button");
+      button.type = "button";
+      button.className = "fan-btn";
+      button.dataset.petPlugin = petPluginKey(item);
+      button.textContent = item.title;
+      button.addEventListener("click", () => showPluginPanel(item));
+      fanMenu.appendChild(button);
+    }
+    if (petActivePlugin && !petPlugins.some((item) => petPluginKey(item) === petPluginKey(petActivePlugin!))) {
+      destroyPetPlugin();
+      if (state.panelOpen) closePanel();
+    }
+  };
+
   const openPanel = (): void => {
     state.panelOpen = true;
+    destroyPetPlugin();
     fanMenu.classList.remove("fan-hidden");
     fanMenu.classList.add("fan-open");
     fanMenu.setAttribute("aria-hidden", "false");
@@ -723,6 +747,7 @@ async function bootstrap() {
     fanMenu.classList.add("fan-hidden");
     fanMenu.setAttribute("aria-hidden", "true");
     sessionPanel.classList.add("hidden");
+    destroyPetPlugin();
     closeDock(dock, state, fitPetWindow);
     // closeDock 会延迟隐藏，等消失后再按鼠标位置恢复穿透。
     window.setTimeout(() => syncMouseIgnore(), 260);
@@ -741,6 +766,7 @@ async function bootstrap() {
     state.panelOpen = true;
     retractFanMenu();
     openDock(dock);
+    destroyPetPlugin();
     setChatAreaVisible(false);
     sessionPanel.classList.remove("hidden");
     syncMouseIgnore();
@@ -750,12 +776,16 @@ async function bootstrap() {
     state.panelOpen = true;
     retractFanMenu();
     openDock(dock);
+    destroyPetPlugin();
     sessionPanel.classList.add("hidden");
     setChatAreaVisible(true);
     syncMouseIgnore();
     fitPetWindow();
     window.setTimeout(() => input.focus(), 80);
   };
+  pluginPanelClose.addEventListener("click", () => {
+    closePanel();
+  });
   const isDockHidden = (): boolean => dock.classList.contains("dock-hidden");
   const isChatVisible = (): boolean => form.style.display !== "none";
   const isFanVisible = (): boolean => !fanMenu.classList.contains("fan-hidden");
@@ -1095,6 +1125,12 @@ async function bootstrap() {
     }
   });
 
+  fanAppsBtn.addEventListener("click", () => {
+    retractFanMenu();
+    closePanel();
+    void hoshi.openAppBox?.();
+  });
+
   fanWorkbenchBtn.addEventListener("click", () => {
     retractFanMenu();
     closePanel();
@@ -1105,12 +1141,6 @@ async function bootstrap() {
     retractFanMenu();
     closePanel();
     void hoshi.openSettings();
-  });
-
-  fanAppsBtn.addEventListener("click", () => {
-    retractFanMenu();
-    closePanel();
-    void hoshi.openAppBox();
   });
 
   hoshi.onSettingsUpdated(() => {
@@ -1125,6 +1155,7 @@ async function bootstrap() {
       presenter.setDefaultEmotion(config.defaultEmotion);
       await refreshAvatar();
     })();
+    void refreshPetPlugins();
   });
 
   hoshi.onLive2dPreset?.((kind, name) => {
@@ -2080,6 +2111,7 @@ async function bootstrap() {
   }
 
   maybeStartWake();
+  void refreshPetPlugins();
 
   input.addEventListener("input", () => {
     resetPanelIdleCloseTimer();

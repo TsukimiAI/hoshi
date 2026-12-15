@@ -632,6 +632,46 @@ textarea.short {
   margin-top: 8px;
 }
 
+.plugin-tags {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 6px;
+  margin-top: 8px;
+}
+
+.plugin-tag {
+  padding: 2px 8px;
+  border-radius: 999px;
+  background: #eef1fa;
+  color: #51608f;
+  font-size: 11px;
+}
+
+.plugin-tag-muted {
+  color: #8a94b3;
+}
+
+.plugin-install-btn {
+  border: 1px solid #d5dcf3;
+  border-radius: 999px;
+  padding: 6px 14px;
+  background: #f7f8fd;
+  color: #51608f;
+  cursor: pointer;
+  font-size: 13px;
+  flex: 0 0 auto;
+}
+
+.plugin-install-btn:hover {
+  background: #eef1fa;
+}
+
+.workshop-heading {
+  margin: 18px 0 8px;
+  font-size: 15px;
+  color: var(--ink);
+}
+
 .plugin-actions button,
 .memory-card button,
 #download-whisper,
