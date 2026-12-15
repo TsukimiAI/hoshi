@@ -94,14 +94,6 @@ interface SessionMessagesResponse {
   readonly: boolean;
 }
 
-function applyHoshiTheme(tokens?: { bg?: string; font?: string; dialog?: string; menu?: string } | null): void {
-  const root = document.documentElement;
-  root.style.setProperty("--hoshi-bg", tokens?.bg || "#f4f6fb");
-  root.style.setProperty("--hoshi-font", tokens?.font || '-apple-system, BlinkMacSystemFont, "Segoe UI", sans-serif');
-  root.style.setProperty("--hoshi-dialog", tokens?.dialog || "#ffffff");
-  root.style.setProperty("--hoshi-menu", tokens?.menu || "#ffffff");
-}
-
 interface RendererConfig {
   agentBaseUrl: string;
   agentToken: string;
@@ -153,22 +145,7 @@ interface HoshiSettings {
 
 interface HoshiApi {
   getConfig: () => Promise<RendererConfig>;
-  getTheme?: () => Promise<{
-    id: string;
-    tokens: { bg: string; font: string; dialog: string; menu: string; sound: string };
-  } | null>;
-  onThemePreview?: (
-    handler: (tokens: { bg: string; font: string; dialog: string; menu: string } | null) => void
-  ) => void;
   getSpriteData: (emotion: Emotion) => Promise<string>;
-  getThemeSound?: () => Promise<string>;
-  listPluginActions: () => Promise<
-    { pluginId: string; id: string; label: string; window: string; kind?: "panel" }[]
-  >;
-  openPluginWindow: (pluginId: string, windowId: string) => Promise<void>;
-  openPluginPanel: (pluginId: string) => Promise<void>;
-  openAppBox: () => Promise<void>;
-  onPluginPanel: (handler: (open: boolean, width: number) => void) => void;
   setIgnoreMouseEvents: (ignore: boolean) => Promise<void>;
   onPetMouseReset: (handler: () => void) => void;
   moveWindowBy: (dx: number, dy: number) => Promise<{ dx: number; dy: number }>;
@@ -185,6 +162,8 @@ interface HoshiApi {
   cursorPoint: () => Promise<{ x: number; y: number }>;
   openSettings: () => Promise<void>;
   openWorkbench: () => Promise<void>;
+  openAppBox?: () => Promise<void>;
+  openPluginPanel?: () => Promise<void>;
   getSettings: () => Promise<HoshiSettings>;
   live2dManifest?: () => Promise<
     | {
@@ -279,6 +258,23 @@ interface HoshiApi {
   ) => () => void;
   vadFeed: (samples: Float32Array) => Promise<{ speech: boolean }>;
   vadReset: () => Promise<{ ok: true }>;
+  listUiPlugins?: (slot: "workbench.rail" | "pet.dock") => Promise<
+    Array<{
+      pluginId: string;
+      id: string;
+      title: string;
+      name: string;
+      entry: string;
+      icon?: string;
+      width?: number;
+      height?: number;
+      src: string;
+    }>
+  >;
+  pluginUiRequest?: (pluginId: string, method: string, params?: Record<string, unknown>) => Promise<unknown>;
+  onPluginEvent?: (
+    handler: (event: { pluginId: string; event: string; payload: unknown }) => void
+  ) => () => void;
 }
 
 interface RendererState {

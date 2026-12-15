@@ -63,7 +63,7 @@ pnpm dev               # 构建并启动 Electron，到设置页填 API Key / Ba
 
 主进程在 `apps/desktop/src/main/index.ts` 拉起 `@hoshi/agent` 的本地 HTTP，预加载经 `apps/desktop/src/preload/index.ts` 调 `/v1/*`。
 
-工作台插件模板与协议在 `apps/desktop/resources/workbench/`。沙箱产物上线后进 `userData/plugins`。
+插件协议、模板与示例在 `TsukimiAI/hoshi-plugins` 仓库维护。设置页「插件工坊」支持粘贴仓库分支/PR 地址安装，插件安装到 `userData/plugins`，工坊元数据在 `userData/plugin-workshop.json`。
 
 ## Agent HTTP（本机）
 
@@ -79,4 +79,4 @@ pnpm dev               # 构建并启动 Electron，到设置页填 API Key / Ba
 
 ## 给 Agent 的说明
 
-仓库根目录 [AGENTS.md](./AGENTS.md)。工作台沙箱另有 `apps/desktop/resources/workbench/AGENTS.md`。桌宠看桌面的设计在 [docs/pet-screen.md](./docs/pet-screen.md)。
+仓库根目录 [AGENTS.md](./AGENTS.md)。桌宠看桌面的设计在 [docs/pet-screen.md](./docs/pet-screen.md)。

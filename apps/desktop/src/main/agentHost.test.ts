@@ -103,8 +103,10 @@ describe("agent host", () => {
     host.start();
     host.release();
     opens[0].emit({ type: "ready", port: 1, token: "t" });
-    const pending = host.executeByPluginId("demo", { x: 1 });
-    const call = opens[0].posts.find((item) => (item as { method?: string }).method === "executeByPluginId") as {
+    const pending = host.executePluginTool("demo", "run", { x: 1 });
+    const call = opens[0].posts.find(
+      (item) => (item as { method?: string }).method === "executePluginTool"
+    ) as {
       id: string;
     };
     opens[0].emit({

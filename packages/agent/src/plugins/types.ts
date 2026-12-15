@@ -1,21 +1,22 @@
-import type { PluginSettingField, PluginSource, PluginContributes, PluginUi } from "@hoshi/shared";
+import type {
+  PluginContributes,
+  PluginEventName,
+  PluginManifest,
+  PluginPermission,
+  PluginSettingField,
+  PluginSource,
+  PluginUiContrib
+} from "@hoshi/shared";
 
-export interface PluginToolSchema {
-  name: string;
-  description: string;
-  parameters: Record<string, unknown>;
-}
-
-export interface PluginManifest {
-  id: string;
-  name: string;
-  description: string;
-  version: string;
-  tool: PluginToolSchema;
-  settingsFields?: PluginSettingField[];
-  contributes?: PluginContributes;
-  ui?: PluginUi;
-}
+export type {
+  PluginContributes,
+  PluginEventName,
+  PluginManifest,
+  PluginPermission,
+  PluginSettingField,
+  PluginSource,
+  PluginUiContrib
+};
 
 export type PluginPickOpts = {
   multiple?: boolean;
@@ -25,31 +26,25 @@ export type PluginPickOpts = {
 
 export type HostAppInfo = { name: string; path: string; names: string[] };
 
-export type ExecResult = { code: number; stdout: string; stderr: string };
-
-export interface PluginExecuteContext {
+export interface IsolatedRunRequest {
+  kind: "tool" | "event";
+  pluginId: string;
+  mainPath: string;
+  toolId?: string;
+  event?: PluginEventName;
+  payload?: unknown;
+  args?: Record<string, unknown>;
   config: Record<string, string>;
-  storage: {
-    get: (key: string) => string | null;
-    set: (key: string, value: unknown) => void;
-  };
-  openExternal: (target: string) => Promise<string>;
-  listApps: () => Promise<HostAppInfo[]>;
-  pick: (opts?: PluginPickOpts) => Promise<string[]>;
-  notify: (title: string, body?: string) => void;
+  permissions: PluginPermission[];
 }
 
-export type PluginExecute = (
-  args: Record<string, unknown>,
-  ctx: PluginExecuteContext
-) => Promise<string>;
+export type IsolatedRunFn = (request: IsolatedRunRequest) => Promise<string>;
 
 export interface LoadedPlugin {
   manifest: PluginManifest;
   source: PluginSource;
   dirName?: string;
   error?: string;
-  execute?: PluginExecute;
   mainPath?: string;
 }
 

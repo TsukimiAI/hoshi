@@ -4,6 +4,7 @@ type ParentPort = {
 };
 
 const parentPort = (process as NodeJS.Process & { parentPort?: ParentPort }).parentPort;
+const EVENT_TIMEOUT_MS = 3000;
 
 function insideRoot(root: string, target: string): boolean {
   const path = require("path") as typeof import("path");
@@ -23,15 +24,15 @@ function writingFlags(flags: unknown): boolean {
 }
 
 function patchFs(pluginRoot: string): void {
-  const fs = require("fs") as Record<string, unknown> & { __hoshiPatch?: boolean };
-  if (fs.__hoshiPatch) return;
-  fs.__hoshiPatch = true;
+  const fs = require("fs") as Record<string, unknown> & { __hoshiPatch?: boolean; __hoshiRoot?: string };
+  if (fs.__hoshiPatch && fs.__hoshiRoot === pluginRoot) return;
+  const root = pluginRoot;
   const wrapPath = (name: string, idx: number): void => {
     const orig = fs[name];
     if (typeof orig !== "function") return;
     fs[name] = (...args: unknown[]) => {
       const p = args[idx];
-      if (typeof p === "string" && !insideRoot(pluginRoot, p)) {
+      if (typeof p === "string" && !insideRoot(root, p)) {
         throw new Error("插件禁止写插件目录外");
       }
       return (orig as (...a: unknown[]) => unknown).apply(fs, args);
@@ -42,72 +43,76 @@ function patchFs(pluginRoot: string): void {
     if (typeof orig !== "function") return;
     fs[name] = (...args: unknown[]) => {
       const dest = args[1];
-      if (typeof dest === "string" && !insideRoot(pluginRoot, dest)) {
+      if (typeof dest === "string" && !insideRoot(root, dest)) {
         throw new Error("插件禁止写插件目录外");
       }
       return (orig as (...a: unknown[]) => unknown).apply(fs, args);
     };
   };
-  for (const name of [
-    "writeFileSync",
-    "writeFile",
-    "appendFileSync",
-    "appendFile",
-    "mkdirSync",
-    "mkdir",
-    "unlinkSync",
-    "unlink",
-    "rmSync",
-    "rm",
-    "rmdirSync",
-    "rmdir",
-    "truncateSync",
-    "truncate",
-    "chmodSync",
-    "chmod",
-    "createWriteStream"
-  ]) {
-    wrapPath(name, 0);
-  }
-  wrapDest("renameSync");
-  wrapDest("rename");
-  wrapDest("copyFileSync");
-  wrapDest("copyFile");
-  const wrapOpen = (name: string): void => {
-    const orig = fs[name];
-    if (typeof orig !== "function") return;
-    fs[name] = (...args: unknown[]) => {
-      const p = args[0];
-      if (typeof p === "string" && writingFlags(args[1]) && !insideRoot(pluginRoot, p)) {
-        throw new Error("插件禁止写插件目录外");
-      }
-      return (orig as (...a: unknown[]) => unknown).apply(fs, args);
-    };
-  };
-  wrapOpen("openSync");
-  wrapOpen("open");
-  const promises = fs.promises as Record<string, unknown> | undefined;
-  if (promises) {
-    const wrapP = (name: string, idx: number): void => {
-      const orig = promises[name];
+  if (!fs.__hoshiPatch) {
+    for (const name of [
+      "writeFileSync",
+      "writeFile",
+      "appendFileSync",
+      "appendFile",
+      "mkdirSync",
+      "mkdir",
+      "unlinkSync",
+      "unlink",
+      "rmSync",
+      "rm",
+      "rmdirSync",
+      "rmdir",
+      "truncateSync",
+      "truncate",
+      "chmodSync",
+      "chmod",
+      "createWriteStream"
+    ]) {
+      wrapPath(name, 0);
+    }
+    wrapDest("renameSync");
+    wrapDest("rename");
+    wrapDest("copyFileSync");
+    wrapDest("copyFile");
+    const wrapOpen = (name: string): void => {
+      const orig = fs[name];
       if (typeof orig !== "function") return;
-      promises[name] = (...args: unknown[]) => {
-        const p = args[idx];
-        if (typeof p === "string" && !insideRoot(pluginRoot, p)) {
+      fs[name] = (...args: unknown[]) => {
+        const p = args[0];
+        if (typeof p === "string" && writingFlags(args[1]) && !insideRoot(root, p)) {
           throw new Error("插件禁止写插件目录外");
         }
-        return (orig as (...a: unknown[]) => unknown).apply(promises, args);
+        return (orig as (...a: unknown[]) => unknown).apply(fs, args);
       };
     };
-    wrapP("writeFile", 0);
-    wrapP("appendFile", 0);
-    wrapP("mkdir", 0);
-    wrapP("unlink", 0);
-    wrapP("rm", 0);
-    wrapP("rmdir", 0);
-    wrapP("truncate", 0);
-    wrapP("rename", 1);
-    wrapP("copyFile", 1);
+    wrapOpen("openSync");
+    wrapOpen("open");
+    const promises = fs.promises as Record<string, unknown> | undefined;
+    if (promises) {
+      const wrapP = (name: string, idx: number): void => {
+        const orig = promises[name];
+        if (typeof orig !== "function") return;
+        promises[name] = (...args: unknown[]) => {
+          const p = args[idx];
+          if (typeof p === "string" && !insideRoot(root, p)) {
+            throw new Error("插件禁止写插件目录外");
+          }
+          return (orig as (...a: unknown[]) => unknown).apply(promises, args);
+        };
+      };
+      wrapP("writeFile", 0);
+      wrapP("appendFile", 0);
+      wrapP("mkdir", 0);
+      wrapP("unlink", 0);
+      wrapP("rm", 0);
+      wrapP("rmdir", 0);
+      wrapP("truncate", 0);
+      wrapP("rename", 1);
+      wrapP("copyFile", 1);
+    }
+    fs.__hoshiPatch = true;
+    fs.__hoshiRoot = root;
   }
 }
 
@@ -127,6 +132,8 @@ function blockUnsafeRequire(): void {
   };
 }
 
+const pending = new Map<string, { resolve: (value: unknown) => void; reject: (err: Error) => void }>();
+
 function rpc(method: string, params: unknown): Promise<unknown> {
   const callId = `${Date.now()}-${Math.random().toString(36).slice(2, 8)}`;
   return new Promise((resolve, reject) => {
@@ -135,16 +142,12 @@ function rpc(method: string, params: unknown): Promise<unknown> {
   });
 }
 
-const pending = new Map<string, { resolve: (value: unknown) => void; reject: (err: Error) => void }>();
-
 function makeCtx(config: Record<string, string>) {
   return {
     config,
     storage: {
       get: (key: string) => rpc("storage.get", { key }) as Promise<string | null>,
-      set: (key: string, value: unknown) => {
-        void rpc("storage.set", { key, value });
-      }
+      set: (key: string, value: unknown) => rpc("storage.set", { key, value })
     },
     openExternal: (target: string) => rpc("openExternal", { target }) as Promise<string>,
     listApps: () => rpc("listApps", {}) as Promise<unknown>,
@@ -153,18 +156,75 @@ function makeCtx(config: Record<string, string>) {
   };
 }
 
-async function run(pluginPath: string, args: Record<string, unknown>, config: Record<string, string>): Promise<string> {
+function withTimeout<T>(promise: Promise<T>, ms: number, message: string): Promise<T> {
+  return new Promise((resolve, reject) => {
+    const timer = setTimeout(() => reject(new Error(message)), ms);
+    promise.then(
+      (value) => {
+        clearTimeout(timer);
+        resolve(value);
+      },
+      (error) => {
+        clearTimeout(timer);
+        reject(error);
+      }
+    );
+  });
+}
+
+type PluginModule = {
+  execute?: (toolId: string, args: unknown, ctx: unknown) => Promise<string> | string;
+  onEvent?: (event: string, payload: unknown, ctx: unknown) => Promise<void> | void;
+};
+
+function loadModule(pluginPath: string): PluginModule {
   const path = require("path") as typeof import("path");
   patchFs(path.dirname(path.resolve(pluginPath)));
   blockUnsafeRequire();
   delete require.cache[require.resolve(pluginPath)];
-  const mod = require(pluginPath) as { execute?: (a: unknown, c: unknown) => Promise<string> };
+  return require(pluginPath) as PluginModule;
+}
+
+async function runTool(
+  pluginPath: string,
+  toolId: string,
+  args: Record<string, unknown>,
+  config: Record<string, string>
+): Promise<string> {
+  const mod = loadModule(pluginPath);
   if (typeof mod.execute !== "function") {
     throw new Error("缺少 execute");
   }
-  const ctx = makeCtx(config);
-  const out = await mod.execute(args, ctx);
+  const out = await mod.execute(toolId, args, makeCtx(config));
   return String(out ?? "");
+}
+
+let eventQueue: Promise<void> = Promise.resolve();
+
+function enqueueEvent(task: () => Promise<void>): Promise<void> {
+  const next = eventQueue.then(task, task);
+  eventQueue = next.then(
+    () => undefined,
+    () => undefined
+  );
+  return next;
+}
+
+async function runEvent(
+  pluginPath: string,
+  event: string,
+  payload: unknown,
+  config: Record<string, string>
+): Promise<void> {
+  const mod = loadModule(pluginPath);
+  if (typeof mod.onEvent !== "function") {
+    return;
+  }
+  await withTimeout(
+    Promise.resolve(mod.onEvent(event, payload, makeCtx(config))),
+    EVENT_TIMEOUT_MS,
+    "事件处理超时"
+  );
 }
 
 parentPort?.on("message", (event) => {
@@ -179,16 +239,49 @@ parentPort?.on("message", (event) => {
     pending.delete(String(msg.callId));
     return;
   }
-  if (msg.type !== "run") return;
-  const reqId = String(msg.reqId ?? "");
-  void run(String(msg.pluginPath ?? ""), (msg.args as Record<string, unknown>) ?? {}, (msg.config as Record<string, string>) ?? {})
-    .then((result) => parentPort?.postMessage({ type: "done", reqId, ok: true, result }))
-    .catch((error: unknown) =>
-      parentPort?.postMessage({
-        type: "done",
-        reqId,
-        ok: false,
-        error: error instanceof Error ? error.message : String(error)
-      })
-    );
+  if (msg.type === "runTool") {
+    const reqId = String(msg.reqId ?? "");
+    const toolId = String(msg.toolId ?? "");
+    void runTool(
+      String(msg.pluginPath ?? ""),
+      toolId,
+      (msg.args as Record<string, unknown>) ?? {},
+      (msg.config as Record<string, string>) ?? {}
+    )
+      .then((result) => parentPort?.postMessage({ type: "done", reqId, ok: true, result }))
+      .catch((error: unknown) =>
+        parentPort?.postMessage({
+          type: "done",
+          reqId,
+          ok: false,
+          error: error instanceof Error ? error.message : String(error)
+        })
+      );
+    return;
+  }
+  if (msg.type === "runEvent") {
+    const reqId = String(msg.reqId ?? "");
+    void enqueueEvent(async () => {
+      try {
+        await runEvent(
+          String(msg.pluginPath ?? ""),
+          String(msg.event ?? ""),
+          msg.payload,
+          (msg.config as Record<string, string>) ?? {}
+        );
+      } catch (error) {
+        console.error(
+          JSON.stringify({
+            src: "hoshi.plugin",
+            phase: "event",
+            pluginId: String(msg.pluginId ?? ""),
+            event: String(msg.event ?? ""),
+            message: error instanceof Error ? error.message : String(error)
+          })
+        );
+      }
+    }).finally(() => {
+      parentPort?.postMessage({ type: "event-done", reqId });
+    });
+  }
 });

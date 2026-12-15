@@ -1,4 +1,5 @@
 import "./registerMediaScheme";
+import "./registerPluginScheme";
 import { registerMainIpc } from "./ipcHandlers";
 import { app, BrowserWindow, dialog, ipcMain, nativeImage, session, shell, type WebContents } from "electron";
 import { randomUUID } from "node:crypto";
@@ -12,6 +13,7 @@ import {
   removeMcpServer,
   setMcpServerEnabled,
   upsertMcpServer,
+  type IsolatedRunRequest,
   type McpServerConfig
 } from "@hoshi/agent";
 import { PET_SCREEN, petScreenIntervalMs, petScreenUnchanged, mergeVoice, resolveHoshiSettings, type CharacterProfile, type HoshiSettings } from "@hoshi/shared";
@@ -32,33 +34,19 @@ import {
   writeWallpaper
 } from "./wallpaper";
 import { parseDocx } from "./docxParser";
-import {
-  closePluginWindows,
-  closePluginRuntime,
-  configurePluginHost,
-  configureWechatAppApi,
-  listPluginFanActions,
-  notifyAppsChanged,
-  notifyPluginKv,
-  openAppBox,
-  openPluginWindow,
-  openHostAppName,
-  listHostApps,
-  pickHostFiles,
-  pluginSpriteFile,
-  setPluginRun
-} from "./pluginContrib";
-import {
-  capNotify,
-  setCapShortcutFire
-} from "./pluginCaps";
-import { configureIsolatedExecute, isolatedPluginRun } from "./pluginExecuteHost";
+import { openHostAppName, listHostApps, pickHostFiles, setMainWindowGetter } from "./hostUtils";
+import { capNotify } from "./pluginCaps";
+import { configureIsolatedExecute, disposeAllPluginExecute, disposePluginExecute, isolatedPluginRun } from "./pluginExecuteHost";
+import { PluginWorkshop } from "./pluginWorkshop";
+import { closeAppBox, configurePluginApps, configureWechatAppApi } from "./pluginApps";
+import { setupPluginProtocol } from "./pluginProtocol";
+import { emitPluginUiEvent, registerPluginUiIpc } from "./pluginUiBridge";
 import { augmentedPath } from "./envPath";
 import { createForkedAgentHost } from "./agentFork";
 import { allowRendererReload } from "./rendererCrash";
 import { reapMcpPids } from "./mcpReap";
 import { startCrashSupervisor, stopCrashSupervisor } from "./crashSupervisor";
-import { configureRemindToast, relayoutRemindToast, setRemindToastContentProtection, showNoticeToast } from "./remindToast";
+import { relayoutRemindToast, setRemindToastContentProtection, showNoticeToast } from "./remindToast";
 import { capturePetScreen, isPetScreenExcluded, reviveTransparentPetWindow, setPetScreenExcluded } from "./screenCapture";
 import { onScheduleEventsChanged, startScheduleReminders, stopScheduleReminders } from "./scheduleRemind";
 import {
@@ -68,32 +56,6 @@ import {
   stopWechatTodoSync,
   syncWechatTodosNow
 } from "./wechatTodoSync";
-import {
-  createSandboxPlugin,
-  uninstallPlugin,
-  listSandboxPluginEntries,
-  listLivePlugins,
-  migrateSandboxMcp,
-  readSandboxPluginForm,
-  patchSandboxPluginForm,
-  publishSandboxPlugin,
-  seedWorkbenchSandbox,
-  watchPublishQueue,
-  writeSandboxAsset,
-  writeThemePack,
-  readThemePack,
-  readLiveThemePack,
-  themeSoundDataUrl,
-  writeLayout,
-  readLayout,
-  sandboxAssetDataUrl,
-  liveAssetDataUrl,
-  exclusiveThemeEnabled,
-  resolveActiveTheme,
-  lockLiveTemplates,
-  setTemplateMetaRoot,
-  type SandboxPluginKind
-} from "./workbenchSandbox";
 
 app.commandLine.appendSwitch("autoplay-policy", "no-user-gesture-required");
 app.commandLine.appendSwitch("disable-renderer-backgrounding");
@@ -108,7 +70,6 @@ app.commandLine.appendSwitch(
 let mainWindow: BrowserWindow | null = null;
 let settingsWindow: BrowserWindow | null = null;
 let workbenchWindow: BrowserWindow | null = null;
-const WINDOW_SIZE = petWindowSize(1);
 const SETTINGS_WINDOW_SIZE = { width: 760, height: 520 };
 const WORKBENCH_WINDOW_SIZE = { width: 1100, height: 720 };
 const bootAt = Date.now();
@@ -175,46 +136,18 @@ async function bootstrap() {
       }
     }
   }
-  const sandboxDir = join(userDataDir, "workbench-sandbox");
-  mkdirSync(join(sandboxDir, ".storage"), { recursive: true });
-  const templateMetaDir = join(userDataDir, "plugin-meta");
-  setTemplateMetaRoot(templateMetaDir);
-  const oldMeta = join(sandboxDir, ".plugin-meta");
-  if (existsSync(oldMeta)) {
-    for (const name of readdirSync(oldMeta)) {
-      const from = join(oldMeta, name);
-      const to = join(templateMetaDir, name);
-      if (statSync(from).isFile() && !existsSync(to)) {
-        renameSync(from, to);
-      }
-    }
-  }
-  const workbenchSrc = join(__dirname, "../../resources/workbench");
-  const workbenchPacked = join(__dirname, "../resources/workbench");
-  const workbenchTemplateDir =
-    !app.isPackaged && existsSync(join(workbenchSrc, "plugins", "_template_theme", "theme.json"))
-      ? workbenchSrc
-      : workbenchPacked;
-  seedWorkbenchSandbox(workbenchTemplateDir, sandboxDir);
-  lockLiveTemplates(pluginsDir);
-  configurePluginHost({
-    storageDir: pluginStorageDir,
-    getMainWindow: () => mainWindow,
-    windowSize: WINDOW_SIZE,
-    getTheme: () => resolveActiveTheme(pluginsDir, settings.plugins.enabled),
-    getPluginsDir: () => pluginsDir,
-    getEnabled: () => settings.plugins.enabled,
-    onPanelLayout: () => relayoutRemindToast(),
-    onHostKvSet: onScheduleEventsChanged
+  setMainWindowGetter(() => mainWindow);
+  setupPluginProtocol({
+    pluginsDir,
+    isEnabled: (pluginId) => settings.plugins.enabled.includes(pluginId)
   });
-  configureRemindToast({
-    getPluginsDir: () => pluginsDir,
-    getEnabled: () => settings.plugins.enabled,
-    getTheme: () => resolveActiveTheme(pluginsDir, settings.plugins.enabled)
+  configurePluginApps({
+    storageDir: pluginStorageDir,
+    onHostKvSet: onScheduleEventsChanged
   });
   configureIsolatedExecute({
     storageDir: pluginStorageDir,
-    pluginsDir,
+    notify: capNotify,
     openExternal: openHostAppName,
     listApps: listHostApps,
     pick: (opts) => pickHostFiles(opts as Parameters<typeof pickHostFiles>[0], mainWindow)
@@ -224,14 +157,12 @@ async function bootstrap() {
   if (!existsSync(mcpPath)) {
     writeFileSync(mcpPath, `${JSON.stringify({ servers: [] }, null, 2)}\n`);
   }
-  migrateSandboxMcp(sandboxDir, mcpPath);
   const pushSettings = (): void => {
     for (const win of [mainWindow, settingsWindow, workbenchWindow]) {
       if (win && !win.isDestroyed()) {
         win.webContents.send("hoshi:settings-updated", settings);
       }
     }
-    notifyAppsChanged();
   };
   let agentBaseUrl = "";
   let authToken = "";
@@ -248,29 +179,17 @@ async function bootstrap() {
       pluginsDir,
       mcpPath,
       pathEnv: augmentedPath(),
-      storageDir: pluginStorageDir,
+      appVersion: app.getVersion(),
       mcpOwner: randomUUID()
     },
     hostCall: async (method, args) => {
-      if (method === "openExternal") return openHostAppName(args);
-      if (method === "listApps") return listHostApps();
-      if (method === "pickFiles") return pickHostFiles(args as Parameters<typeof pickHostFiles>[0], mainWindow);
       if (method === "isolatedRun") {
-        const body = (args ?? {}) as {
-          pluginId?: string;
-          mainPath?: string;
-          args?: Record<string, unknown>;
-          config?: Record<string, string>;
-        };
-        return isolatedPluginRun(String(body.pluginId ?? ""), String(body.mainPath ?? ""), body.args ?? {}, body.config ?? {});
-      }
-      if (method === "kv") {
-        const body = (args ?? {}) as { pluginId?: string; key?: string; value?: string };
-        const pluginId = String(body.pluginId ?? "");
-        const key = String(body.key ?? "");
-        notifyPluginKv(pluginId, key, String(body.value ?? ""));
-        onScheduleEventsChanged(pluginId, key);
-        return null;
+        const request = (args ?? {}) as IsolatedRunRequest;
+        const pending = isolatedPluginRun(request);
+        if (request.kind === "event" && request.event) {
+          emitPluginUiEvent(request.pluginId, request.event, request.payload);
+        }
+        return pending;
       }
       if (method === "notify") {
         const body = (args ?? {}) as { title?: unknown; body?: unknown };
@@ -294,10 +213,6 @@ async function bootstrap() {
     void host.applySettings(next);
     restartWechatTodoSync();
   };
-  setPluginRun((pluginId, args) => host.executeByPluginId(pluginId, args) as Promise<string>);
-  setCapShortcutFire((pluginId, args) => {
-    void host.executeByPluginId(pluginId, args);
-  });
   applySettings({ ...settings, voice: resolveWhisperVoice(settings.voice) });
 
   const characterStore = new CharacterStore({
@@ -361,24 +276,6 @@ async function bootstrap() {
   applyCharacter(characterStore.active());
   host.release();
 
-  const publishWatch = watchPublishQueue(sandboxDir, async (dirName) => {
-    const result = await publishSandboxPlugin({
-      sandboxDir,
-      pluginsDir,
-      mcpPath,
-      dirName,
-      settings
-    });
-    // 等待期间 applyCharacter 可能换掉了 settings：把启用状态合并进当前对象再保存。
-    const current = settings;
-    settings = {
-      ...current,
-      plugins: { ...current.plugins, enabled: result.enabled }
-    };
-    saveHoshiSettings(userDataDir, settings);
-    applySettings({ ...settings, voice: resolveWhisperVoice(settings.voice) });
-    pushSettings();
-  });
   session.defaultSession.setPermissionCheckHandler((_webContents, permission, _origin, details) => {
     if (permission !== "media") {
       return true;
@@ -468,15 +365,7 @@ async function bootstrap() {
   };
 
 
-  let themePreview: { bg: string; font: string; dialog: string; menu: string } | null = null;
-  const pushThemePreview = (): void => {
-    if (mainWindow && !mainWindow.isDestroyed()) {
-      mainWindow.webContents.send("hoshi:theme-preview", themePreview);
-    }
-  };
-
   const openWorkbenchWindow = async (): Promise<void> => {
-    seedWorkbenchSandbox(workbenchTemplateDir, sandboxDir);
     if (workbenchWindow && !workbenchWindow.isDestroyed()) {
       workbenchWindow.setAlwaysOnTop(false);
       workbenchWindow.show();
@@ -502,10 +391,6 @@ async function bootstrap() {
     workbenchWindow.setAlwaysOnTop(false);
     workbenchWindow.on("closed", () => {
       workbenchWindow = null;
-      if (themePreview) {
-        themePreview = null;
-        pushThemePreview();
-      }
       restorePet();
     });
     await workbenchWindow.loadFile(join(__dirname, "../renderer/workbench.html"));
@@ -514,6 +399,20 @@ async function bootstrap() {
     workbenchWindow.focus();
     parkPet();
   };
+
+  const workshop = new PluginWorkshop({
+    userDataDir,
+    pluginsDir,
+    appVersion: app.getVersion(),
+    getSettings: () => settings,
+    updateSettings: (next) => {
+      settings = resolveHoshiSettings(next);
+      saveHoshiSettings(userDataDir, settings);
+      applySettings({ ...settings, voice: resolveWhisperVoice(settings.voice) });
+      pushSettings();
+    },
+    disposePlugin: (pluginId) => disposePluginExecute(pluginId)
+  });
 
   const wake = new WakeService();
   const vad = new VadService();
@@ -528,7 +427,6 @@ async function bootstrap() {
     getWorkbenchWindow: () => workbenchWindow,
     userDataDir,
     pluginsDir,
-    sandboxDir,
     pluginStorageDir,
     mcpPath,
     databasePath,
@@ -543,15 +441,22 @@ async function bootstrap() {
     applySettings,
     openSettingsWindow,
     openWorkbenchWindow,
-    getThemePreview: () => themePreview,
-    setThemePreview: (next) => {
-      themePreview = next;
-    },
-    pushThemePreview,
     listMcpServers: () => host.listMcpServers() as Promise<Array<{ name: string; enabled?: boolean; connected?: boolean }>>,
     reloadMcp: () => host.reloadMcp(),
+    workshop,
     wake,
     vad
+  });
+
+  registerPluginUiIpc({
+    pluginsDir,
+    pluginStorageDir,
+    getSettings: () => settings,
+    getMainWindow: () => mainWindow,
+    getWorkbenchWindow: () => workbenchWindow,
+    notify: capNotify,
+    executePluginTool: (pluginId, toolId, args) =>
+      host.executePluginTool(pluginId, toolId, args) as Promise<string>
   });
 
 
@@ -611,9 +516,9 @@ async function bootstrap() {
     if (workbenchWindow && !workbenchWindow.isDestroyed()) {
       workbenchWindow.close();
     }
-    closePluginWindows();
+    closeAppBox();
+    disposeAllPluginExecute();
     void host.close();
-    publishWatch.close();
     app.quit();
   });
 }

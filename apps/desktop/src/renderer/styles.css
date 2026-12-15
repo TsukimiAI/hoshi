@@ -708,59 +708,46 @@ body {
   padding-left: 4px;
 }
 
-#sound-bar {
-  /*noinspection CssUnknownProperty*/
-  -webkit-app-region: no-drag;
-  pointer-events: auto;
-  position: absolute;
-  top: 10px;
-  right: 10px;
+.plugin-dock-panel {
   display: flex;
-  align-items: center;
-  gap: 6px;
-  padding: 5px 8px;
-  border-radius: 999px;
-  background: var(--hoshi-menu);
-  border: 1px solid rgba(115, 136, 220, 0.42);
-  box-shadow:
-    0 6px 16px rgba(72, 96, 160, 0.2),
-    inset 0 1px 0 rgba(255, 255, 255, 0.7);
-  z-index: 4;
+  flex-direction: column;
+  gap: 8px;
+  width: 300px;
+  max-height: 100%;
+  min-height: 0;
 }
 
-#sound-bar[hidden] {
+.plugin-dock-panel.hidden {
   display: none;
 }
 
-#sound-play {
-  border: none;
-  background: transparent;
-  color: #4a5aa0;
+.plugin-panel-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
   font-size: 13px;
-  width: 22px;
-  height: 22px;
-  padding: 0;
-  cursor: pointer;
-  line-height: 1;
+  font-weight: 650;
+  color: #2a3148;
 }
 
-#sound-vol {
-  -webkit-appearance: none;
-  appearance: none;
-  width: 64px;
-  height: 4px;
-  border-radius: 999px;
-  background: rgba(115, 136, 220, 0.3);
-  outline: none;
-  cursor: pointer;
+.plugin-panel-head button {
+  padding: 4px 10px;
+  font-size: 12px;
 }
 
-#sound-vol::-webkit-slider-thumb {
-  -webkit-appearance: none;
-  appearance: none;
-  width: 12px;
-  height: 12px;
-  border-radius: 50%;
-  background: #6f84d8;
-  cursor: pointer;
+#plugin-panel-body {
+  flex: 1;
+  min-height: 220px;
+  display: flex;
+  min-width: 0;
+}
+
+#plugin-panel-body iframe {
+  flex: 1;
+  width: 100%;
+  min-height: 220px;
+  border: 0;
+  border-radius: 10px;
+  background: transparent;
 }

@@ -332,6 +332,7 @@ export class AgentRuntime {
     };
     const kbRoute = knowledgeRoute(message);
     const canvasTools = tools.filter((tool) => tool.function.name.startsWith("canvas_"));
+    const pluginTools = tools.filter((tool) => tool.function.name.includes("__"));
     const sessionId = extra?.sessionId ?? body.sessionId;
     const visualOnly = isImageOnlyUserText(message);
     const imageRetrieval = images.length > 0 ? imageTurnRetrieval(message) : null;
@@ -626,7 +627,7 @@ export class AgentRuntime {
       if (canvasChoice.images) {
         updateCanvasTurn({ portraits: true });
       }
-      modelTools = canvasChoice.canvas ? canvasTools : [];
+      modelTools = [...(canvasChoice.canvas ? canvasTools : []), ...pluginTools];
       // 工作台的画布分支本来只留 canvas_ 工具；识图工具要额外放行，否则加了也会被 branch 覆盖。
       if (visionMount) {
         modelTools = [...modelTools, LOOK_AT_IMAGE_TOOL];
@@ -722,7 +723,9 @@ export class AgentRuntime {
         let pending: LlmMessage[] = messages;
         let canvasFailed = false;
         let canvasFailDetail = "";
-        const maxRounds = desk ? 2 : 2;
+        let usedPluginTool = false;
+        const maxRounds = desk ? 3 : 2;
+        const roundLimit = (): number => (desk && usedPluginTool ? maxRounds : 2);
         let mcpReadRetry = false;
         const pluginTimeoutMs = this.pluginTimeoutMs();
         const executeToolCalls = async function* (
@@ -950,7 +953,10 @@ export class AgentRuntime {
           }
           const toolCalls = desk
             ? complete.toolCalls.filter(
-                (call) => call.name.startsWith("canvas_") || call.name === "look_at_image"
+                (call) =>
+                  call.name.startsWith("canvas_") ||
+                  call.name === "look_at_image" ||
+                  call.name.includes("__")
               )
             : complete.toolCalls;
           if (toolCalls.length === 0) {
@@ -1006,9 +1012,12 @@ export class AgentRuntime {
             { role: "assistant", content: complete.content || null, tool_calls: assistantToolCalls }
           ];
           yield* executeToolCalls(toolCalls);
+          if (desk && toolCalls.some((call) => call.name.includes("__"))) {
+            usedPluginTool = true;
+          }
           pending = speakMessages;
           if (desk) {
-            if (canvasFailed && round + 1 < maxRounds) {
+            if (canvasFailed && round + 1 < roundLimit()) {
               pending = [
                 ...speakMessages,
                 {
@@ -1016,6 +1025,9 @@ export class AgentRuntime {
                   content: `画布结构不合格：${canvasFailDetail}。只改这些字段后再 canvas_set。禁止欢迎语和占位卡。`
                 }
               ];
+              continue;
+            }
+            if (usedPluginTool && round + 1 < maxRounds) {
               continue;
             }
             break;

@@ -21,7 +21,7 @@
         <button class="nav-btn" type="button" data-section="screen">屏幕捕捉</button>
         <button class="nav-btn" type="button" data-section="wechat">微信待办</button>
         <button class="nav-btn" type="button" data-section="telemetry">上报</button>
-        <button class="nav-btn" type="button" data-section="plugins">插件市场</button>
+        <button class="nav-btn" type="button" data-section="plugins">插件工坊</button>
       </aside>
       <section id="settings-main">
         <form id="settings-form">
@@ -674,9 +674,24 @@
             </div>
           </div>
           <div class="section hidden" data-section="plugins">
-            <h1>插件市场</h1>
-            <p class="section-lead">这里开关的是对话能调用的工具。启用后才出现该项自己的配置</p>
+            <h1>插件工坊</h1>
+            <p class="section-lead">从 TsukimiAI/hoshi-plugins 安装工具、界面和事件插件。只接受该仓库的插件目录或 PR 地址</p>
+            <div class="section-card">
+              <label>插件地址
+                <input id="workshop-url" type="text" placeholder="https://github.com/TsukimiAI/hoshi-plugins/tree/main/plugins/..." />
+              </label>
+              <div class="plugin-actions">
+                <button id="workshop-preview-btn" type="button">解析预览</button>
+                <button id="workshop-install-btn" type="button">安装</button>
+                <button id="workshop-refresh-btn" type="button">刷新工坊</button>
+              </div>
+              <p id="workshop-status" class="field-hint"></p>
+              <div id="workshop-preview"></div>
+            </div>
+            <h2 class="workshop-heading">已安装</h2>
             <div id="plugin-list"></div>
+            <h2 class="workshop-heading">官方目录</h2>
+            <div id="workshop-catalog"></div>
             <div class="plugin-actions">
               <button id="open-plugins-dir" type="button">打开插件目录</button>
               <button id="refresh-plugins" type="button">刷新</button>

@@ -36,3 +36,6 @@ docs/*.docx
 docs/*.doc
 docs/*.pdf
 personas/**/*unrestricted*
+
+# 独立仓库，不并入 hoshi
+/hoshi-plugins/

@@ -7,7 +7,7 @@ export type AgentStartConfig = {
   pluginsDir: string;
   mcpPath: string;
   pathEnv: string;
-  storageDir?: string;
+  appVersion?: string;
   mcpOwner?: string;
 };
 
@@ -18,7 +18,7 @@ export type AgentCallName =
   | "setActiveCharacter"
   | "characterDataStats"
   | "deleteCharacterData"
-  | "executeByPluginId"
+  | "executePluginTool"
   | "listMcpServers"
   | "reloadMcp"
   | "close";
@@ -53,7 +53,7 @@ export type AgentHost = {
   setActiveCharacter(info: unknown): Promise<unknown>;
   characterDataStats(id: string): Promise<unknown>;
   deleteCharacterData(id: string): Promise<unknown>;
-  executeByPluginId(pluginId: string, args: Record<string, unknown>): Promise<unknown>;
+  executePluginTool(pluginId: string, toolId: string, args: Record<string, unknown>): Promise<unknown>;
   listMcpServers(): Promise<unknown>;
   reloadMcp(): Promise<unknown>;
   close(): Promise<void>;
@@ -255,7 +255,7 @@ export function createAgentHost(input: {
     setActiveCharacter: (info) => call("setActiveCharacter", info),
     characterDataStats: (id) => call("characterDataStats", id),
     deleteCharacterData: (id) => call("deleteCharacterData", id),
-    executeByPluginId: (pluginId, args) => call("executeByPluginId", { pluginId, args }),
+    executePluginTool: (pluginId, toolId, args) => call("executePluginTool", { pluginId, toolId, args }),
     listMcpServers: () => call("listMcpServers", null),
     reloadMcp: () => call("reloadMcp", null),
     async close() {

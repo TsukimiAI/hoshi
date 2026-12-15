@@ -1,8 +1,6 @@
 import { utilityProcess, type UtilityProcess } from "electron";
-import { join, dirname } from "node:path";
-import { pluginKvGet, pluginKvSet } from "@hoshi/agent";
-import { allowPluginMediaPaths } from "./pluginCaps";
-import { pluginTemplateOf, type PluginTemplateKind } from "./workbenchSandbox";
+import { pluginKvGet, pluginKvSet, type IsolatedRunRequest } from "@hoshi/agent";
+import type { PluginPermission } from "@hoshi/shared";
 
 type PendingRun = {
   resolve: (value: string) => void;
@@ -10,38 +8,40 @@ type PendingRun = {
   timer: ReturnType<typeof setTimeout>;
 };
 
-const CTX_ALLOW: Record<PluginTemplateKind, Set<string>> = {
-  panel: new Set(["storage.get", "storage.set", "pick"]),
-  launcher: new Set(["listApps", "openExternal"]),
-  mcp: new Set(),
-  theme: new Set()
+const METHOD_PERMISSION: Record<string, PluginPermission> = {
+  "storage.get": "storage",
+  "storage.set": "storage",
+  notify: "notify",
+  openExternal: "openExternal",
+  listApps: "listApps",
+  pick: "pickFiles"
 };
 
 const workers = new Map<string, UtilityProcess>();
+const workerPermissions = new Map<string, PluginPermission[]>();
 const runs = new Map<string, PendingRun>();
-const pluginRoots = new Map<string, string>();
 let storageDir = "";
-let pluginsDir = "";
+let notifyHost: ((title: unknown, body: unknown) => void) | null = null;
 let openExternal: ((target: unknown) => Promise<string>) | null = null;
 let listApps: (() => Promise<unknown>) | null = null;
 let pickFiles: ((opts?: unknown) => Promise<string[]>) | null = null;
 
 export function configureIsolatedExecute(input: {
   storageDir: string;
-  pluginsDir: string;
+  notify: (title: unknown, body: unknown) => void;
   openExternal: (target: unknown) => Promise<string>;
   listApps: () => Promise<unknown>;
   pick: (opts?: unknown) => Promise<string[]>;
 }): void {
   storageDir = input.storageDir;
-  pluginsDir = input.pluginsDir;
+  notifyHost = input.notify;
   openExternal = input.openExternal;
   listApps = input.listApps;
   pickFiles = input.pick;
 }
 
 function workerPath(): string {
-  return join(__dirname, "pluginExecuteWorker.js");
+  return `${__dirname}/pluginExecuteWorker.js`;
 }
 
 function ensureWorker(pluginId: string): UtilityProcess {
@@ -65,17 +65,34 @@ function ensureWorker(pluginId: string): UtilityProcess {
   return child;
 }
 
-async function dispatchCtx(pluginId: string, method: string, params: Record<string, unknown>): Promise<unknown> {
-  const dir = pluginRoots.get(pluginId) ?? (pluginsDir ? join(pluginsDir, pluginId) : "");
-  const allow = CTX_ALLOW[dir ? pluginTemplateOf(dir) : "theme"];
-  if (!allow.has(method)) {
+function requirePermission(pluginId: string, method: string): PluginPermission {
+  const permission = METHOD_PERMISSION[method];
+  if (!permission) {
     throw new Error(`ctx 禁止 ${method}`);
   }
+  const declared = workerPermissions.get(pluginId) ?? [];
+  if (!declared.includes(permission)) {
+    throw new Error(`permission_denied:${permission}`);
+  }
+  return permission;
+}
+
+async function dispatchCtx(
+  pluginId: string,
+  method: string,
+  params: Record<string, unknown>
+): Promise<unknown> {
+  requirePermission(pluginId, method);
   if (method === "storage.get") {
     return storageDir ? pluginKvGet(storageDir, pluginId, String(params.key ?? "")) : null;
   }
   if (method === "storage.set") {
     if (storageDir) pluginKvSet(storageDir, pluginId, String(params.key ?? ""), params.value);
+    return null;
+  }
+  if (method === "notify") {
+    if (!notifyHost) throw new Error("宿主未提供 notify");
+    notifyHost(params.title, params.body);
     return null;
   }
   if (method === "openExternal") {
@@ -85,9 +102,7 @@ async function dispatchCtx(pluginId: string, method: string, params: Record<stri
   if (method === "listApps") return listApps ? listApps() : [];
   if (method === "pick") {
     if (!pickFiles) throw new Error("宿主未提供 pick");
-    const paths = await pickFiles(params.opts);
-    allowPluginMediaPaths(pluginId, Array.isArray(paths) ? paths.map(String) : []);
-    return paths;
+    return pickFiles(params.opts);
   }
   throw new Error(`未知 ctx: ${method}`);
 }
@@ -97,7 +112,11 @@ async function onWorkerMessage(pluginId: string, child: UtilityProcess, raw: unk
   if (msg.type === "ctx") {
     const callId = String(msg.callId ?? "");
     try {
-      const value = await dispatchCtx(pluginId, String(msg.method ?? ""), (msg.params as Record<string, unknown>) ?? {});
+      const value = await dispatchCtx(
+        pluginId,
+        String(msg.method ?? ""),
+        (msg.params as Record<string, unknown>) ?? {}
+      );
       child.postMessage({ type: "ctx-ok", callId, value });
     } catch (error) {
       child.postMessage({
@@ -119,13 +138,13 @@ async function onWorkerMessage(pluginId: string, child: UtilityProcess, raw: unk
 }
 
 export function disposePluginExecute(pluginId: string): void {
-  pluginRoots.delete(pluginId);
+  workerPermissions.delete(pluginId);
   const child = workers.get(pluginId);
   workers.delete(pluginId);
   try {
     child?.kill();
   } catch {
-    /* ignore */
+    /* 进程可能已经退出 */
   }
 }
 
@@ -133,25 +152,37 @@ export function disposeAllPluginExecute(): void {
   for (const id of [...workers.keys()]) disposePluginExecute(id);
 }
 
-export function isolatedPluginRun(
-  pluginId: string,
-  mainPath: string,
-  args: Record<string, unknown>,
-  config: Record<string, string>
-): Promise<string> {
-  const tpl = pluginTemplateOf(dirname(mainPath));
-  if (tpl === "panel" || tpl === "launcher") {
-    return Promise.resolve(JSON.stringify({ ok: true }));
-  }
-  const reqId = `${pluginId}:${Date.now()}-${Math.random().toString(36).slice(2, 8)}`;
-  pluginRoots.set(pluginId, dirname(mainPath));
+export function isolatedPluginRun(request: IsolatedRunRequest): Promise<string> {
+  const { pluginId } = request;
+  workerPermissions.set(pluginId, request.permissions);
   const child = ensureWorker(pluginId);
+  const reqId = `${pluginId}:${Date.now()}-${Math.random().toString(36).slice(2, 8)}`;
+  if (request.kind === "event") {
+    child.postMessage({
+      type: "runEvent",
+      reqId,
+      pluginId,
+      pluginPath: request.mainPath,
+      event: request.event,
+      payload: request.payload,
+      config: request.config
+    });
+    return Promise.resolve("");
+  }
   return new Promise((resolve, reject) => {
     const timer = setTimeout(() => {
       runs.delete(reqId);
       reject(new Error("插件执行超时"));
     }, 60_000);
     runs.set(reqId, { resolve, reject, timer });
-    child.postMessage({ type: "run", reqId, pluginPath: mainPath, args, config });
+    child.postMessage({
+      type: "runTool",
+      reqId,
+      pluginId,
+      pluginPath: request.mainPath,
+      toolId: request.toolId,
+      args: request.args ?? {},
+      config: request.config
+    });
   });
 }

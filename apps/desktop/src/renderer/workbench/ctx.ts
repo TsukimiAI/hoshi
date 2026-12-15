@@ -4,8 +4,6 @@ import type {
   DeskSession,
   DeskCanvasItem,
   DeskTurn,
-  LayoutNode,
-  PluginTemplateKind,
   Rail,
   WorkbenchApi
 } from "./types.js";
@@ -14,18 +12,7 @@ export const wb = (window as Window & { hoshi?: WorkbenchApi }).hoshi;
 export const s = {
   deskImageCache: new Map<string, string>(),
   rail: "desk" as Rail,
-  currentTemplate: "" as PluginTemplateKind | "",
-  layoutNodes: [] as LayoutNode[],
-  themePack: null as {
-    name: string;
-    description: string;
-    tokens: { bg: string; font: string; dialog: string; menu: string; sound: string };
-    sprites: Record<string, string>;
-  } | null,
-  themeSpriteTarget: "",
-  selectedNodeId: "",
   currentId: "",
-  sending: false,
   kbCollections: [] as KbCollection[],
   kbCollectionId: "",
   kbDocuments: [] as KbDocument[],
@@ -44,9 +31,9 @@ export const s = {
 };
 
 export const listEl = document.getElementById("plugin-list") as HTMLUListElement;
+export const pluginRailEl = document.getElementById("plugin-rail") as HTMLDivElement;
+export const pluginPanelEl = document.getElementById("plugin-panel") as HTMLDivElement;
 export const sideTitle = document.getElementById("side-title") as HTMLSpanElement;
-export const skinForm = document.getElementById("skin-form") as HTMLFormElement;
-export const shopHint = document.getElementById("shop-hint") as HTMLParagraphElement;
 export const connectPanel = document.getElementById("connect-panel") as HTMLDivElement;
 export const mcpListEl = document.getElementById("mcp-list") as HTMLUListElement;
 export const mcpTemplatesEl = document.getElementById("mcp-templates") as HTMLDivElement;
@@ -60,56 +47,9 @@ export const mcpFormErr = document.getElementById("mcp-form-err") as HTMLParagra
 export const mcpProbeBtn = document.getElementById("mcp-probe-btn") as HTMLButtonElement;
 export const mcpRevealBtn = document.getElementById("mcp-reveal-btn") as HTMLButtonElement;
 export const mcpProbeOut = document.getElementById("mcp-probe-out") as HTMLPreElement;
-export const skinName = document.getElementById("skin-name") as HTMLInputElement;
-export const skinDesc = document.getElementById("skin-desc") as HTMLInputElement;
-export const skinLabel = document.getElementById("skin-label") as HTMLInputElement;
-export const skinTitle = document.getElementById("skin-title") as HTMLInputElement;
-export const skinMultiple = document.getElementById("skin-multiple") as HTMLInputElement;
-export const skinFilterName = document.getElementById("skin-filter-name") as HTMLInputElement;
-export const skinFilterExt = document.getElementById("skin-filter-ext") as HTMLInputElement;
-export const skinMultipleRow = document.getElementById("skin-multiple-row") as HTMLLabelElement;
-export const skinFilterNameRow = document.getElementById("skin-filter-name-row") as HTMLLabelElement;
-export const skinFilterExtRow = document.getElementById("skin-filter-ext-row") as HTMLLabelElement;
-export const galleryEl = document.getElementById("gallery") as HTMLDivElement;
-export const themeEd = document.getElementById("theme-ed") as HTMLFormElement;
-export const themeName = document.getElementById("theme-name") as HTMLInputElement;
-export const themeDesc = document.getElementById("theme-desc") as HTMLInputElement;
-export const themePreviewBtn = document.getElementById("theme-preview") as HTMLButtonElement;
-export const themeRestoreBtn = document.getElementById("theme-restore") as HTMLButtonElement;
-export const themeSprites = document.getElementById("theme-sprites") as HTMLDivElement;
-export const themeBg = document.getElementById("theme-bg") as HTMLInputElement;
-export const themeDialog = document.getElementById("theme-dialog") as HTMLInputElement;
-export const themeMenu = document.getElementById("theme-menu") as HTMLInputElement;
-export const themeFont = document.getElementById("theme-font") as HTMLInputElement;
-export const canvasEd = document.getElementById("canvas-ed") as HTMLDivElement;
-export const canvasBoard = document.getElementById("canvas-board") as HTMLDivElement;
 export const sidebarEl = document.getElementById("sidebar") as HTMLElement;
-export const newBtn = document.getElementById("new-btn") as HTMLButtonElement;
-export const createMask = document.getElementById("create-mask") as HTMLDivElement;
-export const createBox = document.getElementById("create-box") as HTMLFormElement;
-export const newIdInput = document.getElementById("new-id") as HTMLInputElement;
-export const createErr = document.getElementById("create-err") as HTMLParagraphElement;
-export const newCancel = document.getElementById("new-cancel") as HTMLButtonElement;
-export const publishBtn = document.getElementById("publish-btn") as HTMLButtonElement;
 export const currentEl = document.getElementById("current-id") as HTMLSpanElement;
 export const wbNote = document.getElementById("wb-note") as HTMLParagraphElement;
-export const backBtn = document.getElementById("back-btn") as HTMLButtonElement;
-export const themeSound = document.getElementById("theme-sound") as HTMLInputElement;
-export const themeSoundPick = document.getElementById("theme-sound-pick") as HTMLButtonElement;
-export const themeSoundClear = document.getElementById("theme-sound-clear") as HTMLButtonElement;
-export const themeSoundPreview = document.getElementById("theme-sound-preview") as HTMLAudioElement;
-export const themeFile = document.getElementById("theme-file") as HTMLInputElement;
-export const themeSoundFile = document.getElementById("theme-sound-file") as HTMLInputElement;
-export const canvasTextBtn = document.getElementById("canvas-text") as HTMLButtonElement;
-export const canvasImageBtn = document.getElementById("canvas-image") as HTMLButtonElement;
-export const canvasDeco = document.getElementById("canvas-deco") as HTMLButtonElement;
-export const canvasDelete = document.getElementById("canvas-delete") as HTMLButtonElement;
-export const canvasSave = document.getElementById("canvas-save") as HTMLButtonElement;
-export const canvasFile = document.getElementById("canvas-file") as HTMLInputElement;
-export const previewMask = document.getElementById("preview-mask") as HTMLDivElement;
-export const previewTitle = document.getElementById("preview-title") as HTMLSpanElement;
-export const previewBody = document.getElementById("preview-body") as HTMLDivElement;
-export const previewClose = document.getElementById("preview-close") as HTMLButtonElement;
 export const kbPanel = document.getElementById("kb-panel") as HTMLDivElement;
 export const kbCollectionName = document.getElementById("kb-collection-name") as HTMLSpanElement;
 export const kbNewBtn = document.getElementById("kb-new-btn") as HTMLButtonElement;
@@ -168,40 +108,21 @@ export function bindIme(el: HTMLElement): void {
 }
 
 export function applyChrome(): void {
-  const shop = s.rail === "shop";
-  const skin = s.rail === "skin";
   const kb = s.rail === "kb";
   const connect = s.rail === "connect";
   const desk = s.rail === "desk";
-  const editingSkin = skin && Boolean(s.currentId);
-  const isTheme = s.currentTemplate === "theme";
-  const isPanelLauncher = s.currentTemplate === "panel" || s.currentTemplate === "launcher";
-  sideTitle.textContent = desk
-    ? "会话"
-    : shop
-      ? "工坊"
-      : skin
-        ? "模板"
-        : kb
-          ? "知识库"
-          : "连接";
-  sidebarEl.classList.toggle("rail-hidden", shop || skin || connect);
+  const plugin = s.rail.startsWith("plugin:");
+  sideTitle.textContent = desk ? "会话" : kb ? "知识库" : connect ? "连接" : "插件";
+  sidebarEl.classList.toggle("rail-hidden", connect || plugin);
   sidebarEl.classList.toggle("desk-wide", desk);
-  newBtn.hidden = shop || kb || connect || desk;
   kbNewBtn.hidden = !kb;
   deskNewBtn.hidden = !desk;
   deskScopeRow.hidden = !desk;
   kbNewRow.hidden = true;
-  backBtn.hidden = !editingSkin;
-  publishBtn.hidden = shop || kb || connect || desk || (skin && !s.currentId);
-  shopHint.hidden = !shop;
   connectPanel.hidden = !connect;
   kbPanel.hidden = !kb;
   deskPanel.hidden = !desk;
-  skinForm.hidden = !(editingSkin && isPanelLauncher);
-  galleryEl.hidden = !(shop || (skin && !s.currentId));
-  themeEd.hidden = !(editingSkin && isTheme);
-  canvasEd.hidden = !(editingSkin && isPanelLauncher);
+  pluginPanelEl.hidden = !plugin;
 }
 
 export function noteEl(text: string): HTMLParagraphElement {

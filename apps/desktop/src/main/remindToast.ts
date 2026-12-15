@@ -1,7 +1,7 @@
 import { BrowserWindow, ipcMain, screen } from "electron";
 import { existsSync } from "node:fs";
 import { join } from "node:path";
-import { getMainWindow, openAppBox } from "./pluginContrib";
+import { getMainWindow } from "./hostUtils";
 import { isPetScreenExcluded } from "./screenCapture";
 import { getAvatarScale, spriteRect } from "./petWindow";
 
@@ -19,11 +19,6 @@ let followWin: BrowserWindow | null = null;
 let pending: ToastItem | null = null;
 let ttlTimer: NodeJS.Timeout | null = null;
 let pageReady = false;
-let getPluginsDir: () => string = () => "";
-let getEnabled: () => string[] = () => [];
-let getTheme: () => { id: string; tokens: { bg: string; font: string; dialog: string; menu: string; sound: string } } | null =
-  () => null;
-
 function toastHtml(): string {
   const dist = join(__dirname, "../renderer/remind-toast.html");
   if (existsSync(dist)) return dist;
@@ -90,20 +85,13 @@ function ensureIpc(): void {
     if (!toastWin || event.sender !== toastWin.webContents) throw new Error("forbidden");
     hideToast();
   });
-  ipcMain.handle("hoshi:remind-toast-open-apps", (event) => {
-    if (!toastWin || event.sender !== toastWin.webContents) throw new Error("forbidden");
-    hideToast();
-    openAppBox(getPluginsDir(), getEnabled());
-  });
 }
 
 function pushPayload(): void {
   if (!toastWin || toastWin.isDestroyed() || !pageReady || !pending) return;
-  const tokens = getTheme()?.tokens ?? { bg: "#f5f5f7", font: "", dialog: "#1d1d1f", menu: "#ffffff", sound: "" };
   toastWin.webContents.send("hoshi:remind-toast", {
     title: pending.title,
-    body: pending.body,
-    tokens
+    body: pending.body
   });
   layoutToast();
   toastWin.setAlwaysOnTop(true, "floating");
@@ -143,10 +131,18 @@ function hideToast(): void {
   }
 }
 
-async function present(item: ToastItem): Promise<void> {
+async function present(item: ToastItem, attempt = 0): Promise<void> {
   const main = getMainWindow();
   if (!main || main.isDestroyed()) {
+    if (attempt < 20) {
+      pending = item;
+      setTimeout(() => {
+        if (pending === item) void present(item, attempt + 1);
+      }, 250).unref?.();
+      return;
+    }
     visible = false;
+    pending = null;
     return;
   }
   pending = item;
@@ -191,23 +187,21 @@ async function present(item: ToastItem): Promise<void> {
     hookFollow(main);
     layoutToast();
   } catch {
-    visible = false;
-    pending = null;
     if (toastWin && !toastWin.isDestroyed()) {
       toastWin.destroy();
     }
     toastWin = null;
+    pageReady = false;
+    if (attempt < 3) {
+      pending = item;
+      setTimeout(() => {
+        if (pending === item) void present(item, attempt + 1);
+      }, 300).unref?.();
+      return;
+    }
+    visible = false;
+    pending = null;
   }
-}
-
-export function configureRemindToast(input: {
-  getPluginsDir: () => string;
-  getEnabled: () => string[];
-  getTheme: () => { id: string; tokens: { bg: string; font: string; dialog: string; menu: string; sound: string } } | null;
-}): void {
-  getPluginsDir = input.getPluginsDir;
-  getEnabled = input.getEnabled;
-  getTheme = input.getTheme;
 }
 
 export function showingRemindEventId(): string {

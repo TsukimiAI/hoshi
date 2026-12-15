@@ -191,7 +191,10 @@ export function onScheduleEventsChanged(pluginId: string, key: string): void {
 }
 
 export function startScheduleReminders(input: { storageDir: string }): void {
-  stopScheduleReminders();
+  if (timer) {
+    clearInterval(timer);
+    timer = null;
+  }
   storageDir = input.storageDir;
   tickScheduleReminders();
   timer = setInterval(() => tickScheduleReminders(), TICK_MS);

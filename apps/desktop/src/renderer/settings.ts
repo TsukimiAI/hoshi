@@ -100,13 +100,20 @@ type FormSettings = {
   };
 };
 
+type PluginContributesView = {
+  tools: Array<{ id: string; description?: string }>;
+  ui: Array<{ id: string; slot: string; title: string; entry?: string }>;
+  events: string[];
+};
+
 type PluginMarketItem = {
   key: string;
   id: string;
   name: string;
   description: string;
   version: string;
-  source: "builtin" | "local";
+  author?: string;
+  source: "builtin" | "local" | "workshop";
   enabled: boolean;
   error?: string;
   settingsFields: Array<{
@@ -114,8 +121,74 @@ type PluginMarketItem = {
     label: string;
     type: "text" | "password" | "textarea";
     placeholder?: string;
+    required?: boolean;
+    secret?: boolean;
+    default?: string;
   }>;
   config: Record<string, string>;
+  permissions: string[];
+  contributes: PluginContributesView;
+  hoshi?: string;
+  preview?: boolean;
+  installRef?: string;
+  installedCommit?: string;
+  canRollback?: boolean;
+};
+
+type WorkshopCatalogItem = {
+  id: string;
+  name?: string;
+  description?: string;
+  author?: string;
+  version: string;
+  hoshi?: string;
+  permissions?: string[];
+  contributes?: Partial<PluginContributesView>;
+};
+
+type WorkshopInstalledRecord = {
+  id: string;
+  name: string;
+  version: string;
+  sourceUrl: string;
+  sourceRef: string;
+  commit: string;
+  preview: boolean;
+  installedAt: number;
+  permissions: string[];
+  rollback: Array<{ version: string; installedAt: number; commit: string }>;
+};
+
+type WorkshopPreviewCandidate = {
+  id: string;
+  manifest: {
+    id: string;
+    name: string;
+    description: string;
+    version: string;
+    author?: string;
+    permissions: string[];
+    contributes: PluginContributesView;
+    settings: Array<{ key: string; label: string; type: string; required?: boolean; secret?: boolean; default?: string }>;
+  };
+  commit: string;
+  sourceRef: string;
+  preview: boolean;
+};
+
+type WorkshopPreviewData = {
+  url: string;
+  commit: string;
+  sourceRef: string;
+  preview: boolean;
+  candidates: WorkshopPreviewCandidate[];
+};
+
+type WorkshopActionResult = {
+  ok: boolean;
+  error?: string;
+  autoEnabled?: boolean;
+  record?: { id: string; version: string; preview: boolean };
 };
 
 type WechatCheck = {
@@ -267,11 +340,21 @@ interface SettingsApi {
   removeLive2dDir?: (dir: string) => Promise<{ ok: boolean }>;
   clearLive2dDir?: () => Promise<{ ok: true }>;
   onSettingsUpdated: (handler: (settings: FormSettings) => void) => void;
-  getTheme?: () => Promise<{
-    tokens: { bg: string; font: string; dialog: string; menu: string; sound: string };
-  } | null>;
   listPlugins: () => Promise<{ plugins: PluginMarketItem[] }>;
   openPluginsDir: () => Promise<void>;
+  listWorkshopCatalog: () => Promise<{
+    plugins: WorkshopCatalogItem[];
+    fetchedAt: number;
+    fromCache: boolean;
+  }>;
+  listWorkshopInstalled: () => Promise<Record<string, WorkshopInstalledRecord>>;
+  previewWorkshopUrl: (
+    url: string
+  ) => Promise<{ ok: true; preview: WorkshopPreviewData } | { ok: false; error: string }>;
+  installWorkshopPlugin: (url: string) => Promise<WorkshopActionResult>;
+  updateWorkshopPlugin: (pluginId: string) => Promise<WorkshopActionResult>;
+  rollbackWorkshopPlugin: (pluginId: string) => Promise<WorkshopActionResult>;
+  uninstallWorkshopPlugin: (pluginId: string) => Promise<{ ok: boolean; error?: string }>;
   listMemories: () => Promise<{ memories: MemoryItem[] }>;
   getUsage: () => Promise<UsageSummary>;
   deleteMemory: (id: string) => Promise<void>;
@@ -713,10 +796,179 @@ async function bootstrapSettings() {
     paintAvatar(settings.appearance);
   };
 
-  const loadPlugins = async (): Promise<void> => {
-    const data = await hoshi.listPlugins();
-    renderPlugins(data.plugins);
+  let workshopBusy = false;
+  const workshopStatus = document.getElementById("workshop-status") as HTMLParagraphElement | null;
+  const setWorkshopStatus = (message: string): void => {
+    if (workshopStatus) {
+      workshopStatus.textContent = message;
+    }
   };
+  const loadPlugins = async (): Promise<void> => {
+    const [data, installed, catalog] = await Promise.all([
+      hoshi.listPlugins(),
+      hoshi.listWorkshopInstalled().catch(() => ({}) as Record<string, WorkshopInstalledRecord>),
+      hoshi
+        .listWorkshopCatalog()
+        .catch(() => ({ plugins: [] as WorkshopCatalogItem[], fetchedAt: 0, fromCache: false }))
+    ]);
+    renderPlugins(data.plugins, installed);
+    renderWorkshopCatalog(catalog.plugins, installed);
+  };
+  const refreshWorkshopCards = async (): Promise<void> => {
+    try {
+      await loadPlugins();
+    } catch {
+      // 错误由列表各自读取时忽略
+    }
+    window.setTimeout(() => void loadPlugins().catch(() => undefined), 350);
+  };
+  let lastPreviewUrl = "";
+  const clearWorkshopPreview = (): void => {
+    lastPreviewUrl = "";
+    const box = document.getElementById("workshop-preview");
+    if (box) {
+      box.innerHTML = "";
+    }
+  };
+  const runWorkshopAction = async (
+    busyText: string,
+    action: () => Promise<WorkshopActionResult | { ok: boolean; error?: string }>,
+    successText: (result: { autoEnabled?: boolean; record?: { id: string; version: string; preview: boolean } }) => string
+  ): Promise<void> => {
+    if (workshopBusy) return;
+    workshopBusy = true;
+    setWorkshopStatus(busyText);
+    try {
+      const result = await action();
+      if (!result.ok) {
+        setWorkshopStatus(result.error || "操作失败");
+        return;
+      }
+      setWorkshopStatus(successText(result as { autoEnabled?: boolean; record?: { id: string; version: string; preview: boolean } }));
+      await refreshWorkshopCards();
+    } catch (error) {
+      setWorkshopStatus(error instanceof Error ? error.message : "操作失败");
+    } finally {
+      workshopBusy = false;
+    }
+  };
+  const installWorkshopUrl = async (url: string): Promise<void> => {
+    const raw = url.trim();
+    if (!raw) {
+      setWorkshopStatus("请先粘贴插件地址");
+      return;
+    }
+    await runWorkshopAction(
+      "安装中…",
+      () => hoshi.installWorkshopPlugin(raw),
+      (result) => {
+        const name = result.record ? `${result.record.id} ${result.record.version}` : "插件";
+        return result.autoEnabled
+          ? `已安装 ${name} 并启用`
+          : `已安装 ${name}，请填写下方必填配置后再启用`;
+      }
+    );
+    clearWorkshopPreview();
+  };
+  const previewWorkshop = async (): Promise<void> => {
+    const input = document.getElementById("workshop-url") as HTMLInputElement | null;
+    const raw = input ? input.value.trim() : "";
+    if (!raw) {
+      setWorkshopStatus("请先粘贴插件地址");
+      return;
+    }
+    if (workshopBusy) return;
+    workshopBusy = true;
+    setWorkshopStatus("解析中…");
+    try {
+      const result = await hoshi.previewWorkshopUrl(raw);
+      if (!result.ok) {
+        clearWorkshopPreview();
+        setWorkshopStatus(result.error || "解析失败");
+        return;
+      }
+      lastPreviewUrl = result.preview.url || raw;
+      renderWorkshopPreview(result.preview);
+      setWorkshopStatus(
+        result.preview.preview
+          ? `已解析预览版 ${result.preview.sourceRef}（${result.preview.commit.slice(0, 7)}）`
+          : `已解析 ${result.preview.sourceRef}（${result.preview.commit.slice(0, 7)}）`
+      );
+    } catch (error) {
+      clearWorkshopPreview();
+      setWorkshopStatus(error instanceof Error ? error.message : "解析失败");
+    } finally {
+      workshopBusy = false;
+    }
+  };
+  document.getElementById("workshop-preview-btn")?.addEventListener("click", () => {
+    void previewWorkshop();
+  });
+  document.getElementById("workshop-install-btn")?.addEventListener("click", () => {
+    const input = document.getElementById("workshop-url") as HTMLInputElement | null;
+    void installWorkshopUrl(input ? input.value : "");
+  });
+  document.getElementById("workshop-refresh-btn")?.addEventListener("click", async () => {
+    setWorkshopStatus("刷新中…");
+    try {
+      await loadPlugins();
+      setWorkshopStatus("已刷新");
+    } catch (error) {
+      setWorkshopStatus(error instanceof Error ? error.message : "刷新失败");
+    }
+  });
+  const handleWorkshopClick = (event: MouseEvent): void => {
+    const target = event.target as HTMLElement | null;
+    const button = target?.closest("button") as HTMLButtonElement | null;
+    if (!button) return;
+    const installUrl = button.dataset.workshopInstallUrl;
+    if (installUrl) {
+      void installWorkshopUrl(installUrl);
+      return;
+    }
+    const updateId = button.dataset.pluginUpdate;
+    if (updateId) {
+      void runWorkshopAction(
+        "更新中…",
+        () => hoshi.updateWorkshopPlugin(updateId),
+        (result) => {
+          const name = result.record ? `${result.record.id} ${result.record.version}` : updateId;
+          return result.autoEnabled ? `已更新 ${name}` : `已更新 ${name}，请填写必填配置`;
+        }
+      );
+      return;
+    }
+    const rollbackId = button.dataset.pluginRollback;
+    if (rollbackId) {
+      void runWorkshopAction(
+        "回滚中…",
+        () => hoshi.rollbackWorkshopPlugin(rollbackId),
+        (result) => {
+          const name = result.record ? `${result.record.id} ${result.record.version}` : rollbackId;
+          return `已回滚到 ${name}`;
+        }
+      );
+      return;
+    }
+    const uninstallId = button.dataset.pluginUninstall;
+    if (uninstallId) {
+      if (!window.confirm(`卸载插件 ${uninstallId}？配置也会一起删除`)) return;
+      void runWorkshopAction(
+        "卸载中…",
+        () => hoshi.uninstallWorkshopPlugin(uninstallId),
+        () => "已卸载"
+      );
+    }
+  };
+  document.getElementById("plugin-list")?.addEventListener("click", handleWorkshopClick);
+  document.getElementById("workshop-catalog")?.addEventListener("click", handleWorkshopClick);
+  document.getElementById("workshop-preview")?.addEventListener("click", (event) => {
+    const target = event.target as HTMLElement | null;
+    const button = target?.closest("button[data-workshop-install-url]") as HTMLButtonElement | null;
+    if (button) {
+      void installWorkshopUrl(button.dataset.workshopInstallUrl || lastPreviewUrl);
+    }
+  });
 
   const loadMemories = async (): Promise<void> => {
     const listFn = hoshi.listMemories;
@@ -1567,13 +1819,7 @@ async function bootstrapSettings() {
   });
 
   const paintTheme = async (): Promise<void> => {
-    const theme = hoshi.getTheme ? await hoshi.getTheme() : null;
-    const tokens = theme?.tokens;
     const root = document.documentElement;
-    root.style.setProperty("--hoshi-bg", tokens?.bg || "#f4f6fb");
-    root.style.setProperty("--hoshi-font", tokens?.font || '-apple-system, BlinkMacSystemFont, "Segoe UI", sans-serif');
-    root.style.setProperty("--hoshi-dialog", tokens?.dialog || "#ffffff");
-    root.style.setProperty("--hoshi-menu", tokens?.menu || "#ffffff");
     let wallpaper = "";
     if (lastSettings?.appearance.wallpaper && hoshi.getWallpaper) {
       wallpaper = await hoshi.getWallpaper();

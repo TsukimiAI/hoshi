@@ -63,12 +63,7 @@ export interface AgentServerConfig {
   pluginsDir: string;
   mcpPath: string;
   pathEnv: string;
-  storageDir?: string;
-  onPluginKvSet?: (pluginId: string, key: string, value: string) => void;
-  openExternal?: (target: string) => Promise<string>;
-  listApps?: () => Promise<import("./plugins/types").HostAppInfo[]>;
-  pickFiles?: (opts?: import("./plugins/types").PluginPickOpts) => Promise<string[]>;
-  pluginCaps?: import("./plugins/registry").PluginRuntimeCaps;
+  appVersion?: string;
   isolatedRun?: import("./plugins/registry").IsolatedRunFn;
   mcpOwner?: string;
   onMcpPids?: (pids: number[]) => void;
@@ -82,18 +77,10 @@ export function createAgentServer(config: AgentServerConfig) {
     name: persona.name,
     userTitle: NEUTRAL_USER_TITLE
   };
-  const plugins = new PluginRegistry(
-    config.pluginsDir,
-    config.storageDir,
-    config.onPluginKvSet,
-    config.openExternal,
-    config.listApps,
-    config.pickFiles,
-    config.pluginCaps,
-    config.isolatedRun
-  );
+  const plugins = new PluginRegistry(config.pluginsDir, config.isolatedRun);
   const mcp = new McpPluginHost(config.mcpPath, config.pathEnv, config.mcpOwner ?? "", config.onMcpPids);
   let lastSettings: HoshiSettings = { ...DEFAULT_HOSHI_SETTINGS };
+  let appReadyEmitted = false;
   plugins.reload(lastSettings);
   const db = openDatabase(config.databasePath);
   migrateDb(db);
@@ -273,6 +260,10 @@ export function createAgentServer(config: AgentServerConfig) {
     }
     knowledgeService.applySettings(settings.knowledge);
     plugins.reload(settings);
+    if (!appReadyEmitted) {
+      appReadyEmitted = true;
+      plugins.emit("app.ready", { version: config.appVersion ?? "0.0.0" });
+    }
     void mcp.reload();
     runtime.setReferenceSites(settings.chat.referenceSites);
     runtime.setShowParenText(settings.presentation.showParenText !== false);
@@ -468,7 +459,8 @@ export function createAgentServer(config: AgentServerConfig) {
     close: () => {
       mcp.stop();
     },
-    executeByPluginId: (pluginId: string, args: Record<string, unknown>) => plugins.executeByPluginId(pluginId, args),
+    executePluginTool: (pluginId: string, toolId: string, args: Record<string, unknown>) =>
+      plugins.executePluginTool(pluginId, toolId, args),
     listMcpServers: () => mcp.snapshot(),
     reloadMcp: () => mcp.reload()
   };

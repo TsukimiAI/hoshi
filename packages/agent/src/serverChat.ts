@@ -201,6 +201,7 @@ export async function handleChat(
             ? { historyIndex: lookback.historyIndex, images: lookbackImages }
             : undefined,
         workspace: desk ? "desk" : undefined,
+        emitEvent: (event, payload) => ctx.plugins.emit(event, payload),
         commitCanvas: desk
           ? async ({ turnId, sessionId: sid, userMessageId, steps }) => {
               await ctx.canvasHost.flushPortraits(sid);

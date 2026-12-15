@@ -30,5 +30,6 @@ export {
   type WechatDiagnostic
 } from "./wechat/diagnose";
 export { sanitizeOpenTarget } from "./plugins/registry";
+export type { IsolatedRunRequest, IsolatedRunFn } from "./plugins/types";
 export { ensureWhisperModel } from "./voice/whisper";
 export { encodePcm16MonoWav } from "./audio/wav";
