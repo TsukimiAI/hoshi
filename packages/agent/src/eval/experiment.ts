@@ -12,6 +12,7 @@ import { migrateDb } from "../storage/db";
 import { runLiveEval } from "../memory/eval/live";
 import { scoreInjectEmbedded, scoreRouter, skippedMetric } from "./evaluators";
 import { withEvalSink } from "./ingest";
+import { buildLatestKb, loadEvalLabels } from "./labels";
 import { loadInjectDataset, loadKbCorpus, loadKbQrels, loadRouterDataset } from "./load";
 import {
   EVAL_EMBEDDING_MODEL,
@@ -99,6 +100,12 @@ export async function runExperiment(tier: EvalTier): Promise<ExperimentRecord> {
 
   if (tier !== "live") {
     return record;
+  }
+
+  const labels = await loadEvalLabels();
+  const latestKb = labels?.filter((item) => item.kind === "kb") ?? [];
+  if (labels) {
+    process.stdout.write(`最新检索=${latestKb.length}\n`);
   }
 
   const apiKey = resolveApiKey();
@@ -290,5 +297,34 @@ export async function runExperiment(tier: EvalTier): Promise<ExperimentRecord> {
     failures.push({ id: "ragas", metric: "ragas", reason: skip });
   }
   db.close();
+
+  if (latestKb.length > 0) {
+    if (!vecAvailable()) {
+      cases.push({
+        id: "kb-latest",
+        suite: "kb-latest",
+        status: "failed",
+        assertions: [{ name: "hit", passed: false, detail: "sqlite-vec unavailable" }]
+      });
+    } else {
+      const built = buildLatestKb(latestKb);
+      const latest = await runKbEval({
+        embedding,
+        settings: pinnedKnowledgeSettings(),
+        documents: built.documents,
+        cases: built.cases,
+        topK: EVAL_SEARCH_PIN.topK
+      });
+      const emptyIds = new Set(built.cases.filter((item) => item.expectEmpty).map((item) => item.id));
+      for (const row of latest.rows) {
+        cases.push({
+          id: row.id,
+          suite: "kb-latest",
+          status: row.passed ? "passed" : "failed",
+          assertions: [{ name: emptyIds.has(row.id) ? "false_hit" : "hit", passed: row.passed, detail: row.detail }]
+        });
+      }
+    }
+  }
   return record;
 }

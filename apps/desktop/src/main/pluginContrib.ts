@@ -621,16 +621,16 @@ function pluginSlotsOf(pluginId: string): {
 }
 
 let wechatAppApi: {
-  baseUrl: string;
-  token: string;
+  getBaseUrl: () => string;
+  getToken: () => string;
   sync: (force: boolean) => Promise<unknown>;
 } | null = null;
 let wechatAppIpc = false;
 
 /** agent server 起来后才能拿到 baseUrl/token，这里晚绑定。 */
 export function configureWechatAppApi(input: {
-  baseUrl: string;
-  token: string;
+  getBaseUrl: () => string;
+  getToken: () => string;
   sync: (force: boolean) => Promise<unknown>;
 }): void {
   wechatAppApi = input;
@@ -656,11 +656,15 @@ function ensureWechatAppIpc(): void {
     if (route === "/v1/wechat/sync" && method === "POST") {
       return wechatAppApi.sync(body.force === true);
     }
-    const response = await fetch(`${wechatAppApi.baseUrl}${route}`, {
+    const baseUrl = wechatAppApi.getBaseUrl();
+    if (!baseUrl) {
+      throw new Error("agent 未就绪");
+    }
+    const response = await fetch(`${baseUrl}${route}`, {
       method,
       headers: {
         "Content-Type": "application/json",
-        Authorization: `Bearer ${wechatAppApi.token}`
+        Authorization: `Bearer ${wechatAppApi.getToken()}`
       }
     });
     return (await response.json()) as unknown;

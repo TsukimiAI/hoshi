@@ -39,10 +39,25 @@ class FakeLlm {
   async *streamChat(
     messages: ChatMessage[],
     _signal?: unknown,
-    options?: { enableSearch?: boolean }
+    options?: { enableSearch?: boolean; tools?: Array<{ function?: { name?: string } }> }
   ) {
     this.lastStreamMessages = messages;
     this.lastStreamEnableSearch = options?.enableSearch;
+    if (options?.tools && options.tools.length > 0) {
+      // 规划轮流式：走和 completeChat 同一套桩，先出正文再交出 tool_calls。
+      const result = await this.completeChat(messages, options.tools);
+      const content = result.content ?? "";
+      if (content) {
+        yield { kind: "delta" as const, text: content };
+      }
+      if (result.usage) {
+        yield { kind: "usage" as const, usage: result.usage };
+      }
+      if (result.toolCalls.length > 0) {
+        yield { kind: "toolCalls" as const, calls: result.toolCalls };
+      }
+      return;
+    }
     for (const chunk of this.chunks) {
       yield { kind: "delta" as const, text: chunk };
     }
@@ -292,6 +307,67 @@ describe("AgentRuntime", () => {
       event: "sentence",
       data: { text: "查到了。", emotion: "normal", index: 0 }
     });
+  });
+
+  it("规划轮流式：先说话再调工具，工具结果仍会补最终回答", async () => {
+    const llm = new FakeLlm(["查到了，晴。"], {
+      content: "稍等，我看看。",
+      toolCalls: [{ id: "call_1", name: "web_search", argumentsJson: "{\"queries\":[\"上海天气\"]}" }]
+    });
+    let round = 0;
+    const original = llm.completeChat.bind(llm);
+    llm.completeChat = async (messages, tools = []) => {
+      round += 1;
+      if (round === 1) {
+        return original(messages, tools);
+      }
+      return { content: "", toolCalls: [] };
+    };
+    const runtime = new AgentRuntime({
+      persona: createPersona(),
+      llm: llm as never,
+      plugins: {
+        tools: () => [
+          {
+            type: "function",
+            function: { name: "web_search", description: "search", parameters: { type: "object", properties: {} } }
+          }
+        ],
+        execute: async () => "晴"
+      }
+    });
+    const sentences: string[] = [];
+    for await (const event of runtime.chat({ message: "搜一下 BLG 冠军皮肤", history: [] })) {
+      if (event.event === "sentence") {
+        sentences.push(event.data.text);
+      }
+    }
+    expect(sentences).toEqual(["稍等，我看看。", "查到了，晴。"]);
+  });
+
+  it("闲聊时即使挂着工具也跳过规划轮", async () => {
+    const llm = new FakeLlm(["晚安。"], { content: "不该被用到。", toolCalls: [] });
+    const runtime = new AgentRuntime({
+      persona: createPersona(),
+      llm: llm as never,
+      plugins: {
+        tools: () => [
+          {
+            type: "function",
+            function: { name: "mcp_read_file", description: "read", parameters: { type: "object", properties: {} } }
+          }
+        ],
+        execute: async () => ""
+      }
+    });
+    const sentences: string[] = [];
+    for await (const event of runtime.chat({ message: "晚安", history: [] })) {
+      if (event.event === "sentence") {
+        sentences.push(event.data.text);
+      }
+    }
+    expect(llm.completeChatCalls).toBe(0);
+    expect(sentences).toEqual(["晚安。"]);
   });
 
   it("工作台规划模型不调用工具时，用原问句补一次检索", async () => {

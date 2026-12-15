@@ -6,6 +6,7 @@ import { join } from "node:path";
 import { EMOTIONS, DEFAULT_HOSHI_SETTINGS, type AgentEvent, type ChatMessage, type Emotion } from "@hoshi/shared";
 import { beginTrace, createTelemetry, setTelemetrySink } from "@hoshi/telemetry";
 import { runSessionChat, whenMemoryExtractIdle } from "../chatTurn";
+import { whenCompactionIdle } from "../sessionContext";
 import type { EmbeddingProvider } from "../knowledge/embedding";
 import { KnowledgeService } from "../knowledge/service";
 import { KnowledgeToolHost } from "../knowledge/tool";
@@ -16,6 +17,7 @@ import { migrateDb } from "../storage/db";
 import { MemoryRepo } from "../storage/memoryRepo";
 import { SessionRepo } from "../storage/sessionRepo";
 import { AgentRuntime } from "../runtime";
+import { loadEvalLabels, turnLabels } from "./labels";
 import { loadKbCorpus } from "./load";
 import { pinnedKnowledgeSettings, resolveApiKey, resolveBaseUrl, resolveChatModel } from "./settings";
 import type { CaseAssertion, CaseResult, ExperimentRecord, TurnEvidence } from "./types";
@@ -264,7 +266,8 @@ function evidenceOf(
 async function runOne(
   evalCase: TurnCase,
   llm: OpenAiCompatClient,
-  experimentId: string
+  experimentId: string,
+  suite: CaseResult["suite"] = "turns"
 ): Promise<CaseResult> {
   const db = new DatabaseSync(":memory:", { allowExtension: true });
   migrateDb(db);
@@ -278,7 +281,7 @@ async function runOne(
     if (title && !doc) {
       return {
         id: evalCase.id,
-        suite: "turns",
+        suite,
         status: "error",
         assertions: [{ name: "error", passed: false, detail: `缺少语料 ${title}` }]
       };
@@ -299,7 +302,7 @@ async function runOne(
     if (!names.includes("search_knowledge") || !names.includes("web_search")) {
       return {
         id: evalCase.id,
-        suite: "turns",
+        suite,
         status: "error",
         assertions: [{ name: "error", passed: false, detail: "未启用" }]
       };
@@ -330,6 +333,7 @@ async function runOne(
         turnEvents.push(event);
       }
       await whenMemoryExtractIdle();
+      await whenCompactionIdle();
       history = [
         ...history,
         { role: "user", content: message },
@@ -343,7 +347,7 @@ async function runOne(
     const failed = assertions.some((row) => !row.passed);
     return {
       id: evalCase.id,
-      suite: "turns",
+      suite,
       status: failed ? "failed" : "passed",
       assertions,
       evidence: evidenceOf(events, memories, reply, started, frame.traceId, 1)
@@ -352,7 +356,7 @@ async function runOne(
     const detail = error instanceof Error ? error.message : String(error);
     return {
       id: evalCase.id,
-      suite: "turns",
+      suite,
       status: "error",
       assertions: [{ name: "error", passed: false, detail }]
     };
@@ -410,6 +414,11 @@ async function publishTurns(run: () => Promise<CaseResult[]>): Promise<CaseResul
 
 export async function runTurnEval(): Promise<ExperimentRecord> {
   const dataset = loadTurnDataset();
+  const labels = await loadEvalLabels();
+  const latest = labels ? turnLabels(labels) : [];
+  if (labels) {
+    process.stdout.write(`最新守门=${latest.length}\n`);
+  }
   const apiKey = resolveApiKey();
   const chatModel = resolveChatModel();
   const experimentId = `eval-${randomUUID()}`;
@@ -429,12 +438,18 @@ export async function runTurnEval(): Promise<ExperimentRecord> {
           model: chatModel
         });
         const rows: CaseResult[] = [];
-        for (const item of dataset.cases) {
+        const grade = async (item: TurnCase, suite: CaseResult["suite"]): Promise<void> => {
           const attempts: CaseResult[] = [];
           for (let i = 0; i < TURN_REPEAT; i += 1) {
-            attempts.push(await runOne(item, client, experimentId));
+            attempts.push(await runOne(item, client, experimentId, suite));
           }
           rows.push(combineRepeats(attempts));
+        };
+        for (const item of dataset.cases) {
+          await grade(item, "turns");
+        }
+        for (const item of latest) {
+          await grade(item, "turns-latest");
         }
         return rows;
       })

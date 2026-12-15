@@ -27,8 +27,8 @@ export type VoiceServerMessage =
   | { type: "audio_end"; scope: VoiceScope; index: number }
   | { type: "audio_skip"; scope: VoiceScope; index: number }
   | { type: "turn_done"; scope: VoiceScope; reason: "done" | "barge" | "error" }
-  /** fatal=live 表示实时语音没能起来（缺 Key / 建连失败），客户端应该退出实时模式。 */
-  | { type: "error"; message: string; scope?: VoiceScope; fatal?: "live" };
+  /** fatal=live 表示实时语音没能起来（缺 Key / 建连失败），客户端应该退出实时模式。source=asr 只是识别失败，不要停合成。 */
+  | { type: "error"; message: string; scope?: VoiceScope; fatal?: "live"; source?: "asr" };
 
 export type VoiceAsrKind = "fun-asr" | "whisper";
 
@@ -57,4 +57,35 @@ export function stripWakeKeyword(text: string, keyword: string): string {
     return "";
   }
   return rest.replace(LEADING_PUNCT, "").trim();
+}
+
+export interface WakeHintState {
+  keyword: string;
+  seen: number;
+}
+
+/**
+ * 唤醒提示只覆盖接下来两句终稿。只喊了名字不开轮，提示留着；
+ * 开头对上并且还有别的话就剥掉并清掉。两句都不是开头，第二句之后清掉。
+ */
+export function applyWakeHint(
+  text: string,
+  state: WakeHintState
+): { text: string; keyword: string; seen: number; drop: boolean } {
+  const body = text.trim();
+  const keyword = state.keyword.trim();
+  if (!keyword) {
+    return { text: body, keyword: "", seen: 0, drop: false };
+  }
+  const matched = body.startsWith(keyword);
+  const next = matched ? stripWakeKeyword(body, keyword) : body;
+  const seen = state.seen + 1;
+  if (matched && !next) {
+    const keep = seen < 2;
+    return { text: "", keyword: keep ? keyword : "", seen: keep ? seen : 0, drop: true };
+  }
+  if (matched || seen >= 2) {
+    return { text: next, keyword: "", seen: 0, drop: false };
+  }
+  return { text: body, keyword, seen, drop: false };
 }

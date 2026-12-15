@@ -238,9 +238,14 @@ export async function* runSessionChat(input: {
     return;
   }
 
-  const unacked = await memoryRepo.listUnacked(2);
   const retrieveStarted = Date.now();
-  const injectItems = await memoryRepo.retrieveForInject(message);
+  const [unacked, injectItems, emotionState] = await Promise.all([
+    memoryRepo.listUnacked(2),
+    memoryRepo.retrieveForInject(message),
+    Promise.resolve()
+      .then(() => repo.getEmotionState(sessionId))
+      .catch((): EmotionStateSnapshot | null => null)
+  ]);
   recordSpan({ name: "memory_retrieve", startedAt: retrieveStarted, ok: true, n: injectItems.length });
   if (shareScenes() && injectItems.length > 0) {
     recordReplay({
@@ -255,12 +260,6 @@ export async function* runSessionChat(input: {
     text: item.meta?.source === "knowledge" ? item.text : renderUserTitle(item.text, userTitle),
     meta: item.meta
   }));
-  let emotionState: EmotionStateSnapshot | null = null;
-  try {
-    emotionState = await repo.getEmotionState(sessionId);
-  } catch {
-    emotionState = null;
-  }
   try {
     for await (const event of runtime.chat(runtimeBody, {
       longTermMemories: intervalId ? [] : renderedMemories,

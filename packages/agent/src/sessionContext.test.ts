@@ -2,7 +2,7 @@ import { describe, expect, it } from "vitest";
 import { DatabaseSync } from "node:sqlite";
 import type { ChatSettings } from "@hoshi/shared";
 import type { OpenAiCompatClient } from "./llm/openai";
-import { buildSessionContext } from "./sessionContext";
+import { buildSessionContext, whenCompactionIdle } from "./sessionContext";
 import { migrateDb } from "./storage/db";
 import { SessionRepo } from "./storage/sessionRepo";
 
@@ -41,6 +41,7 @@ describe("buildSessionContext", () => {
     const blob = JSON.stringify(context.history);
     expect(blob).not.toContain("烤肉");
     expect(blob).toContain("第二句普通的");
+    await whenCompactionIdle();
     const left = await repo.listMessages(session.id);
     expect(left.some((item) => item.intervalId === "iv-1" && item.content.includes("烤肉"))).toBe(true);
   });

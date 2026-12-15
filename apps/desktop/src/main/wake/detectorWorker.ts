@@ -1,6 +1,7 @@
 import { parentPort, workerData } from "node:worker_threads";
 import { readFileSync } from "node:fs";
 import { join } from "node:path";
+import { WakeAgc } from "./agc";
 import { loadSherpa, WAKE_SAMPLE_RATE, WAKE_WINDOW_SIZE, type SherpaKeywordSpotter, type SherpaStream, type SherpaVad } from "./sherpa";
 
 interface WorkerInit {
@@ -30,6 +31,7 @@ let spotter: SherpaKeywordSpotter | null = null;
 let stream: SherpaStream | null = null;
 let vad: SherpaVad | null = null;
 let lastHitAt = 0;
+const agc = new WakeAgc();
 
 function post(message: Record<string, unknown>): void {
   port.postMessage(message);
@@ -76,7 +78,7 @@ function runKws(samples: Float32Array): string | null {
 function bootstrap(): void {
   const sherpa = loadSherpa();
   const modelDirectory = init.modelDirectory;
-  const keywordLine = init.keywordLine;
+  const keywordLine = init.keywordLine.endsWith("\n") ? init.keywordLine : `${init.keywordLine}\n`;
   spotter = new sherpa.KeywordSpotter({
     featConfig: { sampleRate: WAKE_SAMPLE_RATE, featureDim: 80 },
     modelConfig: {
@@ -126,7 +128,10 @@ port.on("message", (message: Inbound) => {
         return;
       }
       const speech = runVad(samples);
-      const keyword = runKws(samples);
+      let keyword: string | null = null;
+      for (const boosted of agc.push(samples)) {
+        keyword = runKws(boosted) ?? keyword;
+      }
       post(keyword ? { type: "frame", speech, keyword } : { type: "frame", speech });
       return;
     }

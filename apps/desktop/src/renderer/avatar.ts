@@ -64,14 +64,6 @@ function petAvatarLive(): boolean {
   return stageLive();
 }
 
-function petAvatarEmotion(emotion: string): void {
-  stageSetEmotion(emotion);
-}
-
-function petAvatarState(state: Live2dDriverState): void {
-  stageSetState(state);
-}
-
 function petAvatarAttention(): void {
   stageAttention();
 }

@@ -87,10 +87,18 @@ function parseSseChunk(chunk: string): AgentEvent[] {
 
 const hoshiApi = {
   async getConfig() {
-    if (!configCache) {
-      configCache = (await ipcRenderer.invoke("hoshi:get-config")) as RendererConfig;
+    if (configCache?.agentBaseUrl) {
+      return configCache;
     }
-    return configCache;
+    const next = (await ipcRenderer.invoke("hoshi:get-config")) as RendererConfig;
+    configCache = next.agentBaseUrl ? next : null;
+    return next;
+  },
+  onAgentReady(handler: () => void) {
+    ipcRenderer.on("hoshi:agent-ready", () => {
+      configCache = null;
+      handler();
+    });
   },
   async getSpriteData(emotion: Emotion) {
     return (await ipcRenderer.invoke("hoshi:get-sprite-data", emotion)) as string;

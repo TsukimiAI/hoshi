@@ -151,7 +151,8 @@ class McpSession {
   ) {
     this.child = spawn(command, args, {
       env,
-      stdio: ["pipe", "pipe", "pipe"]
+      stdio: ["pipe", "pipe", "pipe"],
+      detached: process.platform !== "win32"
     });
     this.child.on("error", (error) => {
       this.stderr = `${this.stderr}${error.message}\n`.slice(-STDERR_MAX);
@@ -232,6 +233,10 @@ class McpSession {
     return err ? `${msg}\n${err}` : msg;
   }
 
+  pid(): number {
+    return this.child.pid ?? 0;
+  }
+
   kill(): void {
     for (const item of this.pending.values()) {
       clearTimeout(item.timer);
@@ -242,16 +247,26 @@ class McpSession {
   }
 }
 
-function sessionEnv(server: McpServerConfig, pathEnv: string): NodeJS.ProcessEnv {
+function sessionEnv(server: McpServerConfig, pathEnv: string, owner: string): NodeJS.ProcessEnv {
   return {
     ...process.env,
     PATH: pathEnv,
-    ...server.env
+    ...server.env,
+    ...(owner ? { HOSHI_MCP_OWNER: owner } : {})
   };
 }
 
-async function startSession(server: McpServerConfig, pathEnv: string): Promise<McpSession> {
-  const session = new McpSession(server.name, server.command, server.args ?? [], sessionEnv(server, pathEnv));
+async function startSession(
+  server: McpServerConfig,
+  pathEnv: string,
+  owner = "",
+  onPid?: (pid: number) => void
+): Promise<McpSession> {
+  const session = new McpSession(server.name, server.command, server.args ?? [], sessionEnv(server, pathEnv, owner));
+  const pid = session.pid();
+  if (pid > 0) {
+    onPid?.(pid);
+  }
   try {
     await session.request(
       "initialize",
@@ -311,8 +326,15 @@ export class McpPluginHost implements PluginHost {
 
   constructor(
     private readonly configPath: string,
-    private readonly pathEnv: string
+    private readonly pathEnv: string,
+    private readonly mcpOwner = "",
+    private readonly onMcpPids?: (pids: number[]) => void
   ) {}
+
+  private publish(extra: number[] = []): void {
+    const pids = [...new Set([...this.sessions.map((session) => session.pid()), ...extra])].filter((pid) => pid > 0);
+    this.onMcpPids?.(pids);
+  }
 
   tools(): LlmTool[] {
     return this.sessions.flatMap((session) => session.tools);
@@ -364,17 +386,21 @@ export class McpPluginHost implements PluginHost {
     for (const session of prev) {
       session.kill();
     }
+    this.publish();
     for (const server of readMcpServers(this.configPath)) {
       if (server.enabled === false) {
         continue;
       }
       try {
-        this.sessions.push(await startSession(server, this.pathEnv));
+        const session = await startSession(server, this.pathEnv, this.mcpOwner, (pid) => this.publish([pid]));
+        this.sessions.push(session);
+        this.publish();
       } catch (error) {
         this.failures.push({
           name: server.name,
           error: error instanceof Error ? error.message : String(error)
         });
+        this.publish();
       }
     }
   }
@@ -385,5 +411,6 @@ export class McpPluginHost implements PluginHost {
     }
     this.sessions = [];
     this.failures = [];
+    this.publish();
   }
 }

@@ -1,6 +1,6 @@
 export type EvalTier = "offline" | "live" | "turns";
 
-export type EvalSuite = "router" | "memory-extract" | "memory-inject" | "kb" | "ragas" | "turns";
+export type EvalSuite = "router" | "memory-extract" | "memory-inject" | "kb" | "ragas" | "turns" | "turns-latest" | "kb-latest";
 
 export type CaseStatus = "passed" | "failed" | "error";
 

@@ -156,7 +156,8 @@ export function buildChatCompletionBody(
 
 export type StreamChatPart =
   | { kind: "delta"; text: string }
-  | { kind: "usage"; usage: LlmUsage };
+  | { kind: "usage"; usage: LlmUsage }
+  | { kind: "toolCalls"; calls: Array<{ id: string; name: string; argumentsJson: string }> };
 
 export type LlmCallOptions = {
   enableSearch?: boolean;
@@ -173,6 +174,8 @@ export type LlmCallOptions = {
   jsonObject?: boolean;
   /** 视觉调用开高分辨率档，认角色、读小字都要。 */
   highResolution?: boolean;
+  /** 流式调用时带上工具：正文边流边出，tool_calls 累积到流末一次性交出。 */
+  tools?: LlmTool[];
 };
 
 export type UsageRecorder = (input: {
@@ -570,7 +573,14 @@ export class OpenAiCompatClient {
     signal?: AbortSignal,
     options?: Pick<
       LlmCallOptions,
-      "purpose" | "sessionId" | "enableSearch" | "model" | "apiKey" | "baseUrl" | "temperature"
+      | "purpose"
+      | "sessionId"
+      | "enableSearch"
+      | "model"
+      | "apiKey"
+      | "baseUrl"
+      | "temperature"
+      | "tools"
     >
   ): AsyncGenerator<StreamChatPart> {
     const started = Date.now();
@@ -592,7 +602,8 @@ export class OpenAiCompatClient {
         buildChatCompletionBody(options?.model?.trim() || this.config.model, messages, {
           stream: true,
           enableSearch: options?.enableSearch,
-          temperature: options?.temperature
+          temperature: options?.temperature,
+          tools: options?.tools
         })
       ),
       signal
@@ -605,6 +616,15 @@ export class OpenAiCompatClient {
 
     const decoder = new TextDecoder();
     let buffer = "";
+    /** 工具调用按 index 分段到达，累积到流结束一次性交出。 */
+    const toolCallParts = new Map<number, { id: string; name: string; argumentsJson: string }>();
+    const takeToolCalls = (): Array<{ id: string; name: string; argumentsJson: string }> => {
+      const calls = [...toolCallParts.entries()]
+        .sort((left, right) => left[0] - right[0])
+        .map(([, call]) => call);
+      toolCallParts.clear();
+      return calls;
+    };
     const consumeBlock = (part: string): "done" | StreamChatPart[] => {
       const dataLine = part.split("\n").find((line) => line.startsWith("data: "));
       if (!dataLine) {
@@ -617,7 +637,16 @@ export class OpenAiCompatClient {
       const out: StreamChatPart[] = [];
       try {
         const json = JSON.parse(payload) as {
-          choices?: Array<{ delta?: { content?: string } }>;
+          choices?: Array<{
+            delta?: {
+              content?: string;
+              tool_calls?: Array<{
+                index?: number;
+                id?: string;
+                function?: { name?: string; arguments?: string };
+              }>;
+            };
+          }>;
           usage?: unknown;
         };
         const usage = parseUsage(json.usage);
@@ -625,7 +654,20 @@ export class OpenAiCompatClient {
           lastUsage = usage;
           out.push({ kind: "usage", usage });
         }
-        const content = json.choices?.[0]?.delta?.content;
+        const delta = json.choices?.[0]?.delta;
+        const fragments = delta?.tool_calls;
+        if (Array.isArray(fragments) && fragments.length > 0) {
+          fragments.forEach((fragment, fallbackIndex) => {
+            const key = typeof fragment.index === "number" ? fragment.index : fallbackIndex;
+            const current = toolCallParts.get(key) ?? { id: "", name: "", argumentsJson: "" };
+            toolCallParts.set(key, {
+              id: fragment.id || current.id,
+              name: fragment.function?.name || current.name,
+              argumentsJson: current.argumentsJson + (fragment.function?.arguments ?? "")
+            });
+          });
+        }
+        const content = delta?.content;
         if (content) {
           if (ttftMs == null) {
             ttftMs = Date.now() - started;
@@ -649,6 +691,10 @@ export class OpenAiCompatClient {
         if (result === "done") {
           this.capture(lastUsage, options);
           finishStream(true);
+          const calls = takeToolCalls();
+          if (calls.length > 0) {
+            yield { kind: "toolCalls", calls };
+          }
           return;
         }
         for (const item of result) {
@@ -667,6 +713,10 @@ export class OpenAiCompatClient {
     }
     this.capture(lastUsage, options);
     finishStream(true);
+    const tailCalls = takeToolCalls();
+    if (tailCalls.length > 0) {
+      yield { kind: "toolCalls", calls: tailCalls };
+    }
     } catch (error) {
       finishStream(false, error);
       throw error;

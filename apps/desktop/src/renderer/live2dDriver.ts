@@ -1,4 +1,4 @@
-type Live2dDriverState = "idle" | "listening" | "thinking" | "speaking";
+type Live2dDriverState = "idle" | "listening" | "thinking" | "working" | "speaking" | "error";
 type Live2dFramingMode = "full" | "half" | "close";
 type Live2dFramingSetting = "auto" | "full" | "half";
 

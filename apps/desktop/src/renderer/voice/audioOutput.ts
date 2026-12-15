@@ -2,6 +2,10 @@ interface VoiceAudioHooks {
   onStarted: (run: number) => void;
   onStopped: (run: number) => void;
   onDrained: (run: number) => void;
+  /** 第 index 句真正开始出声。 */
+  onSentenceStart: (run: number, index: number) => void;
+  /** 第 index 句的音频播完。 */
+  onSentenceEnd: (run: number, index: number) => void;
 }
 
 const VOICE_SILENT_WAV =
@@ -56,6 +60,16 @@ class VoiceAudioOutput {
   private startTimer: number | null = null;
   private finishTimer: number | null = null;
   private pinged = false;
+  /** 本轮第一句的句号，首字链路会把它的开播也一并报出去。 */
+  private firstIndex = -1;
+  /** 已经报过开播的最大句号；-1 表示当前没有句子在播。 */
+  private announcedIndex = -1;
+  /** 已排期（还在等开播）的最大句号。 */
+  private scheduledSentence = -1;
+  /** 已安排开播的最大句号，避免同一句的多个块重复排定时器。 */
+  private armedSentence = -1;
+  private sentenceTimers: number[] = [];
+  private pendingByIndex = new Map<number, number>();
 
   constructor(hooks: VoiceAudioHooks) {
     this.hooks = hooks;
@@ -101,7 +115,7 @@ class VoiceAudioOutput {
     }
   }
 
-  play(run: number, pcm: ArrayBuffer, sampleRate: number): void {
+  play(run: number, pcm: ArrayBuffer, sampleRate: number, index = -1): void {
     if (!(sampleRate > 0) || pcm.byteLength < 2) {
       return;
     }
@@ -118,8 +132,19 @@ class VoiceAudioOutput {
       this.onsetArmed = false;
       this.finishRequested = false;
       this.ended = false;
+      this.firstIndex = -1;
+      this.announcedIndex = -1;
+      this.scheduledSentence = -1;
+      this.armedSentence = -1;
+      this.pendingByIndex.clear();
     }
     this.ended = false;
+    if (index >= 0) {
+      if (this.firstIndex < 0) {
+        this.firstIndex = index;
+      }
+      this.scheduledSentence = Math.max(this.scheduledSentence, index);
+    }
     const floats = pcm16ToFloat(pcm);
     if (floats.length === 0) {
       return;
@@ -147,8 +172,19 @@ class VoiceAudioOutput {
     src.start(startAt);
     this.scheduleAt = startAt + buffer.duration;
     this.sources.push(src);
+    if (index >= 0) {
+      this.pendingByIndex.set(index, (this.pendingByIndex.get(index) ?? 0) + 1);
+      // 首句交给首字链路报开播（那边要裁掉前导静音），后面的句子一律按排期时刻报。
+      // 不能等 started：合成快时后续句子的块会在首字触发前就到齐。
+      if (this.firstIndex >= 0 && index > this.firstIndex) {
+        this.armSentenceStart(run, index, (startAt - ctx.currentTime) * 1000 + this.outputDelayMs());
+      }
+    }
     src.onended = () => {
       this.sources = this.sources.filter((item) => item !== src);
+      if (index >= 0) {
+        this.endPending(run, index);
+      }
       this.drain();
     };
     const onsetIn = Math.max(0, startAt - ctx.currentTime);
@@ -204,7 +240,63 @@ class VoiceAudioOutput {
       window.clearTimeout(this.startTimer);
       this.startTimer = null;
     }
+    if (this.firstIndex >= 0) {
+      this.announceSentence(run, this.firstIndex);
+    }
     this.hooks.onStarted(run);
+  }
+
+  /** 已排期到但还没开播的最大句号；speech 用它判断文字还能不能继续等同轮音频。 */
+  scheduledIndex(): number {
+    return this.run >= 0 && !this.ended ? this.scheduledSentence : -1;
+  }
+
+  private armSentenceStart(run: number, index: number, delayMs: number): void {
+    if (index <= this.announcedIndex || index <= this.armedSentence) {
+      return;
+    }
+    this.armedSentence = index;
+    const delay = Math.max(0, delayMs);
+    if (delay < 10) {
+      this.announceSentence(run, index);
+      return;
+    }
+    const timer = window.setTimeout(() => {
+      this.sentenceTimers = this.sentenceTimers.filter((item) => item !== timer);
+      this.announceSentence(run, index);
+    }, delay);
+    this.sentenceTimers.push(timer);
+  }
+
+  private announceSentence(run: number, index: number): void {
+    if (this.run !== run || this.ended || index <= this.announcedIndex) {
+      return;
+    }
+    this.announcedIndex = index;
+    this.hooks.onSentenceStart(run, index);
+  }
+
+  private endPending(run: number, index: number): void {
+    const left = (this.pendingByIndex.get(index) ?? 1) - 1;
+    if (left > 0) {
+      this.pendingByIndex.set(index, left);
+      return;
+    }
+    this.pendingByIndex.delete(index);
+    if (this.announcedIndex !== index) {
+      return;
+    }
+    this.announcedIndex = -1;
+    this.hooks.onSentenceEnd(run, index);
+  }
+
+  private flushSentence(): void {
+    const run = this.run;
+    const index = this.announcedIndex;
+    this.announcedIndex = -1;
+    if (run >= 0 && index >= 0) {
+      this.hooks.onSentenceEnd(run, index);
+    }
   }
 
   finish(run: number): void {
@@ -263,12 +355,17 @@ class VoiceAudioOutput {
     const run = this.run;
     this.clearTimers();
     this.sources = [];
+    this.flushSentence();
+    this.pendingByIndex.clear();
     this.ended = true;
     this.finishRequested = false;
     this.started = false;
     this.onsetArmed = false;
     this.run = -1;
     this.scheduleAt = 0;
+    this.firstIndex = -1;
+    this.scheduledSentence = -1;
+    this.armedSentence = -1;
     petAvatarMouthStop();
     if (run >= 0) {
       this.hooks.onDrained(run);
@@ -286,12 +383,17 @@ class VoiceAudioOutput {
       }
     }
     this.sources = [];
+    this.flushSentence();
+    this.pendingByIndex.clear();
     this.run = -1;
     this.scheduleAt = 0;
     this.started = false;
     this.onsetArmed = false;
     this.finishRequested = false;
     this.ended = false;
+    this.firstIndex = -1;
+    this.scheduledSentence = -1;
+    this.armedSentence = -1;
     petAvatarMouthStop();
     if (stopped) {
       this.hooks.onStopped(run);
@@ -307,5 +409,9 @@ class VoiceAudioOutput {
       window.clearTimeout(this.finishTimer);
       this.finishTimer = null;
     }
+    for (const timer of this.sentenceTimers) {
+      window.clearTimeout(timer);
+    }
+    this.sentenceTimers = [];
   }
 }

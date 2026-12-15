@@ -1,6 +1,6 @@
-// 常开唤醒采集：只在语音空闲时开流，凑 100ms 一帧送主进程 KWS，命中后把最近 1.6s 一起交给实时。
+// 常开唤醒采集：只在语音空闲时开流，凑 100ms 一帧送主进程 KWS，命中后把末尾约 1.2s 交给实时。
 const WAKE_FRAME_SAMPLES = 1600;
-const WAKE_PRE_ROLL_SAMPLES = 25600;
+const WAKE_PRE_ROLL_SAMPLES = 19200;
 const WAKE_RATE = 16000;
 const START_DEBOUNCE_MS = 300;
 
@@ -113,7 +113,7 @@ class WakeRunner {
         this.hooks.onStatus(`唤醒: ${started.error ?? "不可用"}`);
         return;
       }
-      const capture = await openMicCapture((input, rate) => this.onFrame(input, rate));
+      const capture = await openMicCapture((input, rate) => this.onFrame(input, rate), { raw: true });
       if (!this.wanted) {
         await closeMicCapture(capture);
         await hoshi.wakeStop();

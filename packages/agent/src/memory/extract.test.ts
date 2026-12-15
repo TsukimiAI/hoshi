@@ -164,6 +164,25 @@ describe("extractLongTermOps", () => {
     ).toEqual([]);
   });
 
+  it("改口空返回时按已有记忆补更新", async () => {
+    expect(
+      await extractLongTermOps({
+        userText: "请记住我现在不喝红茶了",
+        existing: [{ id: "tea", kind: "preference", topic: "drink", text: "老师平时喜欢喝红茶" }],
+        completeChat: async () => '{"ops":[]}'
+      })
+    ).toEqual([
+      {
+        action: "upsert",
+        kind: "preference",
+        topic: "drink",
+        text: "老师现在不喝红茶了",
+        scope: "user",
+        id: "tea"
+      }
+    ]);
+  });
+
   it("有效 ops", async () => {
     expect(
       await extractLongTermOps({

@@ -3,7 +3,8 @@ interface VoiceSpeechOptions {
     text: string,
     emotion: Emotion,
     alive: () => boolean,
-    first: boolean
+    first: boolean,
+    index: number
   ) => Promise<void>;
   emotion: (emotion: Emotion) => void;
   state: (state: Live2dDriverState) => void;
@@ -11,6 +12,12 @@ interface VoiceSpeechOptions {
   error: (message: string) => void;
   drained: () => void;
   gapMs: () => number;
+  /** 第 index 句真正开始出声。 */
+  spoken?: (index: number) => void;
+  /** 第 index 句播完。 */
+  spokenEnd?: (index: number) => void;
+  /** 第 index 句表情应用时机：音频真正开播，或无 TTS/失败时出字。 */
+  sentenceEmotion?: (index: number, emotion: Emotion) => void;
 }
 
 interface VoiceSentence {
@@ -32,6 +39,8 @@ interface VoiceTtsRecord {
 /** 兜底：TTS 一直没出声也没报错时才放行文字，正常情况由第一段音频开闸。 */
 const VOICE_GATE_FAILSAFE_MS = 20000;
 const VOICE_TTS_TIMEOUT_MS = 60000;
+/** 前瞻等待单句的上限：合成端卡住时也不能只显示一句。 */
+const VOICE_LEAD_FAILSAFE_MS = 4000;
 
 /** 句子出字 + 首字门控的调度器；音频走 VoiceAudioOutput，两种来源（/v1/tts 与 /v1/voice）共用。 */
 class VoiceSpeech {
@@ -46,6 +55,11 @@ class VoiceSpeech {
   private gateOpen = false;
   private gateWaiters: Array<() => void> = [];
   private gateTimer: number | null = null;
+  /** 一句前瞻：已开播的最大句号。 */
+  private audioStartedIndex = -1;
+  /** 合成链已结束且没有待播音频，此后不再按音频节流。 */
+  private leadOpen = false;
+  private leadWaiters: Array<() => void> = [];
   private ttsTimer: number | null = null;
   private shownAny = false;
   private audioStarted = false;
@@ -56,6 +70,10 @@ class VoiceSpeech {
   private speakEnabled = false;
   private audioMuted = false;
   private nextIndex = 0;
+  /** 回合内 index -> 该句表情，音频开播时按 index 取回。 */
+  private sentenceEmotions = new Map<number, Emotion>();
+  private lastDisplayed: { index: number; emotion: Emotion } | null = null;
+  private suppressIdle = false;
   /** 上一轮落库的同伴情绪；PTT 路径拿不到实时状态，用它给 TTS 定语气。 */
   private companionEmotion: Emotion | null = null;
 
@@ -70,7 +88,9 @@ class VoiceSpeech {
     this.output = new VoiceAudioOutput({
       onStarted: (run) => this.onAudioStarted(run),
       onStopped: () => undefined,
-      onDrained: (run) => this.onAudioDrained(run)
+      onDrained: (run) => this.onAudioDrained(run),
+      onSentenceStart: (run, index) => this.onSentenceStart(run, index),
+      onSentenceEnd: (run, index) => this.onSentenceEnd(run, index)
     });
   }
 
@@ -88,10 +108,10 @@ class VoiceSpeech {
 
   /**
    * mode=tts 时句子由 /v1/tts 合成；mode=remote 时音频由 /v1/voice 推进来。
-   * gate=true 时首句文字要等第一段音频真正开播再显示。
+   * remote 下 gate=true 时首句文字要等第一段音频真正开播再显示；tts 下文字直接上屏，音频随后跟上。
    */
   begin(mode: "tts" | "remote", gate: boolean): { run: number; generation: number } {
-    this.cancelInternal(true);
+    this.cancelInternal();
     const scope = {
       run: this.runSeq + 1,
       generation: this.generationSeq + 1
@@ -102,7 +122,11 @@ class VoiceSpeech {
     this.speakEnabled = mode === "tts" && gate;
     this.audioMuted = false;
     this.queue = [];
-    this.gateOpen = !gate;
+    // 只有 remote（/v1/voice 推音频）才需要文字等音频开播；tts 首句直接上屏。
+    this.gateOpen = !(mode === "remote" && gate);
+    this.audioStartedIndex = -1;
+    this.leadOpen = false;
+    this.wakeLead();
     this.shownAny = false;
     this.audioStarted = false;
     this.doneReceived = false;
@@ -110,8 +134,11 @@ class VoiceSpeech {
     this.ttsFailed = false;
     this.settled = false;
     this.nextIndex = 0;
+    this.sentenceEmotions.clear();
+    this.lastDisplayed = null;
+    this.suppressIdle = false;
     this.opts.state("thinking");
-    if (gate) {
+    if (!this.gateOpen) {
       this.gateTimer = window.setTimeout(() => {
         this.gateTimer = null;
         if (this.scope === scope && !this.settled) {
@@ -129,6 +156,7 @@ class VoiceSpeech {
     }
     const index = this.nextIndex;
     this.nextIndex += 1;
+    this.sentenceEmotions.set(index, emotion);
     const blocked = !this.shownAny && !this.gateOpen;
     this.queue.push({ text, emotion, index, blocked });
     if (this.speakEnabled) {
@@ -186,6 +214,8 @@ class VoiceSpeech {
       this.ttsFailed = true;
       this.ttsDone = true;
       this.releaseGate();
+      this.wakeLead();
+      this.fallbackDisplayedEmotion();
       this.output.finish(scope.run);
       this.opts.error("语音合成超时");
       this.maybeSettle();
@@ -201,6 +231,7 @@ class VoiceSpeech {
     this.ttsDone = true;
     this.ttsFailed = true;
     this.releaseGate();
+    this.wakeLead();
     this.clearTtsTimer();
     if (this.speakEnabled) {
       this.ttsInterrupt(scope.run);
@@ -223,11 +254,12 @@ class VoiceSpeech {
     }
     this.speakEnabled = false;
     this.openRuns.clear();
+    this.fallbackDisplayedEmotion();
     this.onTtsError(scope.run, message ?? "语音合成失败");
   }
 
   cancel(): void {
-    this.cancelInternal(false);
+    this.cancelInternal();
   }
 
   stopAudio(): void {
@@ -239,10 +271,13 @@ class VoiceSpeech {
     this.audioMuted = true;
     this.ttsDone = true;
     this.releaseGate();
+    this.wakeLead();
     this.clearTtsTimer();
     this.ttsInterrupt(scope.run);
     this.output.stop(scope.run);
+    this.suppressIdle = true;
     this.maybeSettle();
+    this.suppressIdle = false;
   }
 
   idle(): boolean {
@@ -257,13 +292,17 @@ class VoiceSpeech {
     return this.audioStarted;
   }
 
-  private cancelInternal(silent: boolean): void {
-    const wasActive = !this.settled;
+  private cancelInternal(): void {
     this.pumpToken += 1;
     this.pumping = false;
     this.queue = [];
+    this.sentenceEmotions.clear();
+    this.lastDisplayed = null;
     this.clearTimers();
     this.releaseGate();
+    this.audioStartedIndex = -1;
+    this.leadOpen = false;
+    this.wakeLead();
     const scope = this.scope;
     if (scope) {
       if (this.speakEnabled) {
@@ -273,10 +312,6 @@ class VoiceSpeech {
     }
     this.scope = null;
     this.settled = true;
-    if (wasActive && !silent) {
-      this.opts.state("idle");
-      this.opts.idle();
-    }
   }
 
   private ensurePump(scope: { run: number }): void {
@@ -300,14 +335,23 @@ class VoiceSpeech {
           await this.waitGate();
           continue;
         }
+        if (!this.canShow(task.index)) {
+          await this.waitLead(task.index);
+          continue;
+        }
         this.queue.shift();
         const first = !this.shownAny;
         this.shownAny = true;
+        this.lastDisplayed = { index: task.index, emotion: task.emotion };
+        if (!this.speakEnabled || this.ttsFailed || this.leadOpen) {
+          this.opts.sentenceEmotion?.(task.index, task.emotion);
+        }
         await this.opts.display(
           task.text,
           task.emotion,
           () => this.pumpToken === token && this.scope === scope && !this.settled,
-          first
+          first,
+          task.index
         );
         if (this.pumpToken !== token || this.scope !== scope || this.settled) {
           return;
@@ -347,6 +391,72 @@ class VoiceSpeech {
     }
   }
 
+  /** 只卡展示不卡合成：文字最多领先语音一句。 */
+  private canShow(index: number): boolean {
+    if (!this.speakEnabled || this.ttsFailed || this.leadOpen) {
+      return true;
+    }
+    return index <= this.audioStartedIndex + 1;
+  }
+
+  private waitLead(index: number): Promise<void> {
+    if (this.canShow(index)) {
+      return Promise.resolve();
+    }
+    return new Promise((resolve) => {
+      const timer = window.setTimeout(() => {
+        if (this.audioStartedIndex < index - 1) {
+          this.audioStartedIndex = index - 1;
+        }
+        this.wakeLead();
+      }, VOICE_LEAD_FAILSAFE_MS);
+      this.leadWaiters.push(() => {
+        window.clearTimeout(timer);
+        resolve();
+      });
+    });
+  }
+
+  private wakeLead(): void {
+    const waiters = this.leadWaiters;
+    this.leadWaiters = [];
+    for (const wake of waiters) {
+      wake();
+    }
+  }
+
+  private onSentenceStart(run: number, index: number): void {
+    const scope = this.scope;
+    if (!scope || scope.run !== run || this.settled || index < 0) {
+      return;
+    }
+    if (index > this.audioStartedIndex) {
+      this.audioStartedIndex = index;
+      this.wakeLead();
+    }
+    const emotion = this.sentenceEmotions.get(index);
+    if (emotion) {
+      this.opts.sentenceEmotion?.(index, emotion);
+    }
+    this.opts.spoken?.(index);
+  }
+
+  /** 音频路径失效时回退到已上屏句子的表情，控制器按 index 去重。 */
+  private fallbackDisplayedEmotion(): void {
+    const last = this.lastDisplayed;
+    if (last) {
+      this.opts.sentenceEmotion?.(last.index, last.emotion);
+    }
+  }
+
+  private onSentenceEnd(run: number, index: number): void {
+    const scope = this.scope;
+    if (!scope || scope.run !== run) {
+      return;
+    }
+    this.opts.spokenEnd?.(index);
+  }
+
   private onAudioStarted(run: number): void {
     const scope = this.scope;
     if (!scope || scope.run !== run || this.settled) {
@@ -368,6 +478,10 @@ class VoiceSpeech {
     if (!this.audioStarted) {
       this.releaseGate();
     }
+    // 音频已经全部播完，剩下的句子没必要再等。
+    this.leadOpen = true;
+    this.wakeLead();
+    this.fallbackDisplayedEmotion();
     this.opts.drained();
     this.maybeSettle();
   }
@@ -389,6 +503,9 @@ class VoiceSpeech {
     this.settled = true;
     this.scope = null;
     this.clearTimers();
+    if (this.suppressIdle) {
+      return;
+    }
     this.opts.state("idle");
     this.opts.idle();
   }
@@ -536,7 +653,7 @@ class VoiceSpeech {
     if (!scope || scope.run !== target.run || this.settled || this.audioMuted) {
       return;
     }
-    this.output.play(target.run, pcm, target.sampleRate);
+    this.output.play(target.run, pcm, target.sampleRate, target.index);
     if (!this.ttsDone) {
       this.armTtsTimer(scope);
     }
@@ -544,7 +661,15 @@ class VoiceSpeech {
 
   private onSentenceSkip(run: number, index: number): void {
     const scope = this.scope;
-    if (!scope || scope.run !== run || this.gateOpen) {
+    if (!scope || scope.run !== run) {
+      return;
+    }
+    // 被跳过的句子永远不会出声，前瞻必须跟着越过它。
+    if (index > this.audioStartedIndex) {
+      this.audioStartedIndex = index;
+      this.wakeLead();
+    }
+    if (this.gateOpen) {
       return;
     }
     const first = this.queue.find((task) => task.blocked);
@@ -564,6 +689,12 @@ class VoiceSpeech {
     // 整轮都没有音频（后端跳过/静默）时，文字不能一直关在闸门后面。
     if (!this.audioStarted) {
       this.releaseGate();
+      this.fallbackDisplayedEmotion();
+    }
+    // 还有已排期、没开播的句子就继续等；都播过了才解除前瞻。
+    if (this.output.scheduledIndex() <= this.audioStartedIndex) {
+      this.leadOpen = true;
+      this.wakeLead();
     }
     this.maybeSettle();
   }
@@ -577,6 +708,8 @@ class VoiceSpeech {
     this.ttsFailed = true;
     this.clearTtsTimer();
     this.releaseGate();
+    this.wakeLead();
+    this.fallbackDisplayedEmotion();
     this.output.finish(run);
     this.opts.error(message);
     this.maybeSettle();

@@ -104,7 +104,9 @@ describe.skipIf(!live)("turn eval", () => {
     writeRun(record);
     printSummary(record);
     await publishEvalCases(record);
-    const failed = record.cases.filter((item) => item.status === "failed");
+    const failed = record.cases.filter((item) =>
+      item.suite === "turns-latest" ? item.status !== "passed" : item.status === "failed"
+    );
     if (failed.length > 0) {
       throw new Error(failed.map((item) => `${item.id} ${item.assertions.map((row) => row.detail).join(";")}`).join("\n"));
     }

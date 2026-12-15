@@ -75,6 +75,7 @@ import {
 import { augmentedPath } from "./envPath";
 import { setRemindToastContentProtection } from "./remindToast";
 import { capturePetScreen, reviveTransparentPetWindow, setPetScreenExcluded } from "./screenCapture";
+import { notePetDrag, petDragBlocksCapture } from "./petDrag";
 import {
   createSandboxPlugin,
   uninstallPlugin,
@@ -148,8 +149,8 @@ export interface IpcDeps {
   pluginStorageDir: string;
   mcpPath: string;
   databasePath: string;
-  agentBaseUrl: string;
-  authToken: string;
+  getAgentBaseUrl: () => string;
+  getAuthToken: () => string;
   persona?: PersonaConfig;
   getPersona: () => PersonaConfig;
   characters: CharacterStore;
@@ -163,7 +164,7 @@ export interface IpcDeps {
   getThemePreview: () => { bg: string; font: string; dialog: string; menu: string } | null;
   setThemePreview: (next: { bg: string; font: string; dialog: string; menu: string } | null) => void;
   pushThemePreview: () => void;
-  listMcpServers: () => Array<{ name: string; enabled?: boolean; connected?: boolean }>;
+  listMcpServers: () => Promise<Array<{ name: string; enabled?: boolean; connected?: boolean }>>;
   reloadMcp: () => Promise<unknown>;
   wake: WakeService;
   vad: VadService;
@@ -194,8 +195,8 @@ export function registerMainIpc(deps: IpcDeps): void {
     const character = deps.getActiveCharacter();
     const persona = deps.getPersona();
     return {
-      agentBaseUrl: deps.agentBaseUrl,
-      agentToken: deps.authToken,
+      agentBaseUrl: deps.getAgentBaseUrl(),
+      agentToken: deps.getAuthToken(),
       defaultEmotion: persona.defaultEmotion,
       thinkingEmotion: persona.thinkingEmotion,
       characterId: character.id,
@@ -608,8 +609,10 @@ export function registerMainIpc(deps: IpcDeps): void {
   ipcMain.handle("hoshi:wechat-chat-list", async (_event, rawLimit?: unknown) => {
     const limit = Math.min(Math.max(Number(rawLimit) || 60, 20), 500);
     try {
-      const res = await fetch(`${deps.agentBaseUrl}/v1/wechat/sessions?limit=${limit}`, {
-        headers: { Authorization: `Bearer ${deps.authToken}` },
+      const baseUrl = deps.getAgentBaseUrl();
+      if (!baseUrl) return [];
+      const res = await fetch(`${baseUrl}/v1/wechat/sessions?limit=${limit}`, {
+        headers: { Authorization: `Bearer ${deps.getAuthToken()}` },
         signal: AbortSignal.timeout(20_000)
       });
       const payload = (await res.json()) as { ok?: boolean; data?: unknown };
@@ -1149,7 +1152,7 @@ export function registerMainIpc(deps: IpcDeps): void {
     const server = parseMcpPayload(payload);
     upsertMcpServer(deps.mcpPath, server);
     await deps.reloadMcp();
-    const row = deps.listMcpServers().find((item) => item.name === server.name);
+    const row = (await deps.listMcpServers()).find((item) => item.name === server.name);
     return {
       ok: Boolean(row?.enabled && row.connected),
       server: row ?? null
@@ -1165,7 +1168,7 @@ export function registerMainIpc(deps: IpcDeps): void {
     const name = String(record.name ?? "");
     setMcpServerEnabled(deps.mcpPath, name, record.enabled !== false);
     await deps.reloadMcp();
-    return { ok: true as const, servers: deps.listMcpServers() };
+    return { ok: true as const, servers: await deps.listMcpServers() };
   });
 
   ipcMain.handle("hoshi:remove-mcp-server", async (_event, name: unknown) => {
@@ -1401,6 +1404,9 @@ export function registerMainIpc(deps: IpcDeps): void {
     if (!petSender(event.sender) || !mainWindow) {
       return { ok: false as const, reason: "failed" as const };
     }
+    if (petDragBlocksCapture()) {
+      return { ok: false as const, reason: "skipped" as const };
+    }
     const shot = await capturePetScreen(mainWindow);
     reviveTransparentPetWindow(mainWindow);
     if (!shot.ok) {
@@ -1431,6 +1437,7 @@ export function registerMainIpc(deps: IpcDeps): void {
     if (!mainWindow || mainWindow.isDestroyed()) {
       return { dx: 0, dy: 0 };
     }
+    notePetDrag();
     const bounds = mainWindow.getBounds();
     const next = clampPetFrame(
       {

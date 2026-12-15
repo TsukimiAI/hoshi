@@ -7,8 +7,11 @@ export class FunAsrClient {
   private ws: WebSocket | null = null;
   private taskId = "";
   private started = false;
+  private stopping = false;
   private lastUsage: LlmUsage | undefined;
   private usageEmitted = false;
+  private shutdown: Promise<void> | null = null;
+  private finishStart: (() => void) | null = null;
 
   constructor(
     private readonly apiKey: string,
@@ -22,15 +25,32 @@ export class FunAsrClient {
   ) {}
 
   async start(): Promise<void> {
+    if (this.stopping) {
+      return;
+    }
     this.lastUsage = undefined;
     this.usageEmitted = false;
     this.taskId = randomUUID();
     this.ws = openDashscopeWs(this.apiKey, this.httpBaseUrl);
     await waitOpen(this.ws);
+    if (this.stopping) {
+      await this.close();
+      return;
+    }
     const vocab = this.vocabularyId.trim();
     let retried = false;
     const started = new Promise<void>((resolve, reject) => {
-      const timer = setTimeout(() => reject(new Error("fun-asr task-started timeout")), 12000);
+      const timer = setTimeout(() => {
+        if (this.stopping) {
+          resolve();
+          return;
+        }
+        reject(new Error("fun-asr task-started timeout"));
+      }, 12000);
+      this.finishStart = () => {
+        clearTimeout(timer);
+        resolve();
+      };
       this.ws!.on("message", (raw, isBinary) => {
         if (isBinary) {
           return;
@@ -63,6 +83,10 @@ export class FunAsrClient {
           }
         }
         if (parsed.event === "task-failed") {
+          if (this.stopping) {
+            return;
+          }
+          const failed = funAsrFailed(parsed.errorMessage);
           if (!this.started && vocab && !retried) {
             retried = true;
             this.taskId = randomUUID();
@@ -71,10 +95,10 @@ export class FunAsrClient {
           }
           if (!this.started) {
             clearTimeout(timer);
-            reject(new Error("fun-asr task-failed"));
+            reject(new Error(failed));
             return;
           }
-          this.onFailed?.(new Error("fun-asr task-failed"));
+          this.onFailed?.(new Error(failed));
         }
       });
     });
@@ -83,7 +107,7 @@ export class FunAsrClient {
       await started;
     } catch (error) {
       // 建连/任务启动失败时远端任务还挂着，必须收掉，否则反复重试会累积连接。
-      this.close();
+      await this.close();
       throw error;
     }
   }
@@ -151,26 +175,51 @@ export class FunAsrClient {
     this.onUsage?.(this.lastUsage);
   }
 
-  close(): void {
-    this.emitUsageOnce();
-    if (this.ws && this.ws.readyState === WebSocket.OPEN && this.taskId) {
-      try {
-        this.ws.send(
-          JSON.stringify({
-            header: {
-              action: "finish-task",
-              task_id: this.taskId,
-              streaming: "duplex"
-            },
-            payload: { input: {} }
-          })
-        );
-      } catch {
-        // ignore
-      }
+  close(): Promise<void> {
+    if (this.shutdown) {
+      return this.shutdown;
     }
-    this.ws?.close();
+    this.stopping = true;
+    this.finishStart?.();
+    this.finishStart = null;
+    this.emitUsageOnce();
+    const ws = this.ws;
     this.ws = null;
     this.started = false;
+    this.shutdown = new Promise((resolve) => {
+      const timer = setTimeout(resolve, 400);
+      const done = (): void => {
+        clearTimeout(timer);
+        resolve();
+      };
+      if (!ws || ws.readyState === WebSocket.CLOSED) {
+        done();
+        return;
+      }
+      ws.once("close", done);
+      if (ws.readyState === WebSocket.OPEN && this.taskId) {
+        try {
+          ws.send(
+            JSON.stringify({
+              header: {
+                action: "finish-task",
+                task_id: this.taskId,
+                streaming: "duplex"
+              },
+              payload: { input: {} }
+            })
+          );
+        } catch {
+          // ignore
+        }
+      }
+      ws.close();
+    });
+    return this.shutdown;
   }
+}
+
+function funAsrFailed(errorMessage: string | undefined): string {
+  const detail = errorMessage?.trim();
+  return detail ? `fun-asr task-failed: ${detail}` : "fun-asr task-failed";
 }
