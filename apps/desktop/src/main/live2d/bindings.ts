@@ -1,15 +1,155 @@
 import { existsSync, readFileSync, statSync } from "node:fs";
 import { dirname, join } from "node:path";
-import { isEmotion, type Emotion, type Live2dBindings, type Live2dFocusIds } from "@hoshi/shared";
+import {
+  LIVE2D_GESTURES,
+  isEmotion,
+  type Emotion,
+  type Live2dBindings,
+  type Live2dFocusIds,
+  type Live2dGesture
+} from "@hoshi/shared";
 
 export interface BindFile {
   emotions?: unknown;
   motions?: unknown;
+  gestures?: unknown;
   idleGroup?: unknown;
   tapGroup?: unknown;
   layers?: unknown;
   defaults?: unknown;
   focus?: unknown;
+  presets?: unknown;
+  varietyGroups?: unknown;
+}
+
+export type GestureTargetKind = "face" | "pose" | "motion";
+
+export interface ResolvedGesture {
+  gesture: Live2dGesture;
+  kind: GestureTargetKind;
+  target: string;
+  usable: boolean;
+  reason?: string;
+}
+
+const GESTURE_HINTS: Record<Live2dGesture, RegExp> = {
+  heart: /heart|love|比心|爱心/i,
+  comfort: /comfort|pat|soothe|安抚|摸摸|拍头|顺毛/i,
+  hold_star: /star|星星|抱星/i,
+  lean: /lean|closeup|凑近|靠近|贴近/i
+};
+
+function readGestureBinding(
+  value: unknown
+): { target: string; kind?: GestureTargetKind } | null {
+  if (typeof value === "string") {
+    const target = value.trim();
+    return target ? { target } : null;
+  }
+  if (!isRecord(value) || typeof value.target !== "string") {
+    return null;
+  }
+  const target = value.target.trim();
+  if (!target) {
+    return null;
+  }
+  const kind =
+    value.kind === "face" || value.kind === "pose" || value.kind === "motion" ? value.kind : undefined;
+  return kind ? { target, kind } : { target };
+}
+
+function resolveGestureTarget(
+  target: string,
+  kindHint: GestureTargetKind | undefined,
+  expressionNames: readonly string[],
+  poseNames: readonly string[],
+  groups: readonly string[]
+): { kind: GestureTargetKind; target: string } | null {
+  const inPose = poseNames.includes(target);
+  const inExpression = expressionNames.includes(target);
+  const inMotion = groups.includes(target);
+  if (kindHint === "pose" && inPose) {
+    return { kind: "pose", target };
+  }
+  if (kindHint === "face" && inExpression) {
+    return { kind: "face", target };
+  }
+  if (kindHint === "motion" && inMotion) {
+    return { kind: "motion", target };
+  }
+  if (inPose) {
+    return { kind: "pose", target };
+  }
+  if (inExpression) {
+    return { kind: "face", target };
+  }
+  if (inMotion) {
+    return { kind: "motion", target };
+  }
+  return null;
+}
+
+export function resolveGestures(
+  expressionNames: readonly string[],
+  poseNames: readonly string[],
+  groups: readonly string[],
+  bind: BindFile | null,
+  skipGroups: readonly string[] = []
+): ResolvedGesture[] {
+  const explicit = isRecord(bind?.gestures) ? bind.gestures : null;
+  const skipped = new Set(skipGroups);
+  const out: ResolvedGesture[] = [];
+  for (const gesture of LIVE2D_GESTURES) {
+    if (explicit && Object.prototype.hasOwnProperty.call(explicit, gesture)) {
+      const raw = explicit[gesture];
+      if (raw === null || raw === false) {
+        out.push({ gesture, kind: "pose", target: "", usable: false, reason: "配置为不使用该姿势" });
+        continue;
+      }
+      const binding = readGestureBinding(raw);
+      if (!binding) {
+        out.push({ gesture, kind: "pose", target: "", usable: false, reason: "gestures 配置无效" });
+        continue;
+      }
+      const resolved = resolveGestureTarget(binding.target, binding.kind, expressionNames, poseNames, groups);
+      if (!resolved) {
+        out.push({
+          gesture,
+          kind: "pose",
+          target: binding.target,
+          usable: false,
+          reason: `目标不存在：${binding.target}`
+        });
+        continue;
+      }
+      out.push({ gesture, kind: resolved.kind, target: resolved.target, usable: true });
+      continue;
+    }
+    const hint = GESTURE_HINTS[gesture];
+    const poseHit = poseNames.find((name) => hint.test(name));
+    if (poseHit) {
+      out.push({ gesture, kind: "pose", target: poseHit, usable: true });
+      continue;
+    }
+    const expressionHit = expressionNames.find((name) => hint.test(name));
+    if (expressionHit) {
+      out.push({ gesture, kind: "face", target: expressionHit, usable: true });
+      continue;
+    }
+    const motionHit = groups.find((group) => !skipped.has(group) && hint.test(group));
+    if (motionHit) {
+      out.push({ gesture, kind: "motion", target: motionHit, usable: true });
+      continue;
+    }
+    out.push({
+      gesture,
+      kind: "pose",
+      target: "",
+      usable: false,
+      reason: "未配置且未找到匹配的表情或动作"
+    });
+  }
+  return out;
 }
 
 export const DEFAULT_FOCUS: Live2dFocusIds = {

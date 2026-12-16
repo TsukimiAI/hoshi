@@ -15,7 +15,7 @@ const motionLib = (
           now: number;
           delta: number;
           elapsed: number;
-          state: "idle" | "listening" | "thinking" | "speaking";
+          state: "idle" | "listening" | "thinking" | "working" | "speaking" | "error";
           reducedMotion: boolean;
         }): {
           yaw: number;
@@ -108,6 +108,30 @@ describe("live2d motion", () => {
       reducedMotion: false
     });
     expect(settled.blink).toBeLessThan(0.01);
+  });
+
+  it("working 专注状态低头偏视并半眨眼", () => {
+    const working = motionLib.createLive2dMotion();
+    for (let i = 0; i < 200; i += 1) {
+      working.sample({
+        now: i * 16,
+        delta: 0.016,
+        elapsed: i * 0.016,
+        state: "working",
+        reducedMotion: false
+      });
+    }
+    const values = working.sample({
+      now: 4000,
+      delta: 0.016,
+      elapsed: 4,
+      state: "working",
+      reducedMotion: false
+    });
+    expect(values.pitch).toBeLessThan(-5);
+    expect(values.gazeY).toBeLessThan(-0.2);
+    expect(values.blink).toBeGreaterThan(0.1);
+    expect(Math.abs(values.body)).toBeLessThan(2);
   });
 
   it("reduced-motion 压低摆动并关闭兜底眨眼", () => {

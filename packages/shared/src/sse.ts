@@ -1,5 +1,6 @@
 import type { CanvasItem } from "./canvas";
 import type { Emotion, EmotionAssessment } from "./emotion";
+import type { Live2dGesture } from "./live2d";
 
 export type ChatMessageRole = "system" | "user" | "assistant";
 
@@ -113,6 +114,7 @@ export interface SentenceEvent {
     text: string;
     emotion: Emotion;
     index: number;
+    gesture?: Live2dGesture;
   };
 }
 

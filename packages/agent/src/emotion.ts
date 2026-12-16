@@ -1,4 +1,4 @@
-import { EMOTIONS, isEmotion, type Emotion } from "@hoshi/shared";
+import { EMOTIONS, isEmotion, isLive2dGesture, type Emotion, type Live2dGesture } from "@hoshi/shared";
 
 const MARK_NAME = String.raw`[A-Za-z][\w-]*|[\u4e00-\u9fff]{1,8}`;
 const BRACKET_MARK_RE = /⟦\s*([^⟧]+?)\s*⟧/g;
@@ -154,6 +154,21 @@ function maskInlineCode(text: string): { text: string; spans: string[] } {
 
 function unmaskInlineCode(text: string, spans: string[]): string {
   return text.replace(/\uE000(\d+)\uE001/g, (all, index: string) => spans[Number(index)] ?? all);
+}
+
+const GESTURE_MARK_RE = /⟦\s*gesture\s*[:：]\s*([\w-]+)\s*⟧/gi;
+
+/** 独立于情绪的姿势意图标记：先提取并剥离，再交给情绪解析。 */
+export function extractSentenceGesture(rawSentence: string): { text: string; gesture: Live2dGesture | null } {
+  let gesture: Live2dGesture | null = null;
+  const text = rawSentence.replace(GESTURE_MARK_RE, (_all, name: string) => {
+    const key = name.trim().toLowerCase();
+    if (isLive2dGesture(key)) {
+      gesture = key;
+    }
+    return "";
+  });
+  return { text: text.trim(), gesture };
 }
 
 export function parseSentenceEmotion(

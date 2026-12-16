@@ -443,6 +443,7 @@ class VoiceSession {
             text: event.data.text,
             emotion: event.data.emotion,
             index: event.data.index,
+            ...(event.data.gesture ? { gesture: event.data.gesture } : {}),
             scope
           });
           if (speakOn) {

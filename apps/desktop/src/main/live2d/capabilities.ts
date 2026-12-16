@@ -27,7 +27,7 @@ export interface ModelCapabilities {
   poseFile?: string;
   expressions: ExpressionRef[];
   /** 动作组 -> 文件；仅用于 idle/tap 与绑定校验 */
-  motionGroups: Record<string, Array<{ file: string; sound?: string }>>;
+  motionGroups: Record<string, Array<{ file: string; sound?: string; loop: boolean }>>;
   hitAreas: string[];
   toggleIds: string[];
   lipSyncIds: string[];
@@ -148,8 +148,8 @@ function scanExpressions(modelFile: string): ExpressionRef[] {
   }));
 }
 
-function scanMotions(modelFile: string): Record<string, Array<{ file: string; sound?: string }>> {
-  const groups: Record<string, Array<{ file: string; sound?: string }>> = {};
+function scanMotions(modelFile: string): Record<string, Array<{ file: string; sound?: string; loop: boolean }>> {
+  const groups: Record<string, Array<{ file: string; sound?: string; loop: boolean }>> = {};
   const root = dirname(modelFile);
   for (const item of listSiblingJson(modelFile, ".motion3.json")) {
     const base = basename(item.name, ".motion3.json");
@@ -161,38 +161,44 @@ function scanMotions(modelFile: string): Record<string, Array<{ file: string; so
   return groups;
 }
 
-/** VTS 的动作音频写在 motion3.json 的 Meta.Sound 里，model3.json 里没有。 */
-function motionRef(root: string, rel: string): { file: string; sound?: string } {
+/** VTS 的动作音频与循环标记写在 motion3.json 的 Meta 里，model3.json 里没有。 */
+function motionRef(root: string, rel: string): { file: string; sound?: string; loop: boolean } {
   let sound = "";
+  let loop = false;
   try {
-    const raw = JSON.parse(readFileSync(join(root, rel), "utf8")) as { Meta?: { Sound?: unknown } };
+    const raw = JSON.parse(readFileSync(join(root, rel), "utf8")) as { Meta?: { Sound?: unknown; Loop?: unknown } };
     if (typeof raw.Meta?.Sound === "string") {
       sound = raw.Meta.Sound.trim().replace(/\\/g, "/");
     }
+    loop = raw.Meta?.Loop === true;
   } catch {
-    /* 动作文件读不了就当作没有音效 */
+    /* 动作文件读不了就当作没有音效、不循环 */
   }
-  return sound ? { file: rel, sound } : { file: rel };
+  return sound ? { file: rel, sound, loop } : { file: rel, loop };
 }
 
-function motionGroupsFromJson(json: ModelJson): Record<string, Array<{ file: string; sound?: string }>> {
+function motionGroupsFromJson(
+  json: ModelJson,
+  root: string
+): Record<string, Array<{ file: string; sound?: string; loop: boolean }>> {
   const motions = json.FileReferences?.Motions;
   if (!isRecord(motions)) {
     return {};
   }
-  const groups: Record<string, Array<{ file: string; sound?: string }>> = {};
+  const groups: Record<string, Array<{ file: string; sound?: string; loop: boolean }>> = {};
   for (const [group, list] of Object.entries(motions)) {
     if (!Array.isArray(list)) {
       continue;
     }
-    const files: Array<{ file: string; sound?: string }> = [];
+    const files: Array<{ file: string; sound?: string; loop: boolean }> = [];
     for (const item of list) {
       if (!isRecord(item) || typeof item.File !== "string" || !item.File.trim()) {
         continue;
       }
       const file = item.File.trim().replace(/\\/g, "/");
       const sound = typeof item.Sound === "string" && item.Sound.trim() ? item.Sound.trim() : undefined;
-      files.push(sound ? { file, sound } : { file });
+      const loop = motionRef(root, file).loop;
+      files.push(sound ? { file, sound, loop } : { file, loop });
     }
     groups[group] = files;
   }
@@ -402,7 +408,7 @@ export function buildCapabilities(root: string): ModelCapabilities {
     Array.isArray(raw.FileReferences?.Expressions) && raw.FileReferences.Expressions.length > 0;
   const json = enrichModel(modelFile, raw);
   const expressions = expressionRefs(json, modelFile);
-  const declared = motionGroupsFromJson(json);
+  const declared = motionGroupsFromJson(json, dirname(modelFile));
   const groups = Object.keys(declared).length > 0 ? declared : scanMotions(modelFile);
   const pose = typeof json.FileReferences?.Pose === "string" ? json.FileReferences.Pose.trim() : "";
   return {

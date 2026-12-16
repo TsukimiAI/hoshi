@@ -23,8 +23,8 @@ function createPersona(): PersonaConfig {
 async function collect(
   text: string,
   keepParenText = false
-): Promise<Array<{ text: string; emotion: Emotion; index: number }>> {
-  const out: Array<{ text: string; emotion: Emotion; index: number }> = [];
+): Promise<Array<{ text: string; emotion: Emotion; index: number; gesture?: string }>> {
+  const out: Array<{ text: string; emotion: Emotion; index: number; gesture?: string }> = [];
   for await (const event of emitText(createPersona(), text, undefined, keepParenText)) {
     if (event.event === "sentence") {
       out.push(event.data);
@@ -55,5 +55,18 @@ describe("emitText 括号描写", () => {
   it("打开时只有括号没有台词的句子不出气泡", async () => {
     const out = await collect("（她把书合上）老师好。（点头）", true);
     expect(out.map((entry) => entry.text)).toEqual(["（她把书合上）老师好。"]);
+  });
+
+  it("姿势标记独立解析并剥离，不影响情绪与无标记句子", async () => {
+    const out = await collect("好呀。⟦happy⟧⟦gesture:heart⟧下一句。⟦normal⟧", false);
+    expect(out).toHaveLength(2);
+    expect(out[0]).toMatchObject({ text: "好呀。", emotion: "happy", gesture: "heart" });
+    expect(out[1]).toEqual({ text: "下一句。", emotion: "normal", index: 1 });
+    expect("gesture" in out[1]).toBe(false);
+  });
+
+  it("未知姿势标记被剥离但不触发姿态", async () => {
+    const out = await collect("抱抱。⟦happy⟧⟦gesture:unknown⟧", false);
+    expect(out).toEqual([{ text: "抱抱。", emotion: "happy", index: 0 }]);
   });
 });

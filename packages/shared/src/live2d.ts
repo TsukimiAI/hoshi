@@ -1,5 +1,28 @@
 import type { Emotion } from "./emotion";
 
+export const LIVE2D_GESTURES = ["heart", "comfort", "hold_star", "lean"] as const;
+export type Live2dGesture = (typeof LIVE2D_GESTURES)[number];
+
+export function isLive2dGesture(value: unknown): value is Live2dGesture {
+  return typeof value === "string" && (LIVE2D_GESTURES as readonly string[]).includes(value);
+}
+
+export type Live2dPresetKind = "face" | "pose" | "motion";
+export type Live2dPresetSource = "emotion" | "gesture" | "idlePose";
+
+export interface Live2dPreset {
+  id: string;
+  label: string;
+  kind: Live2dPresetKind;
+  target: string;
+  source: Live2dPresetSource;
+  /** emotion 为情感名，gesture 为姿势词，idlePose 为空串 */
+  trigger: string;
+  usable: boolean;
+  reason?: string;
+  defaultEnabled: boolean;
+}
+
 export interface Live2dBindings {
   emotions: Partial<Record<Emotion, string>>;
   motions: Partial<Record<Emotion, string>>;
@@ -24,6 +47,10 @@ export interface Live2dMotionGroup {
   name: string;
   count: number;
   sound: boolean;
+  /** 组内动作的 motion3 Meta.Loop 全为 true */
+  loop?: boolean;
+  /** 组内任一动作为循环 */
+  hasLoop?: boolean;
 }
 
 /** 表情按用途分层：脸、姿势/眼神特效、常驻外观道具 */
@@ -54,6 +81,8 @@ export interface Live2dManifest {
   expressions: Record<string, string>;
   /** 表情文件的绝对 URL，渲染层分层叠加时按需取 JSON */
   expressionUrls?: Record<string, string>;
+  /** 表情 JSON 原文，随 manifest 下发，渲染层不必再请求文件 */
+  expressionData?: Record<string, unknown>;
   /** 每个表情属于哪一层 */
   layers?: Live2dExpressionLayers;
   /** 实际生效的绑定：显式配置优先，否则取白名单命中 */
@@ -67,6 +96,9 @@ export interface Live2dManifest {
   focus: Live2dFocusIds;
   lipSyncIds: string[];
   capabilities: Live2dCapabilities;
+  presets: Live2dPreset[];
+  /** 显式指定可参与随机待机动作的动作组白名单 */
+  varietyGroups?: string[];
 }
 
 export type Live2dManifestResult =

@@ -17,12 +17,13 @@ interface VoiceSpeechOptions {
   /** 第 index 句播完。 */
   spokenEnd?: (index: number) => void;
   /** 第 index 句表情应用时机：音频真正开播，或无 TTS/失败时出字。 */
-  sentenceEmotion?: (index: number, emotion: Emotion) => void;
+  sentenceEmotion?: (index: number, emotion: Emotion, gesture?: Live2dGesture) => void;
 }
 
 interface VoiceSentence {
   text: string;
   emotion: Emotion;
+  gesture?: Live2dGesture;
   index: number;
   blocked: boolean;
 }
@@ -70,9 +71,9 @@ class VoiceSpeech {
   private speakEnabled = false;
   private audioMuted = false;
   private nextIndex = 0;
-  /** 回合内 index -> 该句表情，音频开播时按 index 取回。 */
-  private sentenceEmotions = new Map<number, Emotion>();
-  private lastDisplayed: { index: number; emotion: Emotion } | null = null;
+  /** 回合内 index -> 该句表情与姿势，音频开播时按 index 取回。 */
+  private sentenceEmotions = new Map<number, { emotion: Emotion; gesture?: Live2dGesture }>();
+  private lastDisplayed: { index: number; emotion: Emotion; gesture?: Live2dGesture } | null = null;
   private suppressIdle = false;
   /** 上一轮落库的同伴情绪；PTT 路径拿不到实时状态，用它给 TTS 定语气。 */
   private companionEmotion: Emotion | null = null;
@@ -149,16 +150,16 @@ class VoiceSpeech {
     return scope;
   }
 
-  say(text: string, emotion: Emotion): void {
+  say(text: string, emotion: Emotion, gesture?: Live2dGesture): void {
     const scope = this.scope;
     if (!scope || this.settled || !text) {
       return;
     }
     const index = this.nextIndex;
     this.nextIndex += 1;
-    this.sentenceEmotions.set(index, emotion);
+    this.sentenceEmotions.set(index, gesture ? { emotion, gesture } : { emotion });
     const blocked = !this.shownAny && !this.gateOpen;
-    this.queue.push({ text, emotion, index, blocked });
+    this.queue.push({ text, emotion, ...(gesture ? { gesture } : {}), index, blocked });
     if (this.speakEnabled) {
       const ttsEmotion = this.companionEmotion ?? emotion;
       this.openRuns.add(scope.run);
@@ -342,9 +343,9 @@ class VoiceSpeech {
         this.queue.shift();
         const first = !this.shownAny;
         this.shownAny = true;
-        this.lastDisplayed = { index: task.index, emotion: task.emotion };
+        this.lastDisplayed = { index: task.index, emotion: task.emotion, ...(task.gesture ? { gesture: task.gesture } : {}) };
         if (!this.speakEnabled || this.ttsFailed || this.leadOpen) {
-          this.opts.sentenceEmotion?.(task.index, task.emotion);
+          this.opts.sentenceEmotion?.(task.index, task.emotion, task.gesture);
         }
         await this.opts.display(
           task.text,
@@ -434,9 +435,9 @@ class VoiceSpeech {
       this.audioStartedIndex = index;
       this.wakeLead();
     }
-    const emotion = this.sentenceEmotions.get(index);
-    if (emotion) {
-      this.opts.sentenceEmotion?.(index, emotion);
+    const stored = this.sentenceEmotions.get(index);
+    if (stored) {
+      this.opts.sentenceEmotion?.(index, stored.emotion, stored.gesture);
     }
     this.opts.spoken?.(index);
   }
@@ -445,7 +446,7 @@ class VoiceSpeech {
   private fallbackDisplayedEmotion(): void {
     const last = this.lastDisplayed;
     if (last) {
-      this.opts.sentenceEmotion?.(last.index, last.emotion);
+      this.opts.sentenceEmotion?.(last.index, last.emotion, last.gesture);
     }
   }
 

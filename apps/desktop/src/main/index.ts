@@ -228,6 +228,14 @@ async function bootstrap() {
 
   const applyCharacter = (profile: CharacterProfile): void => {
     const synced = characterStore.syncAppearance(profile);
+    const live2dAppearance = { ...settings.appearance.live2dAppearance };
+    if (synced.live2dDir) {
+      if (profile.live2dAppearance.length > 0) {
+        live2dAppearance[synced.live2dDir] = profile.live2dAppearance;
+      } else {
+        delete live2dAppearance[synced.live2dDir];
+      }
+    }
     const sortedDirs = Array.from(
       new Set(
         characterStore
@@ -242,7 +250,7 @@ async function bootstrap() {
         ...settings.appearance,
         ...synced,
         live2dLibrary: sortedDirs,
-        live2dAppearance: { ...settings.appearance.live2dAppearance, ...synced.live2dAppearance },
+        live2dAppearance,
         // 全局是各角色开关的合并视图，且 set-live2d-auto 是直接写全局的：以全局为准。
         live2dAuto: { ...synced.live2dAuto, ...settings.appearance.live2dAuto }
       }

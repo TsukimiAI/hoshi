@@ -118,26 +118,43 @@ function createLive2dMotion(): {
       const speaking = state === "speaking";
       const thinking = state === "thinking";
       const listening = state === "listening";
+      const working = state === "working";
       const damp = reducedMotion ? 0.35 : 1;
+      const cycle = reducedMotion ? 0 : elapsed;
       const lookYaw = look.active ? look.x * LOOK_HEAD_YAW : 0;
       const lookPitch = look.active ? look.y * LOOK_HEAD_PITCH : 0;
-      const target: Live2dMotionValues = {
-        yaw:
-          (thinking ? 5 + Math.sin(elapsed * 0.45) * 0.8 : Math.sin(elapsed * 0.75) * (speaking ? 9 : 3.5)) *
-            damp +
-          lookYaw,
-        pitch: ((thinking ? -5 : listening ? 3.5 : Math.sin(elapsed * 1.1) * 2.5) + tap * 12) * damp + lookPitch,
-        roll:
-          (thinking
-            ? -8 + Math.sin(elapsed * 0.35) * 0.7
-            : Math.sin(elapsed * 0.65) * (speaking ? 6 : 2.5)) * damp +
-          tap * 2 * damp +
-          (look.active ? look.x * LOOK_ROLL : 0),
-        body: (Math.sin(elapsed * 0.75) * (speaking ? 4 : 2.5) + tap * 2) * damp + (look.active ? look.x * LOOK_BODY : 0),
-        gazeX: (thinking ? 0.3 + Math.sin(elapsed * 0.4) * 0.035 : 0) + (look.active ? look.x * LOOK_EYE : 0),
-        gazeY: (thinking ? 0.18 : age < ATTENTION_SECONDS ? 0.1 : 0) + (look.active ? look.y * LOOK_EYE : 0),
-        blink: reducedMotion ? 0 : eye
-      };
+      const target: Live2dMotionValues = working
+        ? {
+            yaw: (1.5 + Math.sin(cycle * 0.55) * 0.7) * damp + lookYaw,
+            pitch: (-8 + Math.sin(cycle * 0.8) * 0.9 + tap * 12) * damp + lookPitch,
+            roll:
+              (-2.5 + Math.sin(cycle * 0.4) * 0.4) * damp +
+              tap * 2 * damp +
+              (look.active ? look.x * LOOK_ROLL : 0),
+            body: (Math.sin(cycle * 0.55) * 0.55 + tap * 1.8) * damp + (look.active ? look.x * LOOK_BODY : 0),
+            gazeX: 0.14 + Math.sin(cycle * 0.4) * 0.03 + (look.active ? look.x * LOOK_EYE : 0),
+            gazeY: -0.28 + (look.active ? look.y * LOOK_EYE : 0),
+            blink: reducedMotion ? 0 : 0.16
+          }
+        : {
+            yaw:
+              (thinking ? 5 + Math.sin(elapsed * 0.45) * 0.8 : Math.sin(elapsed * 0.75) * (speaking ? 9 : 3.5)) *
+                damp +
+              lookYaw,
+            pitch: ((thinking ? -5 : listening ? 3.5 : Math.sin(elapsed * 1.1) * 2.5) + tap * 12) * damp + lookPitch,
+            roll:
+              (thinking
+                ? -8 + Math.sin(elapsed * 0.35) * 0.7
+                : Math.sin(elapsed * 0.65) * (speaking ? 6 : 2.5)) * damp +
+              tap * 2 * damp +
+              (look.active ? look.x * LOOK_ROLL : 0),
+            body:
+              (Math.sin(elapsed * 0.75) * (speaking ? 4 : 2.5) + tap * 2) * damp +
+              (look.active ? look.x * LOOK_BODY : 0),
+            gazeX: (thinking ? 0.3 + Math.sin(elapsed * 0.4) * 0.035 : 0) + (look.active ? look.x * LOOK_EYE : 0),
+            gazeY: (thinking ? 0.18 : age < ATTENTION_SECONDS ? 0.1 : 0) + (look.active ? look.y * LOOK_EYE : 0),
+            blink: reducedMotion ? 0 : eye
+          };
       const attentionTau = age < ATTENTION_SECONDS ? 0.055 : 0.22;
       for (const key of MOTION_KEYS) {
         const tau = key === "blink" ? 0.035 : attentionTau;

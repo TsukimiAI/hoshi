@@ -2,6 +2,21 @@ type Live2dDriverState = "idle" | "listening" | "thinking" | "working" | "speaki
 type Live2dFramingMode = "full" | "half" | "close";
 type Live2dFramingSetting = "auto" | "full" | "half";
 
+type Live2dPresetKind = "face" | "pose" | "motion";
+type Live2dPresetSource = "emotion" | "gesture" | "idlePose";
+
+interface Live2dPresetInfo {
+  id: string;
+  label: string;
+  kind: Live2dPresetKind;
+  target: string;
+  source: Live2dPresetSource;
+  trigger: string;
+  usable: boolean;
+  reason?: string;
+  defaultEnabled: boolean;
+}
+
 interface Live2dAutoToggles {
   head: boolean;
   body: boolean;
@@ -9,6 +24,7 @@ interface Live2dAutoToggles {
   pose: boolean;
   variety: boolean;
   sound: boolean;
+  presets?: Record<string, boolean>;
 }
 
 interface Live2dDriverParamCore {
@@ -72,6 +88,7 @@ interface Live2dDriverManifest {
     bodyX: string;
   };
   lipSyncIds: string[];
+  presets?: Live2dPresetInfo[];
 }
 
 interface Live2dDriverContext {
@@ -82,9 +99,9 @@ interface Live2dDriverContext {
   stage: { width: number; height: number; baseScale: number };
   hasParam(id: string): boolean;
   addParam(id: string, delta: number): void;
-  motion(group: string, priority?: number): void;
+  motion(group: string, priority?: number, source?: "emotion" | "gesture" | "preset" | "tap" | "variety" | "idle"): void;
   expression(name: string): void;
-  stopMotions(): void;
+  stopMotions(source?: "emotion" | "gesture" | "preset" | "tap" | "variety" | "idle"): void;
   resetExpression(): void;
   restoreToggles(): void;
   applyDefaults(): void;
@@ -105,7 +122,11 @@ interface Live2dDriver {
   /** 每帧在口型写入之后、moc 计算之前调用 */
   beforeUpdate(now: number, delta: number): void;
   setAuto(toggles: Live2dAutoToggles): void;
+  refreshExpression(): void;
   setFraming(mode: Live2dFramingSetting): void;
+  setStage(stage: { width: number; height: number; baseScale: number }): void;
+  setPaused(paused: boolean): void;
+  isFramingSettled(): boolean;
   dispose(): void;
 }
 

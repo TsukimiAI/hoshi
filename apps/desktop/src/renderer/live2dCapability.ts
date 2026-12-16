@@ -12,6 +12,7 @@ interface CapabilityManifest {
   mode: "emotion" | "vts";
   expressions: Record<string, string>;
   expressionUrls?: Record<string, string>;
+  expressionData?: Record<string, unknown>;
   layers?: { face: string[]; pose: string[]; appearance: string[] };
   bindings: {
     emotions: Record<string, string>;
@@ -23,13 +24,15 @@ interface CapabilityManifest {
   defaults?: Record<string, number>;
   capabilities?: {
     expressions: string[];
-    motionGroups: Array<{ name: string; count: number; sound: boolean }>;
+    motionGroups: Array<{ name: string; count: number; sound: boolean; loop?: boolean; hasLoop?: boolean }>;
     hitAreas: string[];
     lipSyncIds: string[];
     toggleIds: string[];
     hasPhysics: boolean;
     hasPose: boolean;
   };
+  presets?: Live2dPresetInfo[];
+  varietyGroups?: string[];
 }
 
 interface CapabilityResult {
@@ -50,8 +53,9 @@ let capApp: {
 } | null = null;
 let capModel: CapabilityModel | null = null;
 let capManifest: CapabilityManifest | null = null;
-let capPoseRig: Live2dPoseController | null = null;
+let capRig: Live2dRig | null = null;
 let capAppearance: string[] = [];
+let capActiveDir = "";
 let capFraming: "auto" | "full" | "half" = "auto";
 let capAuto: Live2dAutoToggles = {
   head: true,
@@ -219,7 +223,7 @@ function capEnsureApp(host: HTMLElement): NonNullable<typeof capApp> {
     backgroundAlpha: 0,
     antialias: true,
     autoDensity: true,
-    resolution: window.devicePixelRatio || 1
+    resolution: Math.min(3, Math.max(2, window.devicePixelRatio || 1))
   });
   app.view.style.width = `${CAP_W}px`;
   app.view.style.height = `${CAP_H}px`;
@@ -229,63 +233,17 @@ function capEnsureApp(host: HTMLElement): NonNullable<typeof capApp> {
   return app;
 }
 
-function capFit(model: CapabilityModel): void {
+function capBaseScale(model: CapabilityModel): number {
   const width = model.internalModel.originalWidth || model.width || 1;
   const height = model.internalModel.originalHeight || model.height || 1;
+  return Math.min(CAP_W / width, CAP_H / height);
+}
+
+function capFit(model: CapabilityModel): void {
   model.anchor.set(0.5, 1);
-  model.scale.set(Math.min(CAP_W / width, CAP_H / height));
+  model.scale.set(capBaseScale(model));
   model.x = CAP_W / 2;
   model.y = CAP_H;
-}
-
-function capDestroy(model: CapabilityModel | null): void {
-  if (!model) {
-    return;
-  }
-  try {
-    model.destroy();
-  } catch {
-    /* 无裁剪的模型 destroy 时会在 clipping manager 上抛错 */
-  }
-}
-
-function capDrop(): void {
-  const app = capApp;
-  const model = capModel;
-  capModel = null;
-  capManifest = null;
-  capPoseRig?.reset();
-  capPoseRig = null;
-  capKey = "";
-  capApp = null;
-  if (app && model) {
-    try {
-      app.stage.removeChild(model);
-    } catch {
-      /* 已不在 stage 上 */
-    }
-  }
-  capDestroy(model);
-  app?.stop?.();
-  try {
-    app?.destroy?.(true, { children: true });
-  } catch {
-    /* 已销毁 */
-  }
-}
-
-function capPetPreset(kind: "face" | "pose" | "motion", name: string): void {
-  const hoshi = (window as unknown as {
-    hoshi?: { playLive2dPreset?: (kind: "face" | "pose" | "motion", name: string) => Promise<{ ok: boolean }> };
-  }).hoshi;
-  void hoshi?.playLive2dPreset?.(kind, name).catch(() => {});
-}
-
-function capSaveAppearance(dir: string, names: string[]): void {
-  const hoshi = (window as unknown as {
-    hoshi?: { setLive2dAppearance?: (dir: string, names: string[]) => Promise<{ ok: boolean }> };
-  }).hoshi;
-  void hoshi?.setLive2dAppearance?.(dir, names).catch(() => {});
 }
 
 function capChip(text: string, onClick: () => void): HTMLButtonElement {
@@ -297,7 +255,8 @@ function capChip(text: string, onClick: () => void): HTMLButtonElement {
   return button;
 }
 
-function capSaveFraming(mode: "auto" | "full" | "half"): void {  const hoshi = (window as unknown as {
+function capSaveFraming(mode: "auto" | "full" | "half"): void {
+  const hoshi = (window as unknown as {
     hoshi?: {
       setLive2dFraming?: (
         mode: "auto" | "full" | "half"
@@ -319,56 +278,142 @@ function capSaveAuto(dir: string): void {
   void hoshi?.setLive2dAuto?.(dir, capAuto).catch(() => {});
 }
 
-/** 停止预览里的动作与表情，回到 moc 默认状态。 */
-/** 预览也吃 pose3：pixi 不加载，挂在同一帧回调上自己切换。 */
-function capSyncPose(model: CapabilityModel, manifest: CapabilityManifest): void {
-  capPoseRig?.reset();
-  capPoseRig = null;
-  const url = manifest.poseUrl;
-  const lib = (
-    globalThis as unknown as {
-      hoshiLive2dPose?: {
-        parsePoseJson(value: unknown): { groups: Live2dPosePart[][]; fade: number } | null;
-        createPoseController(
-          groups: readonly Live2dPosePart[][],
-          fadeSeconds: number
-        ): Live2dPoseController;
-      };
-    }
-  ).hoshiLive2dPose;
-  if (!url || !lib) {
-    return;
-  }
-  model.internalModel.on("beforeModelUpdate", () => {
-    if (capModel !== model || !capPoseRig) {
-      return;
-    }
-    capPoseRig.update(model.internalModel.coreModel as unknown as Live2dPoseCore, 0.016);
-  });
-  void fetch(url)
-    .then((response) => (response.ok ? (response.json() as Promise<unknown>) : null))
-    .then((json) => {
-      if (capModel !== model || !json) {
-        return;
-      }
-      const parsed = lib.parsePoseJson(json);
-      if (parsed) {
-        capPoseRig = lib.createPoseController(parsed.groups, parsed.fade);
-      }
-    })
-    .catch(() => {});
+function capPetPreset(kind: "face" | "pose" | "motion", name: string): void {
+  const hoshi = (window as unknown as {
+    hoshi?: { playLive2dPreset?: (kind: "face" | "pose" | "motion", name: string) => Promise<{ ok: boolean }> };
+  }).hoshi;
+  void hoshi?.playLive2dPreset?.(kind, name).catch(() => {});
 }
 
-function capRestore(model: CapabilityModel, manifest: CapabilityManifest): void {
-  const manager = model.internalModel.motionManager;
-  manager.stopAllMotions?.();
-  manager.expressionManager?.resetExpression();
-  capDriverLib.restoreToggles(model.internalModel.coreModel, manifest.toggleIds ?? []);
-  capDriverLib.applyDefaults(model.internalModel.coreModel, manifest.defaults);
-  capFit(model);
-  if (manifest.bindings.idleGroup) {
-    void model.motion(manifest.bindings.idleGroup, undefined, 1).catch(() => {});
+function capSaveAppearance(dir: string, names: string[]): void {
+  const hoshi = (window as unknown as {
+    hoshi?: { setLive2dAppearance?: (dir: string, names: string[]) => Promise<{ ok: boolean }> };
+  }).hoshi;
+  void hoshi?.setLive2dAppearance?.(dir, names).catch(() => {});
+}
+
+function capDestroy(model: CapabilityModel | null): void {
+  if (!model) {
+    return;
   }
+  try {
+    model.destroy();
+  } catch {
+    /* 无裁剪的模型 destroy 时会在 clipping manager 上抛错 */
+  }
+}
+
+function capDrop(): void {
+  const app = capApp;
+  const model = capModel;
+  capRig?.dispose();
+  capRig = null;
+  capModel = null;
+  capManifest = null;
+  capAppearance = [];
+  capKey = "";
+  capApp = null;
+  if (app && model) {
+    try {
+      app.stage.removeChild(model);
+    } catch {
+      /* 已不在 stage 上 */
+    }
+  }
+  capDestroy(model);
+  app?.stop?.();
+  try {
+    app?.destroy?.(true, { children: true });
+  } catch {
+    /* 已销毁 */
+  }
+}
+
+function capClearSelection(section: string): void {
+  document.querySelectorAll<HTMLButtonElement>(`${section} button.is-on`).forEach((item) => {
+    item.classList.remove("is-on");
+  });
+}
+
+function capRestore(): void {
+  capRig?.exitIsolation();
+  capClearSelection("#live2d-cap-expressions");
+  capClearSelection("#live2d-cap-poses");
+  capClearSelection("#live2d-cap-motions");
+  capClearSelection("#live2d-cap-hits");
+}
+
+interface CapChipCheck {
+  usable: boolean;
+  note: string;
+}
+
+function capExpressionCheck(name: string, model: CapabilityModel, manifest: CapabilityManifest): CapChipCheck {
+  const data = manifest.expressionData;
+  if (data === undefined) {
+    return { usable: true, note: "" };
+  }
+  const lib = (
+    globalThis as unknown as {
+      hoshiLive2dLayer?: { parseExpressionJson(value: unknown): Live2dParsedExpression | null };
+    }
+  ).hoshiLive2dLayer;
+  if (!data || typeof data !== "object" || !Object.prototype.hasOwnProperty.call(data, name)) {
+    if (manifest.expressionUrls?.[name]) {
+      return { usable: true, note: "" };
+    }
+    return { usable: false, note: "缺少表情文件" };
+  }
+  const parsed = lib ? lib.parseExpressionJson(data[name]) : null;
+  if (!parsed || parsed.parameters.length === 0) {
+    return { usable: false, note: "表情数据无法解析" };
+  }
+  const core = model.internalModel.coreModel;
+  const missing = parsed.parameters
+    .filter((parameter) => core.getParameterIndex(parameter.id) < 0)
+    .map((parameter) => parameter.id);
+  if (missing.length === parsed.parameters.length) {
+    return { usable: false, note: `模型缺少参数 ${missing.join(", ")}` };
+  }
+  if (missing.length > 0) {
+    return { usable: true, note: `模型缺少参数 ${missing.join(", ")}` };
+  }
+  return { usable: true, note: "" };
+}
+
+function capMotionCheck(name: string, model: CapabilityModel): CapChipCheck {
+  const definitions = model.internalModel.motionManager.definitions ?? {};
+  return name in definitions
+    ? { usable: true, note: "" }
+    : { usable: false, note: "动作文件不可用" };
+}
+
+function capHitCheck(name: string, model: CapabilityModel, manifest: CapabilityManifest): CapChipCheck {
+  const definitions = model.internalModel.motionManager.definitions ?? {};
+  const group = name in definitions ? name : manifest.bindings.tapGroup;
+  return group ? { usable: true, note: "" } : { usable: false, note: "没有对应命中区动作" };
+}
+
+function capApplyChipCheck(chip: HTMLButtonElement, check: CapChipCheck): void {
+  if (check.note) {
+    chip.title = check.note;
+  }
+  if (!check.usable) {
+    chip.disabled = true;
+    chip.classList.add("is-unavailable");
+    chip.title = check.note || "不可用";
+  }
+}
+
+function capStat(label: string, value: string): HTMLElement {
+  const row = document.createElement("div");
+  row.className = "live2d-stat";
+  const key = document.createElement("span");
+  key.textContent = label;
+  const val = document.createElement("strong");
+  val.textContent = value;
+  row.append(key, val);
+  return row;
 }
 
 function capRenderSummary(manifest: CapabilityManifest, model: CapabilityModel, dir: string): void {
@@ -377,17 +422,52 @@ function capRenderSummary(manifest: CapabilityManifest, model: CapabilityModel, 
     return;
   }
   const caps = manifest.capabilities;
+  const layerList = manifest.layers ?? {
+    face: caps?.expressions ?? Object.keys(manifest.expressions),
+    pose: [],
+    appearance: []
+  };
+  const checkOf = (name: string): CapChipCheck => capExpressionCheck(name, model, manifest);
+  const faceChecks = new Map(layerList.face.map((name) => [name, checkOf(name)]));
+  const poseChecks = new Map(layerList.pose.map((name) => [name, checkOf(name)]));
+  const appearanceChecks = new Map(layerList.appearance.map((name) => [name, checkOf(name)]));
+  const groups = caps?.motionGroups ?? [];
+  const motionChecks = new Map(groups.map((group) => [group.name, capMotionCheck(group.name, model)]));
+  const areas = caps?.hitAreas ?? [];
+  const hitChecks = new Map(areas.map((name) => [name, capHitCheck(name, model, manifest)]));
+  const presetChecks = new Map<string, CapChipCheck>();
+  for (const preset of manifest.presets ?? []) {
+    const check: CapChipCheck = !preset.usable
+      ? { usable: false, note: preset.reason || "不可用" }
+      : preset.kind === "face" || preset.kind === "pose"
+        ? capExpressionCheck(preset.target, model, manifest)
+        : { usable: true, note: "" };
+    presetChecks.set(preset.id, check);
+  }
+  let unavailable = 0;
+  for (const checks of [faceChecks, poseChecks, appearanceChecks, motionChecks, hitChecks]) {
+    for (const check of checks.values()) {
+      if (!check.usable) {
+        unavailable += 1;
+      }
+    }
+  }
+  for (const check of presetChecks.values()) {
+    if (!check.usable) {
+      unavailable += 1;
+    }
+  }
   const params = model.internalModel.coreModel._parameterIds?.length ?? 0;
-  const lines = [
-    manifest.mode === "emotion" ? "模式：表情（情感差分）" : "模式：VTS（状态参数）",
-    `参数 ${params} 个`,
-    `表情 ${caps?.expressions.length ?? 0} 个`,
-    `动作组 ${caps?.motionGroups.length ?? 0} 个`,
-    `命中区 ${caps?.hitAreas.length ?? 0} 个`,
-    `物理 ${caps?.hasPhysics ? "有" : "无"} · Pose ${caps?.hasPose ? "有" : "无"}`,
-    `口型参数：${(caps?.lipSyncIds ?? []).join(", ") || "无"}`
-  ];
-  host.summary.textContent = lines.join("\n");
+  host.summary.replaceChildren(
+    capStat("模式", manifest.mode === "emotion" ? "表情（情感差分）" : "VTS（状态参数）"),
+    capStat("参数", `${params} 个`),
+    capStat("表情", `${caps?.expressions.length ?? 0} 个`),
+    capStat("动作组", `${caps?.motionGroups.length ?? 0} 个`),
+    capStat("命中区", `${caps?.hitAreas.length ?? 0} 个`),
+    capStat("物理 / Pose", `${caps?.hasPhysics ? "有" : "无"} / ${caps?.hasPose ? "有" : "无"}`),
+    capStat("口型参数", (caps?.lipSyncIds ?? []).join(", ") || "无"),
+    capStat("不可用", unavailable > 0 ? `${unavailable} 项` : "无")
+  );
 
   host.framing.replaceChildren();
   const framingOptions: Array<{ id: "auto" | "full" | "half"; label: string }> = [
@@ -395,21 +475,33 @@ function capRenderSummary(manifest: CapabilityManifest, model: CapabilityModel, 
     { id: "full", label: "全身" },
     { id: "half", label: "半身" }
   ];
+  const active = dir === capActiveDir;
   for (const option of framingOptions) {
     const chip = capChip(option.label, () => {
       capFraming = option.id;
       for (const item of Array.from(host.framing.querySelectorAll<HTMLButtonElement>("button"))) {
         item.classList.toggle("is-on", item === chip);
       }
-      capSaveFraming(option.id);
+      if (capModel === model) {
+        capRig?.setFraming(capFraming);
+      }
+      if (active) {
+        capSaveFraming(option.id);
+      }
     });
     chip.classList.toggle("is-on", capFraming === option.id);
     host.framing.appendChild(chip);
   }
-  host.framing.appendChild(capChip("恢复原样", () => capRestore(model, manifest)));
+  host.framing.appendChild(
+    capChip("恢复原样", () => {
+      if (capModel === model) {
+        capRestore();
+      }
+    })
+  );
 
   host.auto.replaceChildren();
-  const autoOptions: Array<[keyof Live2dAutoToggles, string]> = [
+  const autoOptions: Array<[keyof Omit<Live2dAutoToggles, "presets">, string]> = [
     ["head", "头 / 视线"],
     ["body", "身体摆动"],
     ["blink", "眨眼"],
@@ -421,31 +513,79 @@ function capRenderSummary(manifest: CapabilityManifest, model: CapabilityModel, 
     const chip = capChip(label, () => {
       capAuto = { ...capAuto, [field]: !capAuto[field] };
       chip.classList.toggle("is-on", capAuto[field]);
-      capSaveAuto(dir);
+      if (capModel === model) {
+        capRig?.setAuto(capAuto);
+      }
+      if (active) {
+        capSaveAuto(dir);
+      }
     });
     chip.classList.toggle("is-on", capAuto[field]);
     host.auto.appendChild(chip);
   }
 
-  const layerList = manifest.layers ?? {
-    face: caps?.expressions ?? Object.keys(manifest.expressions),
-    pose: [],
-    appearance: []
-  };
+  const presets = manifest.presets ?? [];
+  if (presets.length > 0) {
+    const title = document.createElement("p");
+    title.className = "field-hint";
+    title.textContent = "自动表现预设";
+    host.auto.appendChild(title);
+    for (const preset of presets) {
+      const check = presetChecks.get(preset.id) ?? { usable: preset.usable, note: preset.reason ?? "" };
+      const enabled = capAuto.presets?.[preset.id] ?? preset.defaultEnabled;
+      const prefix =
+        preset.source === "gesture" ? "姿势" : preset.source === "emotion" ? "表情" : "待机姿势";
+      const chip = capChip(`${prefix} · ${preset.label}`, () => {
+        if (!check.usable) {
+          return;
+        }
+        const current = capAuto.presets?.[preset.id] ?? preset.defaultEnabled;
+        capAuto = {
+          ...capAuto,
+          presets: { ...(capAuto.presets ?? {}), [preset.id]: !current }
+        };
+        chip.classList.toggle("is-on", !current);
+        if (capModel === model) {
+          capRig?.setAuto(capAuto);
+        }
+        if (active) {
+          capSaveAuto(dir);
+        }
+      });
+      chip.classList.toggle("is-on", check.usable && enabled);
+      if (!check.usable) {
+        chip.disabled = true;
+        chip.classList.add("is-unavailable");
+        chip.title = check.note || "不可用";
+      } else if (check.note) {
+        chip.title = check.note;
+      } else if (preset.source === "emotion" && preset.trigger) {
+        chip.title = `情绪触发：${preset.trigger}`;
+      } else if (preset.source === "gesture") {
+        chip.title = `LLM 姿势意图：${preset.trigger}`;
+      }
+      host.auto.appendChild(chip);
+    }
+  }
 
   host.expressions.replaceChildren();
   if (layerList.face.length === 0) {
     host.expressions.textContent = "这个模型没有表情文件";
   }
   for (const name of layerList.face) {
-    host.expressions.appendChild(
-      capChip(name, () => {
-        if (capModel === model) {
-          void model.expression(name).catch(() => {});
-        }
+    const chip = capChip(name, () => {
+      for (const item of Array.from(host.expressions.querySelectorAll<HTMLButtonElement>("button"))) {
+        item.classList.toggle("is-on", item === chip);
+      }
+      if (capModel === model) {
+        capRig?.previewFace(name);
+      }
+      if (active) {
         capPetPreset("face", name);
-      })
-    );
+      }
+    });
+    capApplyChipCheck(chip, faceChecks.get(name) ?? { usable: true, note: "" });
+    host.expressions.appendChild(chip);
   }
 
   host.poses.replaceChildren();
@@ -453,14 +593,19 @@ function capRenderSummary(manifest: CapabilityManifest, model: CapabilityModel, 
     host.poses.textContent = "没有可叠的姿势特效";
   }
   for (const name of layerList.pose) {
-    host.poses.appendChild(
-      capChip(name, () => {
-        if (capModel === model) {
-          void model.expression(name).catch(() => {});
-        }
+    const chip = capChip(name, () => {
+      for (const item of Array.from(host.poses.querySelectorAll<HTMLButtonElement>("button"))) {
+        item.classList.toggle("is-on", item === chip);
+      }
+      if (capModel === model) {
+        capRig?.previewPose(name);
+      }
+      if (active) {
         capPetPreset("pose", name);
-      })
-    );
+      }
+    });
+    capApplyChipCheck(chip, poseChecks.get(name) ?? { usable: true, note: "" });
+    host.poses.appendChild(chip);
   }
 
   host.appearances.replaceChildren();
@@ -476,43 +621,62 @@ function capRenderSummary(manifest: CapabilityManifest, model: CapabilityModel, 
       capAppearance = next;
       chip.classList.toggle("is-on", !on);
       if (capModel === model) {
-        void model.expression(name).catch(() => {});
+        capRig?.setAppearances(capAppearance);
+        if (capRig?.isIsolation()) {
+          capRig.setPreviewFraming("full");
+        }
       }
-      capSaveAppearance(dir, next);
+      if (active) {
+        capSaveAppearance(dir, next);
+      }
     });
+    capApplyChipCheck(chip, appearanceChecks.get(name) ?? { usable: true, note: "" });
     chip.classList.toggle("is-on", capAppearance.includes(name));
     host.appearances.appendChild(chip);
   }
 
   host.motions.replaceChildren();
-  const groups = caps?.motionGroups ?? [];
   if (groups.length === 0) {
     host.motions.textContent = "这个模型没有动作组";
   }
   for (const group of groups) {
-    host.motions.appendChild(
-      capChip(`${group.name} ×${group.count}${group.sound ? " ♪" : ""}`, () => {
-        if (capModel === model) {
-          void model.motion(group.name, undefined, 3).catch(() => {});
-        }
+    const chip = capChip(`${group.name} ×${group.count}${group.sound ? " ♪" : ""}`, () => {
+      capClearSelection("#live2d-cap-motions");
+      capClearSelection("#live2d-cap-hits");
+      chip.classList.add("is-on");
+      if (capModel === model) {
+        capRig?.previewMotion(group.name);
+      }
+      if (active) {
         capPetPreset("motion", group.name);
-      })
-    );
+      }
+    });
+    capApplyChipCheck(chip, motionChecks.get(group.name) ?? { usable: true, note: "" });
+    host.motions.appendChild(chip);
   }
 
   host.hits.replaceChildren();
-  const areas = caps?.hitAreas ?? [];
   if (areas.length === 0) {
     host.hits.textContent = "这个模型没有声明命中区";
   }
   for (const name of areas) {
-    host.hits.appendChild(
-      capChip(name, () => {
-        if (capModel === model && name in (model.internalModel.motionManager.definitions ?? {})) {
-          void model.motion(name, undefined, 3).catch(() => {});
-        }
-      })
-    );
+    const chip = capChip(name, () => {
+      const definitions = model.internalModel.motionManager.definitions ?? {};
+      const group = name in definitions ? name : manifest.bindings.tapGroup;
+      capClearSelection("#live2d-cap-motions");
+      capClearSelection("#live2d-cap-hits");
+      if (group) {
+        chip.classList.add("is-on");
+      }
+      if (capModel === model && group) {
+        capRig?.previewHit(group);
+      }
+      if (active && group) {
+        capPetPreset("motion", group);
+      }
+    });
+    capApplyChipCheck(chip, hitChecks.get(name) ?? { usable: true, note: "" });
+    host.hits.appendChild(chip);
   }
 }
 
@@ -544,6 +708,7 @@ async function capLoad(dir: string, token: number): Promise<void> {
         live2dManifest?: (dir?: string) => Promise<CapabilityResult>;
         getSettings?: () => Promise<{
           appearance?: {
+            live2dDir?: string;
             live2dAppearance?: Record<string, string[]>;
             live2dFraming?: "auto" | "full" | "half";
             live2dAuto?: Record<string, Live2dAutoToggles>;
@@ -598,9 +763,6 @@ async function capLoad(dir: string, token: number): Promise<void> {
     host.note.textContent = "缺少 Live2D 运行时";
     return;
   }
-  if (pixi.live2d?.config) {
-    pixi.live2d.config.sound = true;
-  }
   if (!capTickerReady) {
     Model.registerTicker(pixi.Ticker);
     capTickerReady = true;
@@ -627,15 +789,59 @@ async function capLoad(dir: string, token: number): Promise<void> {
     capDestroy(model);
     return;
   }
+  const settings = await hoshi.getSettings?.().catch(() => null);
+  if (token !== capToken) {
+    capDestroy(model);
+    return;
+  }
+  const rigLib = (
+    globalThis as unknown as {
+      hoshiLive2dRig?: {
+        createLive2dRig(options: Live2dRigOptions): Live2dRig;
+      };
+    }
+  ).hoshiLive2dRig;
+  if (!rigLib) {
+    capDestroy(model);
+    host.note.textContent = "缺少 Live2D 运行时";
+    return;
+  }
   capFit(model);
   capDriverLib.restoreToggles(model.internalModel.coreModel, manifest.toggleIds ?? []);
   capDriverLib.applyDefaults(model.internalModel.coreModel, manifest.defaults);
   capDriverLib.ensureMaskCapacity(model);
+
+  capActiveDir = settings?.appearance?.live2dDir ?? "";
+  capAppearance = settings?.appearance?.live2dAppearance?.[dir] ?? [];
+  capFraming = settings?.appearance?.live2dFraming ?? "auto";
+  const auto = settings?.appearance?.live2dAuto?.[dir];
+  capAuto = {
+    head: auto?.head ?? true,
+    body: auto?.body ?? true,
+    blink: auto?.blink ?? true,
+    pose: auto?.pose ?? true,
+    variety: auto?.variety ?? true,
+    sound: auto?.sound ?? true,
+    presets: auto?.presets ? { ...auto.presets } : undefined
+  };
+
+  capRig?.dispose();
+  capRig = null;
   const previous = capModel;
   capModel = model;
   capManifest = manifest;
   capKey = `live2d:${dir}`;
-  capSyncPose(model, manifest);
+  capRig = rigLib.createLive2dRig({
+    model: model as unknown as Live2dRigModel,
+    manifest: manifest as unknown as Live2dRigManifest,
+    stage: { width: CAP_W, height: CAP_H, baseScale: capBaseScale(model) },
+    state: "idle",
+    emotion: "normal",
+    auto: capAuto,
+    framing: capFraming,
+    mouth: () => {}
+  });
+  capRig.setAppearances(capAppearance);
   app.stage.addChild(model);
   if (previous) {
     try {
@@ -646,48 +852,27 @@ async function capLoad(dir: string, token: number): Promise<void> {
     capDestroy(previous);
   }
   app.start?.();
-  if (manifest.bindings.idleGroup) {
-    void model.motion(manifest.bindings.idleGroup, undefined, 1).catch(() => {});
-  }
-  model.internalModel.motionManager.on("motionFinish", () => {
-    if (capModel === model && capManifest?.bindings.idleGroup) {
-      void model.motion(capManifest.bindings.idleGroup, undefined, 1).catch(() => {});
-    }
-  });
   host.stage.onpointermove = (event) => {
-    if (capModel !== model) {
+    if (capModel !== model || !capRig) {
       return;
     }
     const rect = app.view.getBoundingClientRect();
-    model.focus?.(event.clientX - rect.left, event.clientY - rect.top, true);
+    const x = event.clientX - rect.left;
+    const y = event.clientY - rect.top;
+    capRig.look((x - CAP_W / 2) / CAP_W, (CAP_H / 2 - y) / CAP_H);
   };
   host.stage.onpointerdown = (event) => {
-    if (capModel !== model || event.button !== 0) {
+    if (capModel !== model || !capRig || event.button !== 0) {
       return;
     }
     const rect = app.view.getBoundingClientRect();
-    const name = model.hitTest(event.clientX - rect.left, event.clientY - rect.top)[0];
-    if (name && name in (model.internalModel.motionManager.definitions ?? {})) {
-      void model.motion(name, undefined, 3).catch(() => {});
-    }
-  };
-  const settings = await hoshi.getSettings?.().catch(() => null);
-  if (token !== capToken) {
-    return;
-  }
-  capAppearance = settings?.appearance?.live2dAppearance?.[dir] ?? [];
-  capFraming = settings?.appearance?.live2dFraming ?? "auto";
-  const auto = settings?.appearance?.live2dAuto?.[dir];
-  capAuto = {
-    head: auto?.head ?? true,
-    body: auto?.body ?? true,
-    blink: auto?.blink ?? true,
-    pose: auto?.pose ?? true,
-    variety: auto?.variety ?? true,
-    sound: auto?.sound ?? true
+    const x = event.clientX - rect.left;
+    const y = event.clientY - rect.top;
+    capRig.hit(x, y);
   };
   capRenderSummary(manifest, model, dir);
-  host.note.textContent = "";
+  host.note.textContent =
+    capActiveDir && dir !== capActiveDir ? "预览非当前形象模型：仅表情/姿势预览，外观与构图不会保存" : "";
 }
 
 async function syncLive2dCapability(active: boolean): Promise<void> {

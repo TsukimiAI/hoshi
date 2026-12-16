@@ -38,10 +38,14 @@ export function bindLive2dMedia(ses: Session, getRoots: () => string[]): void {
       return new Response(body, {
         headers: {
           "Content-Type": "application/json",
-          "Content-Length": String(Buffer.byteLength(body))
+          "Content-Length": String(Buffer.byteLength(body)),
+          "Access-Control-Allow-Origin": "*"
         }
       });
     }
-    return serveLocalMedia(abs, request);
+    const response = serveLocalMedia(abs, request);
+    const headers = new Headers(response.headers);
+    headers.set("Access-Control-Allow-Origin", "*");
+    return new Response(response.body, { status: response.status, headers });
   });
 }

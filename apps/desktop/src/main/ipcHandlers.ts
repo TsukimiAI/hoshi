@@ -454,16 +454,26 @@ export function registerMainIpc(deps: IpcDeps): void {
     }
     const input = toggles as Record<string, unknown>;
     const next: Live2dAutoToggles = { ...DEFAULT_LIVE2D_AUTO };
-    for (const field of Object.keys(DEFAULT_LIVE2D_AUTO) as Array<keyof Live2dAutoToggles>) {
+    for (const field of ["head", "body", "blink", "pose", "variety", "sound"] as const) {
       if (typeof input[field] === "boolean") {
         next[field] = input[field];
       }
     }
+    if (typeof input.presets === "object" && input.presets !== null && !Array.isArray(input.presets)) {
+      const presets: Record<string, boolean> = {};
+      for (const [key, value] of Object.entries(input.presets as Record<string, unknown>)) {
+        if (typeof value === "boolean") {
+          presets[key] = value;
+        }
+      }
+      next.presets = presets;
+    }
     const settings = deps.getSettings();
-    const live2dAuto = { ...settings.appearance.live2dAuto, [dir.trim()]: next };
+    const key = resolve(dir.trim());
+    const live2dAuto = { ...settings.appearance.live2dAuto, [key]: next };
     // 同时写回角色档案：否则下一次 applyCharacter 会拿旧快照把开关回滚。
     const active = deps.getActiveCharacter();
-    if (active.assets.live2d?.dir === resolve(dir.trim())) {
+    if (active.assets.live2d?.dir === key) {
       deps.applyCharacter(deps.characters.update(active.id, { live2dAuto: next }));
     }
     deps.setSettings({
@@ -497,11 +507,12 @@ export function registerMainIpc(deps: IpcDeps): void {
   ipcMain.handle("hoshi:live2d-manifest", (_event, requestedDir?: unknown): Live2dManifestResult => {
     const settings = deps.getSettings();
     const activeDir = deps.getActiveCharacter().assets.live2d?.dir ?? "";
-    const requested = typeof requestedDir === "string" ? resolve(requestedDir.trim()) : "";
-    const dir =
-      requested && requested === activeDir
-        ? requested
-        : settings.appearance.live2dLibrary.find((item) => item.trim() === activeDir) ?? activeDir;
+    const rawRequested = typeof requestedDir === "string" ? requestedDir.trim() : "";
+    const requested = rawRequested ? resolve(rawRequested) : "";
+    const matched = requested
+      ? settings.appearance.live2dLibrary.find((item) => resolve(item.trim()) === requested)
+      : undefined;
+    const dir = matched ? resolve(matched.trim()) : activeDir;
     if (!dir.trim()) {
       return { ok: false, error: "未选择模型目录" };
     }

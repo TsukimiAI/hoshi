@@ -23,6 +23,9 @@ function createEmotionDriver(): Live2dDriver {
   let current: Live2dFramingTransform = { scale: 1, x: 0, y: 0 };
   let target: Live2dFramingTransform = { scale: 1, x: 0, y: 0 };
   let override: Live2dFramingSetting = "auto";
+  let appliedExpression = "";
+  let expressionActive = false;
+  let paused = false;
 
   const targetMode = (): Live2dFramingMode => {
     if (override !== "auto") {
@@ -58,9 +61,9 @@ function createEmotionDriver(): Live2dDriver {
     }
   };
 
-  const apply = (): void => {
+  const pickedEmotion = (): { picked: string; expression: string; group: string } => {
     if (!ctx) {
-      return;
+      return { picked: "", expression: "", group: "" };
     }
     const bindings = ctx.manifest.bindings;
     const available = new Set<string>([
@@ -69,27 +72,62 @@ function createEmotionDriver(): Live2dDriver {
       "normal"
     ]);
     const picked = pickEmotion(emotion, [...available]);
-    const expression = bindings.emotions[picked] ?? "";
-    if (expression) {
-      void ctx.model.expression(expression).catch(() => {});
-    } else {
+    return {
+      picked,
+      expression: bindings.emotions[picked] ?? "",
+      group: bindings.motions[picked] ?? ""
+    };
+  };
+
+  const applyExpression = (force: boolean): void => {
+    if (!ctx) {
+      return;
+    }
+    const { expression } = pickedEmotion();
+    const preset = ctx.manifest.presets?.find(
+      (item) => item.kind === "face" && item.source === "emotion" && item.target === expression
+    );
+    const expressionOn =
+      !!expression &&
+      (!preset || (preset.usable && (ctx.auto?.presets?.[preset.id] ?? preset.defaultEnabled)));
+    if (expressionOn) {
+      if (force || !expressionActive || appliedExpression !== expression) {
+        ctx.expression(expression);
+        appliedExpression = expression;
+        expressionActive = true;
+      }
+      return;
+    }
+    if (force || expressionActive) {
       ctx.resetExpression();
       ctx.restoreToggles();
       ctx.applyDefaults();
+      appliedExpression = "";
+      expressionActive = false;
     }
-    const group = bindings.motions[picked] ?? "";
-    if (group && group !== ctx.manifest.bindings.idleGroup) {
+  };
+
+  const applyMotion = (force: boolean): void => {
+    if (!ctx) {
+      return;
+    }
+    const { group } = pickedEmotion();
+    const idle = ctx.manifest.bindings.idleGroup;
+    if (group && group !== idle) {
+      if (!force && gesture === group) {
+        return;
+      }
       gesture = group;
-      ctx.motion(group, 3);
+      ctx.motion(group, 3, "emotion");
       return;
     }
     if (!gesture) {
       return;
     }
     gesture = "";
-    ctx.stopMotions();
-    if (ctx.manifest.bindings.idleGroup) {
-      ctx.motion(ctx.manifest.bindings.idleGroup, 1);
+    ctx.stopMotions("emotion");
+    if (idle) {
+      ctx.motion(idle, 1, "emotion");
     }
   };
 
@@ -98,6 +136,9 @@ function createEmotionDriver(): Live2dDriver {
       ctx = next;
       gesture = "";
       elapsed = 0;
+      paused = false;
+      appliedExpression = "";
+      expressionActive = false;
       motion.reset();
       const raw = next.core._parameterIds ?? [];
       const ids = raw.filter((id): id is string => typeof id === "string" && id.length > 0);
@@ -105,15 +146,24 @@ function createEmotionDriver(): Live2dDriver {
       base = { scale: next.stage.baseScale, width: next.stage.width, height: next.stage.height };
       current = framingOf(targetMode(), base);
       retarget();
-      apply();
+      applyExpression(true);
+      applyMotion(true);
     },
     setState(next: Live2dDriverState): void {
       state = next;
       retarget();
     },
     emotion(next: string): void {
+      if (!ctx) {
+        emotion = next;
+        return;
+      }
+      if (next === emotion) {
+        return;
+      }
       emotion = next;
-      apply();
+      applyExpression(true);
+      applyMotion(true);
     },
     attention(): void {
       motion.startAttention(performance.now());
@@ -128,7 +178,7 @@ function createEmotionDriver(): Live2dDriver {
       motion.startAttention(performance.now());
       const group = ctx.manifest.bindings.tapGroup;
       if (group) {
-        ctx.motion(group, 3);
+        ctx.motion(group, 3, "tap");
       }
     },
     hit(name: string): boolean {
@@ -139,20 +189,46 @@ function createEmotionDriver(): Live2dDriver {
       if (!(name in groups)) {
         return false;
       }
-      ctx.motion(name, 3);
+      ctx.motion(name, 3, "tap");
       return true;
     },
     setAuto(toggles: Live2dAutoToggles): void {
-      if (ctx) {
-        ctx.auto = toggles;
+      if (!ctx) {
+        return;
       }
+      ctx.auto = toggles;
+      applyExpression(false);
+    },
+    refreshExpression(): void {
+      if (!ctx) {
+        return;
+      }
+      applyExpression(true);
     },
     setFraming(mode: Live2dFramingSetting): void {
       override = mode;
       retarget();
     },
+    setStage(stage: { width: number; height: number; baseScale: number }): void {
+      base = { scale: stage.baseScale, width: stage.width, height: stage.height };
+      retarget();
+    },
+    setPaused(next: boolean): void {
+      paused = next;
+    },
+    isFramingSettled(): boolean {
+      return (
+        Math.abs(current.scale - target.scale) < 1e-3 &&
+        Math.abs(current.x - target.x) < 0.5 &&
+        Math.abs(current.y - target.y) < 0.5
+      );
+    },
     beforeUpdate(now: number, delta: number): void {
       if (!ctx) {
+        return;
+      }
+      if (paused) {
+        animate(delta);
         return;
       }
       elapsed += delta;
@@ -191,6 +267,8 @@ function createEmotionDriver(): Live2dDriver {
     dispose(): void {
       ctx = null;
       gesture = "";
+      appliedExpression = "";
+      expressionActive = false;
       motion.reset();
     }
   };

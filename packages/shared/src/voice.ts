@@ -1,4 +1,5 @@
 import type { Emotion } from "./emotion";
+import type { Live2dGesture } from "./live2d";
 
 /** 一轮语音对话的标识。generation 每开一轮自增，过期事件靠它丢弃。 */
 export interface VoiceScope {
@@ -21,7 +22,7 @@ export type VoiceServerMessage =
   | { type: "status"; phase: "listening" | "thinking" | "speaking" | "idle"; scope: VoiceScope | null }
   | { type: "partial"; text: string; scope: VoiceScope }
   | { type: "final"; text: string; scope: VoiceScope }
-  | { type: "sentence"; text: string; emotion: Emotion; index: number; scope: VoiceScope }
+  | { type: "sentence"; text: string; emotion: Emotion; index: number; gesture?: Live2dGesture; scope: VoiceScope }
   | { type: "emotion"; emotion: Emotion; scope: VoiceScope }
   | { type: "audio_begin"; scope: VoiceScope; index: number; sampleRate: number }
   | { type: "audio_end"; scope: VoiceScope; index: number }

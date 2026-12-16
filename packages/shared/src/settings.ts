@@ -170,6 +170,8 @@ export interface Live2dAutoToggles {
   pose: boolean;
   variety: boolean;
   sound: boolean;
+  /** 按模型预设目录 id 的自动触发开关；缺省视为开启 */
+  presets?: Record<string, boolean>;
 }
 
 export const DEFAULT_LIVE2D_AUTO: Live2dAutoToggles = {
@@ -682,9 +684,21 @@ function readLive2dAuto(
       continue;
     }
     const toggles: Live2dAutoToggles = { ...DEFAULT_LIVE2D_AUTO };
-    for (const field of Object.keys(DEFAULT_LIVE2D_AUTO) as Array<keyof Live2dAutoToggles>) {
+    for (const field of ["head", "body", "blink", "pose", "variety", "sound"] as const) {
       if (typeof raw[field] === "boolean") {
         toggles[field] = raw[field];
+      }
+    }
+    if (isRecord(raw.presets)) {
+      const presets: Record<string, boolean> = {};
+      for (const [presetId, enabled] of Object.entries(raw.presets)) {
+        const id = presetId.trim();
+        if (id && typeof enabled === "boolean") {
+          presets[id] = enabled;
+        }
+      }
+      if (Object.keys(presets).length > 0) {
+        toggles.presets = presets;
       }
     }
     out[dir] = toggles;
