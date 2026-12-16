@@ -2,11 +2,12 @@ import type {
   AgentEvent,
   Emotion,
   EmotionAssessment,
+  Live2dGesture,
   LlmUsage,
   SentenceEvent
 } from "@hoshi/shared";
 import { isAbortTimeout, mergeTimeoutSignal, type LlmMessage, type StreamChatPart } from "./llm/openai";
-import { resolveSentenceEmotion } from "./emotion";
+import { extractSentenceGesture, resolveSentenceEmotion } from "./emotion";
 import { EmotionStateCollector } from "./emotionState";
 import type { PersonaConfig } from "./persona";
 import { DESK_CRITIC_PROMPT, DESK_FORM_PROMPT, parseDeskCanvasChoice, parseDeskCritic, type DeskCanvasChoice } from "./retrieval/plan";
@@ -93,6 +94,7 @@ export async function reviewCanvas(
 interface ResolvedSentence {
   text: string;
   emotion: Emotion;
+  gesture: Live2dGesture | null;
 }
 
 /** 去掉括号动作、空白与内部口播；不达标返回 null。 */
@@ -107,7 +109,8 @@ function sanitizeSpoken(text: string, keepParenText: boolean): string | null {
 }
 
 function resolveSentence(persona: PersonaConfig, sentence: string, keepParenText: boolean): ResolvedSentence | null {
-  const parsed = resolveSentenceEmotion(sentence, persona.defaultEmotion);
+  const gestureParsed = extractSentenceGesture(sentence);
+  const parsed = resolveSentenceEmotion(gestureParsed.text, persona.defaultEmotion);
   const text = sanitizeSpoken(parsed.text, keepParenText);
   if (!text) {
     return null;
@@ -116,11 +119,14 @@ function resolveSentence(persona: PersonaConfig, sentence: string, keepParenText
   if (keepParenText && !hasSpeechContent(text.replace(/[（(][^（）()]*[）)]/g, ""))) {
     return null;
   }
-  return { text, emotion: parsed.emotion };
+  return { text, emotion: parsed.emotion, gesture: gestureParsed.gesture };
 }
 
-function sentenceEvent(text: string, emotion: Emotion, index: number): SentenceEvent {
-  return { event: "sentence", data: { text, emotion, index } };
+function sentenceEvent(text: string, emotion: Emotion, index: number, gesture: Live2dGesture | null): SentenceEvent {
+  return {
+    event: "sentence",
+    data: { text, emotion, index, ...(gesture ? { gesture } : {}) }
+  };
 }
 
 const REASONING_CUE =
@@ -232,7 +238,7 @@ function toSentence(
   keepParenText: boolean
 ): SentenceEvent | null {
   const item = resolveSentence(persona, sentence, keepParenText);
-  return item ? sentenceEvent(item.text, item.emotion, index) : null;
+  return item ? sentenceEvent(item.text, item.emotion, index, item.gesture) : null;
 }
 
 export async function* streamSentences(

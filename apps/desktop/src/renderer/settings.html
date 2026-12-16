@@ -369,7 +369,7 @@
               <div class="live2d-panel-body">
                 <div id="live2d-cap-stage" class="live2d-cap-stage"></div>
                 <div class="live2d-cap-lists">
-                  <pre id="live2d-cap-summary" class="live2d-cap-summary"></pre>
+                  <div id="live2d-cap-summary" class="live2d-cap-summary"></div>
                   <p class="field-hint">构图（桌宠）</p>
                   <div id="live2d-cap-framing" class="live2d-chips"></div>
                   <p class="field-hint">自动行为（桌宠）</p>
@@ -487,6 +487,8 @@
             <div class="section-card">
               <p class="group-label">说</p>
               <label class="plugin-toggle"><input id="ttsEnabled" type="checkbox" />语音播报</label>
+              <p class="field-hint">开启太多进程（应用，浏览器等）会因为内存占用过多而导致语音合成卡顿</p>
+              <p class="field-hint">本地 GSV 长时间空闲后可能会出现语音合成变慢的情况，重启 GSV 进程即可恢复</p>
               <label>括号里的内容
                 <select id="parenSpeech">
                   <option value="auto">自动：跳过动作描写，念补充说明</option>
@@ -721,7 +723,11 @@
     <script src="./pixi.min.js"></script>
     <script src="./live2dMotion.js"></script>
     <script src="./live2dDriver.js"></script>
+    <script src="./live2dDriverEmotion.js"></script>
+    <script src="./live2dDriverVts.js"></script>
+    <script src="./live2dLayer.js"></script>
     <script src="./live2dPose.js"></script>
+    <script src="./live2dRig.js"></script>
     <script src="./live2dCapability.js"></script>
     <script src="./settingsPanels.js"></script>
     <script src="./settings.js"></script>

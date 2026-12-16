@@ -152,7 +152,8 @@ async function bootstrap() {
       blink: auto?.blink ?? true,
       pose: auto?.pose ?? true,
       variety: auto?.variety ?? true,
-      sound: auto?.sound ?? true
+      sound: auto?.sound ?? true,
+      presets: auto?.presets
     });
     const requested: "sprite" | "live2d" = appearance?.avatar === "live2d" ? "live2d" : "sprite";
     await petAvatarApply(requested);
@@ -176,7 +177,8 @@ async function bootstrap() {
           setEmotion: (emotion) => stageSetEmotion(emotion),
           setState: (state) => stageSetState(state),
           stopMouth: () => stageMouthStop(),
-          attention: () => stageAttention()
+          attention: () => stageAttention(),
+          gesture: (gesture) => stageSetGesture(gesture)
         })
       );
       return;
@@ -365,8 +367,8 @@ async function bootstrap() {
         void wake.stop();
       }
     },
-    sentenceEmotion: (index, emotion) => {
-      presenter.onSentenceStart(index, emotion);
+    sentenceEmotion: (index, emotion, gesture) => {
+      presenter.onSentenceStart(index, emotion, gesture);
     },
     speechIdle: () => {
       if (liveActive) {
@@ -1658,8 +1660,8 @@ async function bootstrap() {
           return;
         }
         consumeEvent(event, {
-          onSentence: ({ text, emotion }) => {
-            voice.say(text, emotion);
+          onSentence: ({ text, emotion, gesture }) => {
+            voice.say(text, emotion, gesture);
           },
           onEmotion: (emotion) => {
             presenter.setEmotion(emotion);
@@ -1921,7 +1923,7 @@ async function bootstrap() {
           return;
         }
         consumeEvent(event, {
-          onSentence: ({ text, emotion }) => {
+          onSentence: ({ text, emotion, gesture }) => {
             if (!began) {
               // 截图/上传期间用户可能已经开口，别把这一轮的用户语音顶掉。
               if (petSpeechBusy()) {
@@ -1938,7 +1940,7 @@ async function bootstrap() {
               speechRun = voice.beginTurn(ttsEnabled).run;
               glanceSpeechRun = speechRun;
             }
-            voice.say(text, emotion);
+            voice.say(text, emotion, gesture);
           },
           onEmotion: (emotion) => {
             presenter.setEmotion(emotion);

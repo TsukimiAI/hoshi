@@ -12,7 +12,7 @@ interface VoiceClientHooks {
   /** 第 index 句播完。 */
   spokenEnd?: (index: number) => void;
   /** 第 index 句表情应用（音频开播或无 TTS 回退）。 */
-  sentenceEmotion?: (index: number, emotion: Emotion) => void;
+  sentenceEmotion?: (index: number, emotion: Emotion, gesture?: Live2dGesture) => void;
   emotion: (emotion: Emotion) => void;
   state: (state: Live2dDriverState) => void;
   speechIdle: () => void;
@@ -102,7 +102,7 @@ class VoiceClient {
       gapMs: hooks.gapMs,
       spoken: (index) => hooks.spoken?.(index),
       spokenEnd: (index) => hooks.spokenEnd?.(index),
-      sentenceEmotion: (index, emotion) => hooks.sentenceEmotion?.(index, emotion)
+      sentenceEmotion: (index, emotion, gesture) => hooks.sentenceEmotion?.(index, emotion, gesture)
     });
   }
 
@@ -126,8 +126,8 @@ class VoiceClient {
     return this.speech.begin("tts", speak);
   }
 
-  say(text: string, emotion: Emotion): void {
-    this.speech.say(text, emotion);
+  say(text: string, emotion: Emotion, gesture?: Live2dGesture): void {
+    this.speech.say(text, emotion, gesture);
   }
 
   setCompanionEmotion(emotion: Emotion | null): void {
@@ -636,7 +636,11 @@ class VoiceClient {
       return;
     }
     if (type === "sentence") {
-      this.speech.say(String(rec.text ?? ""), rec.emotion as Emotion);
+      this.speech.say(
+        String(rec.text ?? ""),
+        rec.emotion as Emotion,
+        typeof rec.gesture === "string" ? (rec.gesture as Live2dGesture) : undefined
+      );
       return;
     }
     if (type === "emotion") {

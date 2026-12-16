@@ -6,6 +6,7 @@ interface PresentationAdapter {
   onReset(defaultEmotion: Emotion): void;
   clearCache?(): void;
   attention?(): void;
+  onGesture?(gesture: Live2dGesture): void;
   dispose(): void;
 }
 
@@ -31,7 +32,7 @@ interface Presentation {
   onVoiceState(next: string): void;
   onSpeechIdle(): void;
   setEmotion(emotion: Emotion): void;
-  onSentenceStart(index: number, emotion: Emotion): void;
+  onSentenceStart(index: number, emotion: Emotion, gesture?: Live2dGesture): void;
   refreshEmotion(): void;
   clearCache(): void;
   attention(): void;
@@ -54,6 +55,7 @@ function createPresentation(options: PresentationOptions): Presentation {
   let hasResetHandle = false;
   let appliedSentenceIndex: number | null = null;
   let appliedSentenceEmotion: Emotion | null = null;
+  let appliedSentenceGesture: Live2dGesture | null = null;
 
   const cancelReset = (): void => {
     if (!hasResetHandle) {
@@ -123,6 +125,7 @@ function createPresentation(options: PresentationOptions): Presentation {
       turnActive = true;
       appliedSentenceIndex = null;
       appliedSentenceEmotion = null;
+      appliedSentenceGesture = null;
       cancelReset();
       setState("thinking");
     },
@@ -130,6 +133,7 @@ function createPresentation(options: PresentationOptions): Presentation {
       turnActive = false;
       appliedSentenceIndex = null;
       appliedSentenceEmotion = null;
+      appliedSentenceGesture = null;
       if (ok) {
         if (state === "speaking") {
           return;
@@ -150,6 +154,7 @@ function createPresentation(options: PresentationOptions): Presentation {
       turnActive = false;
       appliedSentenceIndex = null;
       appliedSentenceEmotion = null;
+      appliedSentenceGesture = null;
       cancelReset();
       state = "idle";
       emotion = defaultEmotion;
@@ -225,13 +230,26 @@ function createPresentation(options: PresentationOptions): Presentation {
       }
       emitEmotion(next, false, true);
     },
-    onSentenceStart(index: number, next: Emotion): void {
-      if (appliedSentenceIndex === index && appliedSentenceEmotion === next) {
+    onSentenceStart(index: number, next: Emotion, gesture?: Live2dGesture): void {
+      const nextGesture = gesture ?? null;
+      if (
+        appliedSentenceIndex === index &&
+        appliedSentenceEmotion === next &&
+        appliedSentenceGesture === nextGesture
+      ) {
         return;
       }
+      const sameEmotion = appliedSentenceIndex === index && appliedSentenceEmotion === next;
+      const gestureChanged = Boolean(nextGesture) && (appliedSentenceIndex !== index || appliedSentenceGesture !== nextGesture);
       appliedSentenceIndex = index;
       appliedSentenceEmotion = next;
-      emitEmotion(next, false, true);
+      appliedSentenceGesture = nextGesture;
+      if (!sameEmotion) {
+        emitEmotion(next, false, true);
+      }
+      if (gestureChanged && nextGesture) {
+        adapter?.onGesture?.(nextGesture);
+      }
     },
     refreshEmotion(): void {
       cancelReset();

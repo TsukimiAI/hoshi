@@ -1,3 +1,5 @@
+type Live2dGesture = "heart" | "comfort" | "hold_star" | "lean";
+
 type Emotion =
   | "normal"
   | "happy"
@@ -59,7 +61,7 @@ function emotionFromEmotionLabel(label: EmotionLabel | null | undefined): Emotio
 
 type AgentEvent =
   | { event: "emotion"; data: { emotion: Emotion } }
-  | { event: "sentence"; data: { text: string; emotion: Emotion; index: number } }
+  | { event: "sentence"; data: { text: string; emotion: Emotion; index: number; gesture?: Live2dGesture } }
   | { event: "done"; data: { ok: true; emotionAssessment?: EmotionAssessment } }
   | { event: "error"; data: { message: string } }
   | { event: "citation"; data: { callId: string; citations: CitationItem[] } }
@@ -184,7 +186,7 @@ interface HoshiApi {
           lipSyncIds: string[];
           capabilities?: {
             expressions: string[];
-            motionGroups: Array<{ name: string; count: number; sound: boolean }>;
+            motionGroups: Array<{ name: string; count: number; sound: boolean; loop?: boolean }>;
             hitAreas: string[];
             lipSyncIds: string[];
             toggleIds: string[];
@@ -371,7 +373,7 @@ function stripVisibleEmotionMarks(text: string): string {
 function consumeEvent(
   event: AgentEvent,
   handlers: {
-    onSentence: (data: { text: string; emotion: Emotion }) => void;
+    onSentence: (data: { text: string; emotion: Emotion; gesture?: Live2dGesture }) => void;
     onEmotion: (emotion: Emotion) => void;
     onDone: (data: { emotionAssessment?: EmotionAssessment }) => void;
     onError: (message: string) => void;
@@ -385,7 +387,11 @@ function consumeEvent(
       handlers.onEmotion(event.data.emotion);
       return;
     }
-    handlers.onSentence({ text, emotion: event.data.emotion });
+    handlers.onSentence({
+      text,
+      emotion: event.data.emotion,
+      ...(event.data.gesture ? { gesture: event.data.gesture } : {})
+    });
     return;
   }
   if (event.event === "emotion") {

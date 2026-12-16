@@ -97,6 +97,7 @@ function createPoseController(
   const active = new Array<number>(groups.length).fill(-1);
   const weights = new Array<number[]>(groups.length);
   const indices = new Map<string, number>();
+  const lastWritten = new Map<number, number>();
 
   const indexOf = (core: Live2dPoseCore, id: string): number => {
     const cached = indices.get(id);
@@ -124,24 +125,40 @@ function createPoseController(
       for (let i = 0; i < groups.length; i += 1) {
         const group = groups[i]!;
         const current = weights[i] ?? initWeights(core, i);
-        // 读到的值来自 motion 的 PartOpacity 曲线（帧末 loadParameters 会撤销本层写入）。
-        let visible = -1;
-        let visibleOpacity = 0.5;
-        for (let j = 0; j < group.length; j += 1) {
-          const index = indexOf(core, group[j]!.id);
-          if (index < 0) {
-            continue;
-          }
-          const opacity = core.getPartOpacityByIndex(index);
-          if (opacity > visibleOpacity) {
-            visible = j;
-            visibleOpacity = opacity;
+        // 只把「不是本控制器上帧写出的值」当作 motion 切换部件的信号。
+        let external = false;
+        for (let j = 0; j < group.length && !external; j += 1) {
+          for (const id of [group[j]!.id, ...group[j]!.link]) {
+            const index = indexOf(core, id);
+            if (index < 0) {
+              continue;
+            }
+            const written = lastWritten.get(index);
+            if (written !== undefined && Math.abs(core.getPartOpacityByIndex(index) - written) > 1e-3) {
+              external = true;
+              break;
+            }
           }
         }
-        if (active[i]! < 0) {
-          active[i] = visible >= 0 ? visible : 0;
-        } else if (visible >= 0 && visible !== active[i]) {
-          active[i] = visible;
+        if (active[i]! < 0 || external) {
+          let visible = -1;
+          let visibleOpacity = 0.5;
+          for (let j = 0; j < group.length; j += 1) {
+            const index = indexOf(core, group[j]!.id);
+            if (index < 0) {
+              continue;
+            }
+            const opacity = core.getPartOpacityByIndex(index);
+            if (opacity > visibleOpacity) {
+              visible = j;
+              visibleOpacity = opacity;
+            }
+          }
+          if (active[i]! < 0) {
+            active[i] = visible >= 0 ? visible : 0;
+          } else if (visible >= 0 && visible !== active[i]) {
+            active[i] = visible;
+          }
         }
         for (let j = 0; j < group.length; j += 1) {
           const goal = j === active[i] ? 1 : 0;
@@ -152,6 +169,7 @@ function createPoseController(
             const index = indexOf(core, id);
             if (index >= 0) {
               core.setPartOpacityByIndex(index, next);
+              lastWritten.set(index, next);
             }
           }
         }
@@ -161,6 +179,7 @@ function createPoseController(
       active.fill(-1);
       weights.length = 0;
       indices.clear();
+      lastWritten.clear();
     }
   };
 }

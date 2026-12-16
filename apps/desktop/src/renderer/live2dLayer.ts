@@ -19,6 +19,7 @@ interface Live2dLayerEntry {
   weight: number;
   target: number;
   constant: boolean;
+  holdFirst: boolean;
 }
 
 interface Live2dExpressionLayer {
@@ -75,24 +76,52 @@ function parseExpressionJson(value: unknown): Live2dParsedExpression | null {
   };
 }
 
-function writeParameter(
+function clampLayerValue(value: number, min: number, max: number): number {
+  if (!Number.isFinite(value)) {
+    return min;
+  }
+  const lo = Number.isFinite(min) ? min : value;
+  const hi = Number.isFinite(max) ? max : value;
+  return Math.min(hi, Math.max(lo, value));
+}
+
+function easeLayerWeight(value: number): number {
+  const t = Math.max(0, Math.min(1, value));
+  return t * t * (3 - 2 * t);
+}
+
+function writeBlended(
   core: Live2dDriverParamCore,
-  parameter: Live2dLayerParameter,
+  id: string,
+  blend: Live2dLayerBlend,
+  value: number,
   weight: number
 ): void {
-  if (weight <= 0 || core.getParameterIndex(parameter.id) < 0) {
+  if (weight <= 0) {
     return;
   }
-  if (parameter.blend === "multiply") {
-    core.multiplyParameterValueById(parameter.id, 1 + (parameter.value - 1) * weight);
+  const index = core.getParameterIndex(id);
+  if (index < 0) {
     return;
   }
-  if (parameter.blend === "overwrite") {
-    const current = core.getParameterValueById(parameter.id);
-    core.setParameterValueById(parameter.id, current + (parameter.value - current) * weight);
-    return;
+  const current = core.getParameterValueById(id);
+  let next: number;
+  if (blend === "multiply") {
+    next = current * (1 + (value - 1) * weight);
+  } else if (blend === "overwrite") {
+    next = current + (value - current) * weight;
+  } else {
+    next = current + value * weight;
   }
-  core.addParameterValueById(parameter.id, parameter.value * weight);
+  core.setParameterValueById(
+    id,
+    clampLayerValue(next, core.getParameterMinimumValue(index), core.getParameterMaximumValue(index))
+  );
+}
+
+interface LayerBlendBucket {
+  sum: number;
+  weight: number;
 }
 
 function createExpressionLayer(): Live2dExpressionLayer {
@@ -103,7 +132,8 @@ function createExpressionLayer(): Live2dExpressionLayer {
     parsed: Live2dParsedExpression,
     target: number,
     weight: number,
-    constant: boolean
+    constant: boolean,
+    holdFirst = false
   ): void => {
     const existing = entries.get(name);
     if (existing) {
@@ -111,6 +141,9 @@ function createExpressionLayer(): Live2dExpressionLayer {
       existing.constant = constant;
       if (constant) {
         existing.weight = 1;
+      }
+      if (target > 0) {
+        existing.holdFirst = false;
       }
       return;
     }
@@ -120,18 +153,28 @@ function createExpressionLayer(): Live2dExpressionLayer {
       fadeOut: parsed.fadeOut,
       weight,
       target,
-      constant
+      constant,
+      holdFirst
     });
   };
 
   return {
     play(name: string, parsed: Live2dParsedExpression): void {
+      const smooth = parsed.fadeIn > 0;
+      let switching = false;
       for (const [key, entry] of entries) {
         if (key !== name && !entry.constant) {
+          if (entry.weight > 0 || entry.target > 0) {
+            switching = true;
+          }
+          // 交叉淡入首帧新旧都不推进，旧表情完整保留一帧后再平滑交接。
+          if (smooth && entry.target > 0 && entry.weight > 0) {
+            entry.holdFirst = true;
+          }
           entry.target = 0;
         }
       }
-      add(name, parsed, 1, 0, false);
+      add(name, parsed, 1, 0, false, switching && smooth);
     },
     release(): void {
       for (const entry of entries.values()) {
@@ -160,26 +203,121 @@ function createExpressionLayer(): Live2dExpressionLayer {
     beforeUpdate(core: Live2dDriverParamCore, delta: number): void {
       const step = Math.max(0, delta);
       for (const [name, entry] of entries) {
-        if (entry.weight < entry.target) {
+        if (entry.holdFirst) {
+          entry.holdFirst = false;
+        } else if (entry.weight < entry.target) {
           entry.weight = Math.min(entry.target, entry.weight + step / Math.max(0.01, entry.fadeIn));
         } else if (entry.weight > entry.target) {
           entry.weight = Math.max(entry.target, entry.weight - step / Math.max(0.01, entry.fadeOut));
         }
         if (entry.weight <= 0 && entry.target <= 0) {
           entries.delete(name);
+        }
+      }
+
+      const transient = new Map<string, Map<Live2dLayerBlend, LayerBlendBucket>>();
+      const strengths = new Map<string, number>();
+      for (const entry of entries.values()) {
+        const eased = easeLayerWeight(entry.weight);
+        if (eased <= 0) {
+          continue;
+        }
+        if (entry.constant) {
+          for (const parameter of entry.parameters) {
+            writeBlended(core, parameter.id, parameter.blend, parameter.value, eased);
+          }
           continue;
         }
         for (const parameter of entry.parameters) {
-          writeParameter(core, parameter, entry.weight);
+          let groups = transient.get(parameter.id);
+          if (!groups) {
+            groups = new Map();
+            transient.set(parameter.id, groups);
+          }
+          const bucket = groups.get(parameter.blend) ?? { sum: 0, weight: 0 };
+          bucket.sum += eased * parameter.value;
+          bucket.weight += eased;
+          groups.set(parameter.blend, bucket);
+          strengths.set(parameter.id, Math.min(1, (strengths.get(parameter.id) ?? 0) + eased));
+        }
+      }
+
+      for (const [id, groups] of transient) {
+        const strength = strengths.get(id) ?? 1;
+        for (const blend of ["overwrite", "multiply", "add"] as const) {
+          const bucket = groups.get(blend);
+          if (!bucket || bucket.weight <= 0) {
+            continue;
+          }
+          writeBlended(core, id, blend, bucket.sum / bucket.weight, strength);
         }
       }
     }
   };
 }
 
+interface Live2dLoopMotion {
+  setIsLoop?(loop: boolean): void;
+}
+
+interface Live2dLoopMotionManager {
+  motionGroups?: Record<string, Array<Live2dLoopMotion | null>>;
+  loadMotion?(group: string, index: number): Promise<Live2dLoopMotion | null | undefined>;
+}
+
+const loopPatchedManagers = new WeakSet<object>();
+const loopGroupByManager = new WeakMap<object, Set<string>>();
+
+/**
+ * pixi-live2d-display 解析了 Meta.Loop 却从不下发 setIsLoop，循环动作只能播完重播。
+ * 包装该实例的 loadMotion 并在首次播放前把已预加载动作一并置为循环，避免与 startMotion 竞态。
+ */
+function applyLoopMotions(motionManager: Live2dLoopMotionManager | null | undefined, loopGroups: readonly string[]): void {
+  if (!motionManager) {
+    return;
+  }
+  let groups = loopGroupByManager.get(motionManager);
+  if (!groups) {
+    groups = new Set<string>();
+    loopGroupByManager.set(motionManager, groups);
+  }
+  for (const group of loopGroups) {
+    groups.add(group);
+  }
+  if (!loopPatchedManagers.has(motionManager)) {
+    loopPatchedManagers.add(motionManager);
+    const original = motionManager.loadMotion;
+    if (typeof original === "function") {
+      motionManager.loadMotion = function (this: Live2dLoopMotionManager, group: string, index: number) {
+        const pending = original.call(this, group, index);
+        const manager = this;
+        if (!groups?.has(group)) {
+          return pending;
+        }
+        return Promise.resolve(pending).then((motion) => {
+          if (manager === motionManager && groups?.has(group)) {
+            motion?.setIsLoop?.(true);
+          }
+          return motion;
+        });
+      };
+    }
+  }
+  for (const group of loopGroups) {
+    const list = motionManager.motionGroups?.[group];
+    if (!Array.isArray(list)) {
+      continue;
+    }
+    for (const motion of list) {
+      motion?.setIsLoop?.(true);
+    }
+  }
+}
+
 (globalThis as unknown as {
   hoshiLive2dLayer: {
     parseExpressionJson: typeof parseExpressionJson;
     createExpressionLayer: typeof createExpressionLayer;
+    applyLoopMotions: typeof applyLoopMotions;
   };
-}).hoshiLive2dLayer = { parseExpressionJson, createExpressionLayer };
+}).hoshiLive2dLayer = { parseExpressionJson, createExpressionLayer, applyLoopMotions };

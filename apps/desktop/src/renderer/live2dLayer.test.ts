@@ -93,7 +93,7 @@ describe("live2d expression layer", () => {
     expect(values.get("A")).toBeCloseTo(10, 4);
   });
 
-  it("切换表情时旧表情淡出", () => {
+  it("切换表情首帧旧表情保留，之后交叉淡出", () => {
     const { core, values, reset } = mockCore(["A", "B"]);
     const layer = lib.createExpressionLayer();
     layer.play("a", parsed("A", 10));
@@ -101,11 +101,94 @@ describe("live2d expression layer", () => {
     reset();
     layer.play("b", parsed("B", 6));
     layer.beforeUpdate(core, 0.5);
-    expect(values.get("A")).toBeLessThan(10);
+    expect(values.get("A")).toBeCloseTo(10, 4);
+    expect(values.get("B") ?? 0).toBe(0);
+    reset();
+    layer.beforeUpdate(core, 0.5);
+    expect(values.get("A")).toBeCloseTo(5, 4);
+    expect(values.get("B")).toBeCloseTo(3, 4);
     reset();
     layer.beforeUpdate(core, 1);
     expect(layer.playing()).toEqual(["b"]);
     expect(values.get("B")).toBeCloseTo(6, 4);
+  });
+
+  it("同参数连续切换时按权重归一化混合不叠加超调", () => {
+    const { core, values, reset } = mockCore(["A"]);
+    const layer = lib.createExpressionLayer();
+    layer.play("a", parsed("A", 10));
+    layer.beforeUpdate(core, 1);
+    reset();
+    layer.play("b", parsed("A", 4));
+    layer.beforeUpdate(core, 0.25);
+    const first = values.get("A") ?? 0;
+    expect(first).toBeCloseTo(10, 4);
+    reset();
+    layer.beforeUpdate(core, 0.25);
+    const second = values.get("A") ?? 0;
+    expect(second).toBeGreaterThan(4);
+    expect(second).toBeLessThan(first);
+    reset();
+    layer.beforeUpdate(core, 0.25);
+    const third = values.get("A") ?? 0;
+    expect(third).toBeLessThan(second);
+    expect(third).toBeGreaterThan(4);
+    reset();
+    layer.beforeUpdate(core, 0.5);
+    expect(layer.playing()).toEqual(["b"]);
+    expect(values.get("A")).toBeCloseTo(4, 4);
+  });
+
+  it("同参数覆盖类 blend 平滑交接且不超调", () => {
+    const { core, values, reset } = mockCore(["O"]);
+    const layer = lib.createExpressionLayer();
+    layer.play("a", parsed("O", 10, "overwrite"));
+    layer.beforeUpdate(core, 1);
+    reset();
+    layer.play("b", parsed("O", 2, "overwrite"));
+    layer.beforeUpdate(core, 0.25);
+    expect(values.get("O")).toBeCloseTo(10, 4);
+    reset();
+    layer.beforeUpdate(core, 0.5);
+    const mid = values.get("O") ?? 0;
+    expect(mid).toBeLessThan(10);
+    expect(mid).toBeGreaterThan(2);
+    reset();
+    layer.beforeUpdate(core, 1);
+    expect(values.get("O")).toBeCloseTo(2, 4);
+  });
+
+  it("旧表情结束后才从 playing 移除", () => {
+    const { core } = mockCore(["A", "B"]);
+    const layer = lib.createExpressionLayer();
+    layer.play("a", parsed("A", 10));
+    layer.beforeUpdate(core, 1);
+    layer.play("b", parsed("B", 6));
+    layer.beforeUpdate(core, 0.25);
+    expect(layer.playing()).toContain("a");
+    expect(layer.playing()).toContain("b");
+    layer.beforeUpdate(core, 0.25);
+    expect(layer.playing()).toContain("a");
+    layer.beforeUpdate(core, 1);
+    expect(layer.playing()).toEqual(["b"]);
+  });
+
+  it("脸层与姿势层独立并行互不覆盖", () => {
+    const { core, values, reset } = mockCore(["F", "P"]);
+    const face = lib.createExpressionLayer();
+    const pose = lib.createExpressionLayer();
+    face.play("happy", { parameters: [{ id: "F", value: 10, blend: "add" }], fadeIn: 0, fadeOut: 1 });
+    pose.play("heart", { parameters: [{ id: "P", value: 6, blend: "add" }], fadeIn: 0, fadeOut: 1 });
+    face.beforeUpdate(core, 1);
+    pose.beforeUpdate(core, 1);
+    expect(values.get("F")).toBe(10);
+    expect(values.get("P")).toBe(6);
+    reset();
+    face.play("sad", { parameters: [{ id: "F", value: 2, blend: "add" }], fadeIn: 0, fadeOut: 1 });
+    face.beforeUpdate(core, 1);
+    pose.beforeUpdate(core, 1);
+    expect(values.get("F")).toBe(2);
+    expect(values.get("P")).toBe(6);
   });
 
   it("multiply 与 overwrite 按权重插值", () => {

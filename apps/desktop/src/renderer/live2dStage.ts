@@ -14,6 +14,7 @@ interface StageManifest {
   mode: "emotion" | "vts";
   expressions: Record<string, string>;
   expressionUrls?: Record<string, string>;
+  expressionData?: Record<string, unknown>;
   layers?: { face: string[]; pose: string[]; appearance: string[] };
   bindings: {
     emotions: Record<string, string>;
@@ -27,13 +28,15 @@ interface StageManifest {
   lipSyncIds: string[];
   capabilities?: {
     expressions: string[];
-    motionGroups: Array<{ name: string; count: number; sound: boolean }>;
+    motionGroups: Array<{ name: string; count: number; sound: boolean; loop?: boolean; hasLoop?: boolean }>;
     hitAreas: string[];
     lipSyncIds: string[];
     toggleIds: string[];
     hasPhysics: boolean;
     hasPose: boolean;
   };
+  presets?: Live2dPresetInfo[];
+  varietyGroups?: string[];
 }
 
 interface StageModel {
@@ -80,6 +83,7 @@ interface StageInternal {
   originalWidth?: number;
   originalHeight?: number;
   eyeBlink?: unknown;
+  pose?: unknown;
   renderer: StageRenderer;
   coreModel: StageParamModel;
   on(event: string, cb: () => void): void;
@@ -87,7 +91,11 @@ interface StageInternal {
     on(event: string, cb: () => void): void;
     definitions?: Record<string, unknown>;
     stopAllMotions?: () => void;
+    motionGroups?: Record<string, Array<{ setIsLoop?(loop: boolean): void } | null>>;
+    loadMotion?: (group: string, index: number) => Promise<{ setIsLoop?(loop: boolean): void } | null | undefined>;
     expressionManager?: { resetExpression(): void };
+    groups?: { idle?: string };
+    state?: { currentGroup?: string; currentPriority?: number };
   };
 }
 
@@ -145,21 +153,8 @@ const live2dDriverLib = (
   }
 ).hoshiLive2dDriver;
 
-function stageLayerLib(): {
-  parseExpressionJson(value: unknown): Live2dParsedExpression | null;
-  createExpressionLayer(): Live2dExpressionLayer;
-} | null {
-  return (
-    globalThis as unknown as {
-      hoshiLive2dLayer?: {
-        parseExpressionJson(value: unknown): Live2dParsedExpression | null;
-        createExpressionLayer(): Live2dExpressionLayer;
-      };
-    }
-  ).hoshiLive2dLayer ?? null;
-}
-
-const MOUTH_RMS_FLOOR = 0.012;const MOUTH_RMS_SPAN = 0.08;
+const MOUTH_RMS_FLOOR = 0.012;
+const MOUTH_RMS_SPAN = 0.08;
 const MOUTH_WINDOW_MS = 50;
 const MOUTH_ATTACK = 0.55;
 const MOUTH_RELEASE = 0.25;
@@ -187,14 +182,9 @@ let stagePumping = false;
 let stageTickerReady = false;
 let stageEmotion = "normal";
 let stageState: Live2dDriverState = "idle";
-let stageDriver: Live2dDriver | null = null;
-let stageFrameAt = 0;
-let stageVarietyTimer: number | null = null;
+let stageRig: Live2dRig | null = null;
 let stageMouthQueue: MouthWindow[] = [];
 let stageMouthValue = 0;
-let stagePoseLayerState: Live2dExpressionLayer | null = null;
-let stageAppearanceLayerState: Live2dExpressionLayer | null = null;
-let stagePoseRig: Live2dPoseController | null = null;
 let stageAuto: Live2dAutoToggles = {
   head: true,
   body: true,
@@ -205,12 +195,6 @@ let stageAuto: Live2dAutoToggles = {
 };
 let stageFraming: Live2dFramingSetting = "auto";
 let stageFeather = false;
-let stagePoseName = "";
-let stageAppearanceNames: string[] = [];
-let stagePoseTimer: number | null = null;
-let stagePoseReadyAt = 0;
-const stageExpressionCache = new Map<string, Live2dParsedExpression | null>();
-const stageExpressionWaiters = new Map<string, Array<() => void>>();
 
 const STAGE_MASK_WIDTH = 84;
 const STAGE_MASK_ALPHA = 20;
@@ -322,7 +306,8 @@ function stageSnapshotMask(): void {
   stageMaskFails = 0;
   stageMaskRetryAt = 0;
   stageMask = { w, h, data, at: now };
-  if (stageCropPending) {
+  // 构图动画未稳定时，画面里的模型还在移动，不能用当前帧行高裁切顶部。
+  if (stageCropPending && (!stageRig || stageRig.isSettled())) {
     stageCropPending = false;
     for (let row = 0; row < h; row += 1) {
       let opaqueRow = false;
@@ -508,7 +493,7 @@ function stageEnsureApp(pixi: StagePixi): StageApp {
     antialias: true,
     autoDensity: true,
     preserveDrawingBuffer: true,
-    resolution: window.devicePixelRatio || 1
+    resolution: Math.min(3, Math.max(2, window.devicePixelRatio || 1))
   });
   app.view.style.background = "transparent";
   app.view.style.pointerEvents = "none";
@@ -617,8 +602,7 @@ function stageMouthAt(windows: readonly MouthWindow[], nowMs: number): number {
   return 0;
 }
 
-function stageWriteMouth(model: StageModel, ids: readonly string[]): void {
-  const core = model.internalModel.coreModel;
+function stageWriteMouth(core: StageParamModel, ids: readonly string[]): void {
   const now = Date.now();
   if (stageMouthQueue.length > 0 && stageMouthQueue[0] && stageMouthQueue[0].endMs <= now) {
     stageMouthQueue = stageMouthQueue.filter((item) => item.endMs > now);
@@ -637,306 +621,38 @@ function stageWriteMouth(model: StageModel, ids: readonly string[]): void {
   }
 }
 
-function stagePoseLayer(): Live2dExpressionLayer | null {
-  if (stagePoseLayerState) {
-    return stagePoseLayerState;
-  }
-  const lib = stageLayerLib();
-  stagePoseLayerState = lib ? lib.createExpressionLayer() : null;
-  return stagePoseLayerState;
-}
-
-function stageAppearanceLayer(): Live2dExpressionLayer | null {
-  if (stageAppearanceLayerState) {
-    return stageAppearanceLayerState;
-  }
-  const lib = stageLayerLib();
-  stageAppearanceLayerState = lib ? lib.createExpressionLayer() : null;
-  return stageAppearanceLayerState;
-}
-
-function stagePoseLib(): {
-  parsePoseJson(value: unknown): { groups: Live2dPosePart[][]; fade: number } | null;
-  createPoseController(
-    groups: readonly Live2dPosePart[][],
-    fadeSeconds: number
-  ): Live2dPoseController;
+function stageRigLib(): {
+  createLive2dRig(options: Live2dRigOptions): Live2dRig;
 } | null {
   return (
     globalThis as unknown as {
-      hoshiLive2dPose?: {
-        parsePoseJson(value: unknown): { groups: Live2dPosePart[][]; fade: number } | null;
-        createPoseController(
-          groups: readonly Live2dPosePart[][],
-          fadeSeconds: number
-        ): Live2dPoseController;
+      hoshiLive2dRig?: {
+        createLive2dRig(options: Live2dRigOptions): Live2dRig;
       };
     }
-  ).hoshiLive2dPose ?? null;
+  ).hoshiLive2dRig ?? null;
 }
 
-/** pixi 不读 pose3.json，这里自行按互斥部件组切换；失败就当作没有 Pose。 */
-function stageSyncPose(manifest: StageManifest): void {
-  stagePoseRig?.reset();
-  stagePoseRig = null;
-  const url = manifest.poseUrl;
-  if (!url) {
-    return;
-  }
-  void fetch(url)
-    .then((response) => (response.ok ? (response.json() as Promise<unknown>) : null))
-    .then((json) => {
-      if (stageManifest !== manifest || !json) {
-        return;
-      }
-      const lib = stagePoseLib();
-      const parsed = lib?.parsePoseJson(json);
-      if (lib && parsed) {
-        stagePoseRig = lib.createPoseController(parsed.groups, parsed.fade);
-      }
-    })
-    .catch(() => {});
-}
-
-function stageExpressionUrl(name: string): string {
-  return stageManifest?.expressionUrls?.[name] ?? "";
-}
-
-/** 取一次 exp3 JSON，成功失败都缓存；同一文件的并发请求共享回调。 */
-function stageFetchExpression(name: string, onDone: () => void): void {
-  if (stageExpressionCache.has(name)) {
-    onDone();
-    return;
-  }
-  const waiters = stageExpressionWaiters.get(name);
-  if (waiters) {
-    waiters.push(onDone);
-    return;
-  }
-  const url = stageExpressionUrl(name);
-  if (!url) {
-    stageExpressionCache.set(name, null);
-    return;
-  }
-  stageExpressionWaiters.set(name, [onDone]);
-  void fetch(url)
-    .then((response) => (response.ok ? (response.json() as Promise<unknown>) : null))
-    .then((json) => {
-      const lib = stageLayerLib();
-      stageExpressionCache.set(name, lib && json ? lib.parseExpressionJson(json) : null);
-    })
-    .catch(() => {
-      stageExpressionCache.set(name, null);
-    })
-    .finally(() => {
-      const pending = stageExpressionWaiters.get(name) ?? [];
-      stageExpressionWaiters.delete(name);
-      for (const callback of pending) {
-        callback();
-      }
-    });
-}
-
-function stageClearPoseTimer(): void {
-  if (stagePoseTimer !== null) {
-    window.clearTimeout(stagePoseTimer);
-    stagePoseTimer = null;
-  }
-}
-
-function stageReleasePose(): void {
-  stagePoseName = "";
-  stageClearPoseTimer();
-  stagePoseLayer()?.release();
-}
-
-function stageSetPose(name: string, holdMs = 0): void {
-  if (!name || !stageLive()) {
-    stageReleasePose();
-    return;
-  }
-  const parsed = stageExpressionCache.get(name);
-  if (parsed === undefined) {
-    stageFetchExpression(name, () => {
-      if (stagePoseName === name) {
-        stageSetPose(name, holdMs);
-      }
-    });
-    stagePoseName = name;
-    return;
-  }
-  const layer = stagePoseLayer();
-  if (!layer || !parsed) {
-    return;
-  }
-  stagePoseName = name;
-  layer.play(name, parsed);
-  stageClearPoseTimer();
-  if (holdMs > 0) {
-    stagePoseTimer = window.setTimeout(() => {
-      stagePoseTimer = null;
-      if (stagePoseName === name) {
-        stageReleasePose();
-      }
-    }, holdMs);
-  }
-}
-
-function stageApplyAppearance(): void {
-  const layer = stageAppearanceLayer();
-  if (!layer) {
-    return;
-  }
-  const items: Array<{ name: string; parsed: Live2dParsedExpression }> = [];
-  const pending: string[] = [];
-  for (const name of stageAppearanceNames) {
-    const parsed = stageExpressionCache.get(name);
-    if (parsed === undefined) {
-      pending.push(name);
-    } else if (parsed) {
-      items.push({ name, parsed });
-    }
-  }
-  layer.setConstant(items);
-  for (const name of pending) {
-    stageFetchExpression(name, () => {
-      if (stageAppearanceNames.includes(name)) {
-        stageApplyAppearance();
-      }
-    });
-  }
-}
-
-function stageSetAppearances(names: readonly string[]): void {
-  stageAppearanceNames = names.filter((name) => name.trim().length > 0);
-  stageApplyAppearance();
-}
-
-interface StageSettingsApi {
-  getSettings?: () => Promise<{
-    appearance?: { live2dAppearance?: Record<string, string[]> };
-  }>;
-}
-
-/** 常驻外观存在设置里，按当前模型目录取；切模型或设置变化时重读。 */
-async function stageSyncAppearance(manifest: StageManifest): Promise<void> {
-  const api = (window as unknown as { hoshi?: StageSettingsApi }).hoshi;
-  const settings = await api?.getSettings?.().catch(() => null);
-  if (stageManifest !== manifest) {
-    return;
-  }
-  const names = settings?.appearance?.live2dAppearance?.[manifest.id] ?? [];
-  stageSetAppearances(names);
-}
-
-function stageReloadAppearance(): void {
-  if (stageManifest && stageLive()) {
-    void stageSyncAppearance(stageManifest);
-  }
-}
-
-function stageMaybePose(): void {
-  const pose = stageManifest?.layers?.pose ?? [];
-  if (!stageAuto.pose || pose.length === 0 || !stageLive() || stageState !== "idle") {
-    return;
-  }
-  const now = performance.now();
-  if (now < stagePoseReadyAt) {
-    return;
-  }
-  stagePoseReadyAt = now + 8000 + Math.random() * 7000;
-  const name = pose[Math.floor(Math.random() * pose.length)]!;
-  stageSetPose(name, 6000 + Math.random() * 6000);
-}
-
-function stageResetLayers(): void {
-  stageReleasePose();
-  stageAppearanceLayerState?.clear();
-  stageAppearanceLayerState = null;
-  stageAppearanceNames = [];
-  stageExpressionCache.clear();
-  stageExpressionWaiters.clear();
-  stagePoseReadyAt = 0;
-  stagePoseRig?.reset();
-  stagePoseRig = null;
-}
-
-function stagePlayIdle(manifest: StageManifest | null = stageManifest): void {
-  const model = stageModel;
-  const idle = manifest?.bindings.idleGroup ?? "";
-  if (!model || !idle) {
-    return;
-  }
-  void model.motion(idle, undefined, 1).catch(() => {});
-}
-
-/** 待机时每隔一段时间随机放一个非 Idle 动作组，避免一直同一个循环。 */
-function stageScheduleVariety(manifest: StageManifest): void {
-  if (stageVarietyTimer !== null) {
-    window.clearTimeout(stageVarietyTimer);
-    stageVarietyTimer = null;
-  }
-  if (!stageAuto.variety) {
-    return;
-  }
-  if (globalThis.matchMedia?.("(prefers-reduced-motion: reduce)").matches === true) {
-    return;
-  }
-  const skip = new Set([manifest.bindings.idleGroup, manifest.bindings.tapGroup]);
-  for (const area of manifest.capabilities?.hitAreas ?? []) {
-    skip.add(area);
-  }
-  const candidates = (manifest.capabilities?.motionGroups ?? [])
-    .map((group) => group.name)
-    .filter((name) => name.length > 0 && !skip.has(name));
-  if (candidates.length === 0) {
-    return;
-  }
-  const tick = (): void => {
-    stageVarietyTimer = window.setTimeout(tick, 25000 + Math.random() * 35000);
-    if (!stageModel || stageManifest !== manifest || !stageLive() || stageState !== "idle") {
-      return;
-    }
-    const group = candidates[Math.floor(Math.random() * candidates.length)]!;
-    void stageModel.motion(group, undefined, 1).catch(() => {});
-  };  stageVarietyTimer = window.setTimeout(tick, 15000 + Math.random() * 20000);
-}
-
-function stageAttachDriver(model: StageModel, manifest: StageManifest): void {
-  stageDriver?.dispose();
-  stageDriver = null;
+function stageAttachRig(model: StageModel, manifest: StageManifest): void {
+  stageRig?.dispose();
+  stageRig = null;
   stageFit(model);
-  const core = model.internalModel.coreModel;
-  const driver = live2dDriverLib.createLive2dDriver(manifest.mode === "vts" ? "vts" : "emotion");
-  if (!driver) {
+  const lib = stageRigLib();
+  if (!lib) {
     return;
   }
-  const ctx: Live2dDriverContext = {
-    model,
-    manifest,
-    core,
+  stageRig = lib.createLive2dRig({
+    model: model as unknown as Live2dRigModel,
+    manifest: manifest as unknown as Live2dRigManifest,
     stage: { width: stageWidth, height: stageHeight, baseScale: stageBaseScale(model) },
-    hasParam: (id) => core.getParameterIndex(id) >= 0,
-    addParam: (id, delta) => live2dDriverLib.addClamped(core, id, delta),
-    motion: (group, priority = 1) => {
-      void model.motion(group, undefined, priority).catch(() => {});
-    },
-    expression: (name) => {
-      void model.expression(name).catch(() => {});
-    },
-    stopMotions: () => model.internalModel.motionManager.stopAllMotions?.(),
-    resetExpression: () => model.internalModel.motionManager.expressionManager?.resetExpression(),
-    restoreToggles: () => stageRestoreToggles(model, manifest.toggleIds ?? []),
-    applyDefaults: () => stageApplyDefaults(model, manifest.defaults),
-    framing: () => {},
-    auto: stageAuto
-  };
-  driver.configure(ctx);
-  stageDriver = driver;
-  driver.setAuto(stageAuto);
-  driver.setFraming(stageFraming);
-  driver.emotion(stageEmotion);
-  driver.setState(stageState);
+    state: stageState,
+    emotion: stageEmotion,
+    auto: stageAuto,
+    framing: stageFraming,
+    mouth: (core, ids) => {
+      stageWriteMouth(core as unknown as StageParamModel, ids);
+    }
+  });
 }
 
 function stageConfigure(model: StageModel, manifest: StageManifest): void {
@@ -945,33 +661,9 @@ function stageConfigure(model: StageModel, manifest: StageManifest): void {
   stageRestoreToggles(model, manifest.toggleIds ?? []);
   stageApplyDefaults(model, manifest.defaults);
   const capacity = stageEnsureMaskCapacity(model);
-  stageResetLayers();
-  stageAttachDriver(model, manifest);
-  stageSyncPose(manifest);
-  stagePlayIdle(manifest);
+  stageAttachRig(model, manifest);
   void stageSyncAppearance(manifest);
-  stageFrameAt = 0;
-  model.internalModel.on("beforeModelUpdate", () => {
-    if (stageModel !== model) {
-      return;
-    }
-    stageWriteMouth(model, manifest.lipSyncIds);
-    const now = performance.now();
-    const delta = stageFrameAt === 0 ? 0.016 : Math.min((now - stageFrameAt) / 1000, 0.1);
-    stageFrameAt = now;
-    stageDriver?.beforeUpdate(now, delta);
-    const core = model.internalModel.coreModel;
-    stagePoseLayerState?.beforeUpdate(core, delta);
-    stageAppearanceLayerState?.beforeUpdate(core, delta);
-    stagePoseRig?.update(core, delta);
-  });
-  model.internalModel.motionManager.on("motionFinish", () => {
-    if (stageModel === model) {
-      stagePlayIdle(manifest);
-    }
-  });
   stageDescribe(manifest, capacity.contexts, capacity.textures);
-  stageScheduleVariety(manifest);
 }
 
 function stageRevealCanvas(): void {
@@ -990,16 +682,12 @@ function stageRevealCanvas(): void {
 }
 
 function stageShowSprite(): void {
-  if (stageVarietyTimer !== null) {
-    window.clearTimeout(stageVarietyTimer);
-    stageVarietyTimer = null;
-  }
   stageMask = null;
   stageMaskFails = 0;
   stageMaskRetryAt = 0;
   stageApp?.stop?.();
-  stageDriver?.dispose();
-  stageDriver = null;
+  stageRig?.dispose();
+  stageRig = null;
   if (stageApp) {
     stageApp.view.style.visibility = "hidden";
   }
@@ -1014,7 +702,6 @@ function stageShowSprite(): void {
   }
   stageMouthQueue = [];
   stageMouthValue = 0;
-  stageResetLayers();
 }
 
 function stageDescribe(manifest: StageManifest, masks: number, textures: number): void {
@@ -1078,16 +765,13 @@ async function stageLoad(manifest: StageManifest, seq: number): Promise<void> {
   if (stageModel && stageManifest?.id === manifest.id) {
     stageManifest = manifest;
     stageAppliedKey = stageKey(manifest);
+    stageConfigure(stageModel, manifest);
     app.start?.();
     app.renderer.once("postrender", () => {
       if (stageManifest?.id === manifest.id && stageLive()) {
         stageRevealCanvas();
       }
     });
-    stageAttachDriver(stageModel, manifest);
-    stageSyncPose(manifest);
-    stagePlayIdle();
-    stageScheduleVariety(manifest);
     stageSetNote(null);
     return;
   }
@@ -1183,8 +867,12 @@ function stageSetScale(value: number): void {
   if (stageApp) {
     stageApp.renderer.resize(stageWidth, stageHeight);
   }
-  if (stageModel && stageManifest && stageLive() && stageDriver) {
-    stageAttachDriver(stageModel, stageManifest);
+  if (stageModel && stageManifest && stageLive() && stageRig) {
+    stageRig.resize({
+      width: stageWidth,
+      height: stageHeight,
+      baseScale: stageBaseScale(stageModel)
+    });
   }
 }
 
@@ -1213,10 +901,37 @@ function stageUpdateFeather(): void {
 
 function stageSetFraming(mode: Live2dFramingSetting): void {
   stageFraming = mode === "full" || mode === "half" ? mode : "auto";
-  stageDriver?.setFraming(stageFraming);
+  stageRig?.setFraming(stageFraming);
   stageInvalidateMask();
   stageEstimateCrop();
   stageUpdateFeather();
+}
+
+function stageSetAppearances(names: readonly string[]): void {
+  stageRig?.setAppearances(names);
+}
+
+interface StageSettingsApi {
+  getSettings?: () => Promise<{
+    appearance?: { live2dAppearance?: Record<string, string[]> };
+  }>;
+}
+
+/** 常驻外观存在设置里，按当前模型目录取；切模型或设置变化时重读。 */
+async function stageSyncAppearance(manifest: StageManifest): Promise<void> {
+  const api = (window as unknown as { hoshi?: StageSettingsApi }).hoshi;
+  const settings = await api?.getSettings?.().catch(() => null);
+  if (stageManifest !== manifest || !stageRig) {
+    return;
+  }
+  const names = settings?.appearance?.live2dAppearance?.[manifest.id] ?? [];
+  stageRig.setAppearances(names);
+}
+
+function stageReloadAppearance(): void {
+  if (stageManifest && stageLive()) {
+    void stageSyncAppearance(stageManifest);
+  }
 }
 
 function stageSetAuto(next: Partial<Live2dAutoToggles>): void {
@@ -1226,21 +941,13 @@ function stageSetAuto(next: Partial<Live2dAutoToggles>): void {
     blink: next.blink ?? stageAuto.blink,
     pose: next.pose ?? stageAuto.pose,
     variety: next.variety ?? stageAuto.variety,
-    sound: next.sound ?? stageAuto.sound
+    sound: next.sound ?? stageAuto.sound,
+    presets: next.presets
   };
-  stageDriver?.setAuto(stageAuto);
+  stageRig?.setAuto(stageAuto);
   const pixi = stagePixi();
   if (pixi?.live2d?.config) {
     pixi.live2d.config.sound = stageAuto.sound;
-  }
-  if (!stageAuto.variety && stageVarietyTimer !== null) {
-    window.clearTimeout(stageVarietyTimer);
-    stageVarietyTimer = null;
-  } else if (stageAuto.variety && stageManifest && stageLive()) {
-    stageScheduleVariety(stageManifest);
-  }
-  if (stageAuto.pose) {
-    stageMaybePose();
   }
 }
 
@@ -1269,8 +976,7 @@ function stageSetEmotion(emotion: string): void {
   if (!stageModel || stageDesired.key !== stageAppliedKey) {
     return;
   }
-  stageDriver?.emotion(emotion);
-  stageMaybePose();
+  stageRig?.setEmotion(emotion);
 }
 
 function stageSetState(state: Live2dDriverState): void {
@@ -1279,18 +985,15 @@ function stageSetState(state: Live2dDriverState): void {
     return;
   }
   stageInvalidateMask();
-  stageDriver?.setState(state);
+  stageRig?.setState(state);
   stageUpdateFeather();
-  if (state === "idle") {
-    stageMaybePose();
-  }
 }
 
 function stageAttention(): void {
   if (!stageModel || !stageLive()) {
     return;
   }
-  stageDriver?.attention();
+  stageRig?.attention();
 }
 
 function stageCapabilities(): StageManifest["capabilities"] | null {
@@ -1333,73 +1036,41 @@ function stageLook(x: number, y: number): void {
   if (!model || !stageLive()) {
     return;
   }
-  if (stageDriver) {
-    // 舞台内 ±0.5，离窗口约一个身位到 ±1；限制最大偏移避免贴边死盯
+  if (stageRig) {
     const w = Math.max(1, stageWidth);
     const h = Math.max(1, stageHeight);
-    stageDriver.look((x - w / 2) / w, (h / 2 - y) / h);
+    stageRig.look((x - w / 2) / w, (h / 2 - y) / h);
     return;
   }
   model.focus(x, y, true);
 }
 
 function stageApplyPreset(channel: "face" | "pose" | "motion", name: string): void {
-  const model = stageModel;
-  if (!model || !stageLive() || !name) {
+  if (!stageModel || !stageLive() || !name) {
     return;
   }
-  if (channel === "pose") {
-    if ((stageManifest?.layers?.pose ?? []).includes(name)) {
-      stageSetPose(name, 8000);
-    }
+  stageRig?.applyPreset(channel, name);
+}
+
+function stageSetGesture(gesture: Live2dGesture): void {
+  if (!stageModel || !stageLive()) {
     return;
   }
-  if (channel === "motion") {
-    const groups = model.internalModel.motionManager.definitions ?? {};
-    if (!(name in groups)) {
-      return;
-    }
-    void model.motion(name, undefined, 3).catch(() => {});
-    return;
-  }
-  if (!(name in (stageManifest?.expressions ?? {}))) {
-    return;
-  }
-  void model.expression(name).catch(() => {});
+  stageRig?.setGesture(gesture);
 }
 
 function stageTap(): void {
-  const model = stageModel;
-  if (!model || !stageLive()) {
+  if (!stageModel || !stageLive()) {
     return;
   }
-  if (stageDriver) {
-    stageDriver.tap();
-    return;
-  }
-  const group = stageManifest?.bindings.tapGroup ?? "";
-  if (group) {
-    void model.motion(group, undefined, 3).catch(() => {});
-  }
+  stageRig?.tap();
 }
 
 function stageHit(x: number, y: number): boolean {
-  const model = stageModel;
-  if (!model || !stageLive()) {
+  if (!stageModel || !stageLive()) {
     return false;
   }
-  const name = model.hitTest(x, y)[0] ?? "";  if (!name) {
-    return false;
-  }
-  if (stageDriver) {
-    return stageDriver.hit(name);
-  }
-  const groups = model.internalModel.motionManager.definitions ?? {};
-  if (!(name in groups)) {
-    return false;
-  }
-  void model.motion(name, undefined, 3).catch(() => {});
-  return true;
+  return stageRig?.hit(x, y) ?? false;
 }
 
 /** 是否点在模型本体上（透明区域和画布空白都不算）。 */

@@ -3,6 +3,7 @@ interface Live2dAdapterDeps {
   setState: (state: PetState) => void;
   stopMouth: () => void;
   attention?: () => void;
+  gesture?: (gesture: Live2dGesture) => void;
 }
 
 interface Live2dAdapter extends PresentationAdapter {
@@ -44,6 +45,12 @@ function createLive2dAdapter(deps: Live2dAdapterDeps): Live2dAdapter {
         return;
       }
       deps.attention?.();
+    },
+    onGesture(gesture: Live2dGesture): void {
+      if (disposed) {
+        return;
+      }
+      deps.gesture?.(gesture);
     },
     dispose(): void {
       if (disposed) {
